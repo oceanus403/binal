@@ -104,15 +104,47 @@ class When:
     """Conditional field presence.
 
     ``When("has_timestamp", equals=True)`` includes the field only when
-    the named field equals the given value.
+    the named field equals the given value. ``When(predicate)`` takes a
+    callable receiving the already-decoded values (a dict of field
+    name to value) and returning whether the field is present -- this
+    is how multi-field, compound, and custom conditions are written,
+    in plain Python, with no separate expression language. A predicate
+    may only read fields declared before the conditional field.
     """
 
-    def __init__(self, field: str, equals: Any = None) -> None:
-        self.field = field
-        self.equals = equals
+    def __init__(self, field: str | Any, equals: Any = None) -> None:
+        if callable(field):
+            self.predicate: Any = field
+            self.field: str | None = None
+            self.equals: Any = None
+        else:
+            self.predicate = None
+            self.field = field
+            self.equals = equals
+
+    def matches(self, values: dict[str, Any]) -> bool:
+        """True if the field is present given the values decoded so far."""
+        if self.predicate is not None:
+            return bool(self.predicate(values))
+        return values.get(self.field) == self.equals  # type: ignore[arg-type]
 
     def __repr__(self) -> str:
+        if self.predicate is not None:
+            return f"When({self.predicate!r})"
         return f"When({self.field!r}, equals={self.equals!r})"
+
+
+def same_when(a: When | None, b: When | None) -> bool:
+    """True if two When conditions are the same condition.
+
+    Field-reference conditions match by (field, equals); predicate
+    conditions match only by identity (the same callable object).
+    """
+    if a is None or b is None:
+        return False
+    if a.predicate is not None or b.predicate is not None:
+        return a.predicate is not None and a.predicate is b.predicate
+    return a.field == b.field and a.equals == b.equals
 
 
 class LengthOf:

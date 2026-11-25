@@ -9,6 +9,7 @@ resolved yet) instead of producing undecodable bytes.
 from __future__ import annotations
 
 import enum
+import sys
 import typing
 from dataclasses import dataclass, field
 from types import UnionType
@@ -38,6 +39,7 @@ from ..fields import (
     TaggedUnion,
     Terminated,
     When,
+    same_when,
 )
 from ..types import BoolCodec, FloatCodec, IntegerCodec, VarIntCodec
 
@@ -977,7 +979,7 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     # self-delimiting, or is verified after the whole model is read).
     unordered_refs: list[tuple[str, str]] = []
     for spec in specs:
-        if spec.when is not None:
+        if spec.when is not None and spec.when.field is not None:
             ordered_refs.append((spec.name, spec.when.field))
         if spec.sized is not None:
             ordered_refs.append((spec.name, spec.sized.field))
@@ -1050,6 +1052,19 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
         if spec.kind == "union" and spec.tagged_union is not None:
             from ..model import BinaryModel, BitModel  # local import
 
+            # Forward references: a variant may be named as a string
+            # ("Branch") so a recursive union can name a class that is
+            # still being defined. Resolve it against the model's module.
+            for key, variant in list(spec.tagged_union.variants.items()):
+                if isinstance(variant, str):
+                    module = sys.modules.get(cls.__module__)
+                    resolved = getattr(module, variant, None) if module else None
+                    if resolved is None:
+                        raise SchemaError(
+                            f"Field '{spec.name}': TaggedUnion variant "
+                            f"{variant!r} is not defined in {cls.__module__}"
+                        )
+                    spec.tagged_union.variants[key] = resolved
             for variant in spec.tagged_union.variants.values():
                 if not (
                     isinstance(variant, type)
@@ -1089,11 +1104,7 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                     f"checksum field '{ref}'"
                 )
             if target.when is not None:
-                same_condition = (
-                    spec.when is not None
-                    and spec.when.field == target.when.field
-                    and spec.when.equals == target.when.equals
-                )
+                same_condition = same_when(spec.when, target.when)
                 if not same_condition:
                     raise SchemaError(
                         f"Field '{spec.name}': Checksum cannot cover "
@@ -1120,11 +1131,7 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                 continue
             target = specs_by_name[ref]
             if target.when is not None:
-                same_condition = (
-                    spec.when is not None
-                    and spec.when.field == target.when.field
-                    and spec.when.equals == target.when.equals
-                )
+                same_condition = same_when(spec.when, target.when)
                 if not same_condition and i != len(specs) - 1:
                     raise SchemaError(
                         f"Field '{spec.name}': size depends on conditional "

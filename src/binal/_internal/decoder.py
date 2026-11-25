@@ -260,12 +260,10 @@ def _decode_into_inner(
 
     for spec in specs:
         field_path = f"{path}.{spec.name}" if path else spec.name
-        if spec.when is not None:
-            cond = values.get(spec.when.field)
-            if cond != spec.when.equals:
-                values[spec.name] = None
-                skipped.add(spec.name)
-                continue
+        if spec.when is not None and not spec.when.matches(values):
+            values[spec.name] = None
+            skipped.add(spec.name)
+            continue
         if spec.align is not None:
             reader.align_byte()
             while reader.pos % spec.align.alignment != 0:
@@ -454,7 +452,29 @@ def _decode_into_inner(
 
     instance = object.__new__(cls)
     instance.__dict__.update(values)
+    run_model_validators(instance, path)
     return instance
+
+
+def run_model_validators(instance: Any, path: str) -> None:
+    """Run a model's cross-field validation hook, if it defines one.
+
+    A model may define ``__binal_validate__(self)`` to check invariants
+    spanning several fields; it raises ValidationError when the
+    instance is invalid. It runs after construction and after decode.
+    """
+    hook = getattr(instance, "__binal_validate__", None)
+    if hook is None:
+        return
+    try:
+        hook()
+    except ValidationError:
+        raise
+    except Exception as exc:
+        raise ValidationError(
+            f"Model validation failed for {type(instance).__name__}: {exc}",
+            path=path or type(instance).__name__,
+        ) from exc
 
 
 def _decode_model(

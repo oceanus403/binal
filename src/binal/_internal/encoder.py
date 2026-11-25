@@ -454,10 +454,8 @@ def _encode_into_inner(
 
     for spec in specs:
         field_path = f"{path}.{spec.name}" if path else spec.name
-        if spec.when is not None:
-            cond = values.get(spec.when.field)
-            if cond != spec.when.equals:
-                continue
+        if spec.when is not None and not spec.when.matches(values):
+            continue
         if spec.align is not None:
             writer.align(spec.align.alignment)
         start = writer.tell()

@@ -15,7 +15,7 @@ from ._internal.compiler import (
     compute_field_layout,
     compute_fixed_size,
 )
-from ._internal.decoder import decode_into
+from ._internal.decoder import decode_into, run_model_validators
 from ._internal.encoder import (
     check_bit_range,
     check_constraints,
@@ -254,14 +254,14 @@ class BinaryModel:
             value = values.get(spec.name)
             if value is None:
                 continue
-            if (
-                spec.when is not None
-                and values.get(spec.when.field) != spec.when.equals
-            ):
+            if spec.when is not None and not spec.when.matches(values):
                 continue
             path = f"{type(self).__name__}.{spec.name}"
             check_constraints(spec, value, path)
             _validate_value(spec, value, path)
+
+        # Cross-field / model-level validation hook.
+        run_model_validators(self, type(self).__name__)
 
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):

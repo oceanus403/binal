@@ -1,0 +1,135 @@
+"""P3: advanced conditions, recursive unions, cross-field validation."""
+
+from typing import Annotated
+
+import pytest
+
+from binal import (
+    BinaryModel,
+    TaggedUnion,
+    UInt8,
+    UInt16,
+    ValidationError,
+    When,
+)
+
+
+class Pred(BinaryModel):
+    a: UInt8
+    b: UInt8
+    x: Annotated[UInt16, When(lambda v: v["a"] == 1 and v["b"] == 2)]
+
+
+def test_when_predicate_compound():
+    m = Pred(a=1, b=2, x=0x1234)
+    enc = m.encode()
+    assert enc == bytes.fromhex("01021234")
+    assert Pred.decode(enc) == m
+    assert Pred(a=1, b=3).encode() == bytes.fromhex("0103")
+    assert Pred.decode(bytes.fromhex("0103")).x is None
+
+
+def test_when_predicate_custom():
+    class M(BinaryModel):
+        a: UInt8
+        y: Annotated[UInt16, When(lambda v: v["a"] > 10)]
+
+    assert M(a=11, y=7).encode() == bytes.fromhex("0b0007")
+    assert M(a=5).encode() == bytes.fromhex("05")
+    assert M.decode(bytes.fromhex("0b0007")) == M(a=11, y=7)
+
+
+class Rng(BinaryModel):
+    lo: UInt8
+    hi: UInt8
+
+    def __binal_validate__(self) -> None:
+        if self.lo > self.hi:
+            raise ValidationError("lo must be <= hi", path="Rng")
+
+
+def test_model_level_validation_on_init():
+    with pytest.raises(ValidationError):
+        Rng(lo=5, hi=3)
+    assert Rng(lo=1, hi=9) == Rng(lo=1, hi=9)
+
+
+def test_model_level_validation_on_decode():
+    with pytest.raises(ValidationError):
+        Rng.decode(bytes([5, 3]))
+    assert Rng.decode(bytes([1, 9])) == Rng(lo=1, hi=9)
+
+
+class Leaf(BinaryModel):
+    value: UInt8
+
+
+class Branch(BinaryModel):
+    left: "Node"
+    right: "Node"
+
+
+class Node(BinaryModel):
+    kind: UInt8
+    payload: Annotated[
+        Leaf | Branch, TaggedUnion(discriminator="kind", variants={1: Leaf, 2: Branch})
+    ]
+
+
+def test_recursive_union_round_trips():
+    n = Node(
+        kind=2,
+        payload=Branch(
+            left=Node(kind=1, payload=Leaf(value=5)),
+            right=Node(kind=1, payload=Leaf(value=6)),
+        ),
+    )
+    enc = n.encode()
+    assert enc == bytes.fromhex("0201050106")
+    assert Node.decode(enc) == n
+
+
+def test_recursive_union_string_variants():
+    # String variants resolve against the module namespace, so the
+    # recursive classes must live at module level (SLeaf/SBranch/SNode).
+    n = SNode(
+        kind=2,
+        payload=SBranch(
+            left=SNode(kind=1, payload=SLeaf(value=7)),
+            right=SNode(kind=1, payload=SLeaf(value=8)),
+        ),
+    )
+    assert SNode.decode(n.encode()) == n
+
+
+class SLeaf(BinaryModel):
+    value: UInt8
+
+
+class SBranch(BinaryModel):
+    left: "SNode"
+    right: "SNode"
+
+
+class SNode(BinaryModel):
+    kind: UInt8
+    payload: Annotated[
+        SLeaf | SBranch,
+        TaggedUnion(discriminator="kind", variants={1: "SLeaf", 2: "SBranch"}),
+    ]
+
+
+def test_recursive_union_depth_limit():
+    # A deeply nested tree exceeds the nesting depth limit on encode.
+    from binal.errors import EncodeError
+
+    def nest(depth: int) -> Node:
+        if depth == 0:
+            return Node(kind=1, payload=Leaf(value=0))
+        return Node(kind=2, payload=Branch(left=nest(depth - 1), right=nest(0)))
+
+    deep = nest(600)
+    with pytest.raises(EncodeError):
+        deep.encode()
+    shallow = nest(5)
+    assert Node.decode(shallow.encode()) == shallow
