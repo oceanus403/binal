@@ -36,3 +36,8 @@ mypy_cache/
 *.swp
 *.swo
 .DS_Store
+
+# Docs (Next.js / Fumadocs)
+docs/node_modules/
+docs/.next/
+docs/out/
