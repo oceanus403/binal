@@ -889,9 +889,14 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                         "has the same When condition"
                     )
 
-    # A field whose size comes from a conditional length field is only
-    # decodable when it shares that field's condition.
-    for spec in specs:
+    # A field whose size comes from a conditional length/count field:
+    # when the length field is present the size comes from it; when it
+    # is absent (its When condition is false) the field reads to the
+    # end of the input instead. That fallback is only well-defined if
+    # the field shares the length field's condition (both present or
+    # both absent) or is the last field (so "to the end" is its own
+    # data, not the following fields' bytes).
+    for i, spec in enumerate(specs):
         sized_ref = spec.sized.field if spec.sized is not None else None
         count_ref = (
             spec.array.count
@@ -908,11 +913,13 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                     and spec.when.field == target.when.field
                     and spec.when.equals == target.when.equals
                 )
-                if not same_condition:
+                if not same_condition and i != len(specs) - 1:
                     raise SchemaError(
                         f"Field '{spec.name}': size depends on conditional "
                         f"field '{ref}' but does not share its When "
-                        "condition"
+                        "condition, so it must be the last field (when "
+                        f"'{ref}' is absent, '{spec.name}' reads to the "
+                        "end of the input)"
                     )
 
     # A greedy bytes field (no length mechanism) reads to the end of the

@@ -88,6 +88,77 @@ def _min_element_bytes(elem_spec: FieldSpec) -> int:
     return 0
 
 
+def _min_element_bits(elem_spec: FieldSpec) -> int | None:
+    """Minimum bits one list element occupies, or None if unknown.
+
+    Used to stop a greedy (count-less) array cleanly at padding bits:
+    when fewer bits remain than a fixed-size element needs, the input
+    has ended between elements rather than mid-element.
+    """
+    if elem_spec.kind == "bit" and elem_spec.bits is not None:
+        return elem_spec.bits.width
+    if elem_spec.kind == "varint":
+        return None
+    if elem_spec.int_spec is not None:
+        return elem_spec.int_spec.bits
+    if elem_spec.float_spec is not None:
+        return elem_spec.float_spec.bits
+    if elem_spec.kind == "bool":
+        return 8
+    if elem_spec.kind == "enum" and elem_spec.int_spec is not None:
+        return elem_spec.int_spec.bits
+    if elem_spec.kind == "model" and elem_spec.nested is not None:
+        size = elem_spec.nested.fixed_size()
+        return size * 8 if size is not None else None
+    if elem_spec.kind in ("bytes", "str") and elem_spec.fixed is not None:
+        return elem_spec.fixed.length * 8
+    if elem_spec.kind == "codec" and elem_spec.codec_storage_spec is not None:
+        return _min_element_bits(elem_spec.codec_storage_spec)
+    return None
+
+
+def _decode_greedy_array(
+    spec: FieldSpec,
+    reader: Reader,
+    byte_order: str,
+    path: str,
+) -> list[Any]:
+    """Decode an array with no count, reading elements to end of input.
+
+    Used when the array's count field was skipped by its When
+    condition. On a stream the total is unknown, so elements are read
+    until the stream ends; in memory, a fixed-size element stops
+    cleanly at padding bits that cannot form another element.
+    """
+    elem_spec = spec.element_spec
+    if elem_spec is None:
+        raise DecodeError(f"No element spec for {path}", path=path)
+    min_bits = _min_element_bits(elem_spec)
+    known_total = reader.remaining_total() is not None
+    items: list[Any] = []
+    while not reader.at_eof():
+        if known_total and min_bits is not None and reader.bits_remaining() < min_bits:
+            break
+        if len(items) >= reader.limits.max_collection_size:
+            raise DecodeError(
+                f"Collection size exceeds limit {reader.limits.max_collection_size}",
+                path=path,
+                expected=f"at most {reader.limits.max_collection_size}",
+                reason="Collection too large",
+            )
+        before = reader.bits_consumed()
+        items.append(
+            _decode_element(elem_spec, reader, byte_order, f"{path}[{len(items)}]")
+        )
+        if reader.bits_consumed() == before:
+            raise DecodeError(
+                f"Array {path} made no progress",
+                path=path,
+                reason="No progress reading array",
+            )
+    return items
+
+
 def decode_into(
     cls: Any,
     reader: Reader,
@@ -349,7 +420,13 @@ def _decode_field(
         if spec.sized is not None:
             length = values.get(spec.sized.field)
             if length is None:
-                raise DecodeError(f"Sized field {path} has no length", path=path)
+                # The length field was skipped by its When condition,
+                # so there is no size to read: the field takes the
+                # rest of the input (it is the last field; the
+                # compiler enforces that).
+                remaining = reader.remaining()
+                _check_field_length(reader, remaining, path)
+                return reader.read_to_end(path)
             _check_field_length(reader, int(length), path)
             return reader.read_bytes(int(length), path)
         # Greedy: read remaining bytes.
@@ -402,7 +479,10 @@ def _decode_field(
         if spec.sized is not None:
             length = values.get(spec.sized.field)
             if length is None:
-                raise DecodeError(f"Sized field {path} has no length", path=path)
+                # The length field was skipped by its When condition:
+                # the field takes the rest of the input.
+                raw = reader.read_to_end(path)
+                return _decode_str(raw, encoding, path)
             _check_field_length(reader, int(length), path)
             raw = reader.read_bytes(int(length), path)
             return _decode_str(raw, encoding, path)
@@ -415,7 +495,11 @@ def _decode_field(
         elif spec.array is not None and isinstance(spec.array.count, str):
             count_val = values.get(spec.array.count)
             if count_val is None:
-                raise DecodeError(f"Array {path} has no count", path=path)
+                # The count field was skipped by its When condition,
+                # so there is no count to read: the array takes the
+                # rest of the input, element by element (it is the
+                # last field; the compiler enforces that).
+                return _decode_greedy_array(spec, reader, byte_order, path)
             count = int(count_val)
         else:
             raise DecodeError(f"Array {path} has no count mechanism", path=path)

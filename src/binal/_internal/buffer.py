@@ -201,11 +201,27 @@ class Reader:
         """
         return self.remaining()
 
+    def at_eof(self) -> bool:
+        """True if no more bytes can be read.
+
+        A partial byte still counts as data: while a bit field is being
+        read, the current byte is not exhausted yet.
+        """
+        return self.pos >= len(self._data)
+
+    def bits_remaining(self) -> int:
+        """Bits left in the input (including a partial byte)."""
+        return (len(self._data) - self.pos) * 8 - self._bit_pos
+
     def offset(self) -> int:
         return self.pos
 
     def bytes_consumed(self) -> int:
         return self.pos + (1 if self._bit_pos else 0)
+
+    def bits_consumed(self) -> int:
+        """Bits consumed so far, including a partial byte."""
+        return self.pos * 8 + self._bit_pos
 
     def _fill(self, n: int) -> None:
         """Ensure ``n`` bytes are buffered from the current position.
