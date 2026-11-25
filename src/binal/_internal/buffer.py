@@ -29,6 +29,10 @@ class Writer:
         # placeholders recorded after bit fields -- correct.
         return len(self.data) + (1 if self._nbits else 0)
 
+    def tell_bits(self) -> int:
+        """Total bits written so far, including a partial byte."""
+        return len(self.data) * 8 + self._nbits
+
     def flush_bits(self) -> None:
         if self._nbits == 0:
             return

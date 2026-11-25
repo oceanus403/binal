@@ -27,6 +27,7 @@ from ._internal.encoder import (
 )
 from ._internal.stream import AsyncRecordReader, IncrementalParser, StreamReader
 from .errors import DecodeError, EncodeError, SchemaError, ValidationError
+from .layout import ModelLayout
 from .limits import Limits
 from .schema import FieldInfo, Schema
 
@@ -401,6 +402,18 @@ class BinaryModel:
 
     def encoded_size(self) -> int:
         return len(self.encode())
+
+    def layout(self) -> ModelLayout:
+        """The runtime layout of this instance's encoding.
+
+        Where each field actually lands: its path, byte and bit
+        offsets, byte and bit sizes, and nested layouts for nested
+        models and lists of models. Unlike ``schema()`` (static), this
+        reflects the instance's actual dynamic sizes.
+        """
+        from .layout import layout_of
+
+        return layout_of(self)
 
     @classmethod
     def schema(cls) -> Schema:

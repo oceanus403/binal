@@ -421,8 +421,13 @@ def encode_into(
     byte_order: str,
     path: str = "",
     offsets: dict[str, tuple[int, int]] | None = None,
+    bit_offsets: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, tuple[int, int]]:
-    """Encode ``instance`` into ``writer``. Returns field byte offsets."""
+    """Encode ``instance`` into ``writer``. Returns field byte offsets.
+
+    When ``bit_offsets`` is given it is filled with the bit range
+    (start, end) of each field, for layout introspection.
+    """
     if writer.depth >= writer.limits.max_nesting_depth:
         raise EncodeError(
             "Maximum nesting depth exceeded",
@@ -430,7 +435,9 @@ def encode_into(
         )
     writer.depth += 1
     try:
-        return _encode_into_inner(instance, writer, byte_order, path, offsets)
+        return _encode_into_inner(
+            instance, writer, byte_order, path, offsets, bit_offsets
+        )
     finally:
         writer.depth -= 1
 
@@ -441,6 +448,7 @@ def _encode_into_inner(
     byte_order: str,
     path: str = "",
     offsets: dict[str, tuple[int, int]] | None = None,
+    bit_offsets: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, tuple[int, int]]:
     specs = instance.__class__._binal_specs()  # type: ignore[attr-defined]
     specs_by_name = {s.name: s for s in specs}
@@ -452,6 +460,11 @@ def _encode_into_inner(
     checksum_placeholders: list[tuple[FieldSpec, int, int]] = []
     offset_placeholders: list[tuple[FieldSpec, int, int]] = []
 
+    def _record(name: str, start: int, bit_start: int) -> None:
+        offsets[name] = (start, writer.tell())
+        if bit_offsets is not None:
+            bit_offsets[name] = (bit_start, writer.tell_bits())
+
     for spec in specs:
         field_path = f"{path}.{spec.name}" if path else spec.name
         if spec.when is not None and not spec.when.matches(values):
@@ -459,20 +472,21 @@ def _encode_into_inner(
         if spec.align is not None:
             writer.align(spec.align.alignment)
         start = writer.tell()
+        bit_start = writer.tell_bits()
 
         if spec.magic is not None:
             writer.write_bytes(spec.magic.value)
-            offsets[spec.name] = (start, writer.tell())
+            _record(spec.name, start, bit_start)
             continue
         if spec.padding is not None:
             writer.write_bytes(b"\x00" * spec.padding.length)
-            offsets[spec.name] = (start, writer.tell())
+            _record(spec.name, start, bit_start)
             continue
         if spec.checksum is not None:
             size = spec.fixed_size or 4
             placeholder_pos = writer.tell()
             writer.write_bytes(b"\x00" * size)
-            offsets[spec.name] = (start, writer.tell())
+            _record(spec.name, start, bit_start)
             checksum_placeholders.append((spec, placeholder_pos, size))
             continue
         if spec.offset is not None:
@@ -482,7 +496,7 @@ def _encode_into_inner(
             size = spec.fixed_size or (spec.int_spec.bits // 8)
             placeholder_pos = writer.tell()
             writer.write_bytes(b"\x00" * size)
-            offsets[spec.name] = (start, writer.tell())
+            _record(spec.name, start, bit_start)
             offset_placeholders.append((spec, placeholder_pos, size))
             continue
         if spec.length_of is not None or spec.count_of is not None:
@@ -508,7 +522,7 @@ def _encode_into_inner(
                     f"Derived length field {field_path} needs an integer type",
                     path=field_path,
                 )
-            offsets[spec.name] = (start, writer.tell())
+            _record(spec.name, start, bit_start)
             continue
 
         value = values.get(spec.name)
@@ -526,7 +540,7 @@ def _encode_into_inner(
             specs_by_name,
             values,
         )
-        offsets[spec.name] = (start, writer.tell())
+        _record(spec.name, start, bit_start)
 
     # Patch offsets now that every target field is encoded. Offsets are
     # patched before checksums so a checksum covering an offset field

@@ -30,6 +30,7 @@ from .fields import (
     Terminated,
     When,
 )
+from .layout import FieldLayout, ModelLayout
 from .limits import Limits
 from .model import AsyncReader, AsyncWriter, BinaryModel
 from .schema import FieldInfo, Schema
@@ -101,6 +102,7 @@ __all__ = [
     "EncodeError",
     "EnumField",
     "FieldInfo",
+    "FieldLayout",
     "Fixed",
     "Float16",
     "Float32",
@@ -120,6 +122,7 @@ __all__ = [
     "Magic",
     "MaxLength",
     "MinLength",
+    "ModelLayout",
     "NullTerminated",
     "Offset",
     "Padding",
