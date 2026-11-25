@@ -30,6 +30,7 @@ from .fields import (
     Terminated,
     When,
 )
+from .io import BinaryReader, BinaryWriter
 from .layout import FieldLayout, ModelLayout
 from .limits import Limits
 from .model import AsyncReader, AsyncWriter, BinaryModel
@@ -87,6 +88,8 @@ __all__ = [
     "AsyncWriter",
     "BinalError",
     "BinaryModel",
+    "BinaryReader",
+    "BinaryWriter",
     "BitModel",
     "Bits",
     "Bool8",
