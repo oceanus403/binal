@@ -757,8 +757,10 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
         if spec.count_of is not None:
             unordered_refs.append((spec.name, spec.count_of.field))
         if spec.checksum is not None:
+            # A checksum is verified when it is read, so the fields it
+            # covers must already have been read: they must be earlier.
             for ref in spec.checksum.fields:
-                unordered_refs.append((spec.name, ref))
+                ordered_refs.append((spec.name, ref))
 
     for referrer, ref in ordered_refs + unordered_refs:
         if ref not in specs_by_name:
