@@ -381,6 +381,14 @@ def _compile_element(ann: Any, name: str) -> FieldSpec:
             sub.constraints.append(meta)
     _parse_primitive_spec(sub, base, metadata)
     _validate_markers(sub, base)
+    # Codec element: the codec's storage satisfies the type requirement.
+    if sub.codec is not None:
+        storage = getattr(sub.codec, "storage", None)
+        if storage is None:
+            raise SchemaError(f"Field '{name}': codec has no storage type")
+        sub.codec_storage_spec = _compile_storage(storage, name)
+        sub.kind = "codec"
+        return sub
     # Nested model element.
     if isinstance(base, type):
         try:

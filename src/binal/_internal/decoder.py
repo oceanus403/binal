@@ -4,22 +4,110 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..errors import DecodeError, ValidationError
+from ..errors import BinalError, DecodeError, ValidationError
 from ..types import IntegerCodec
 from .buffer import Reader
-from .compiler import FieldSpec, split_annotated
+from .compiler import FieldSpec, prefix_spec
 from .encoder import check_constraints, derived_length
 
 
-def _prefix_int_spec(prefix_type: Any) -> IntegerCodec:
-    _base, meta = split_annotated(prefix_type)
-    for m in meta:
-        if isinstance(m, IntegerCodec):
-            return m
-    return IntegerCodec(bits=16, signed=False)
+def _read_prefix(reader: Reader, prefix_type: Any, byte_order: str, path: str) -> int:
+    """Read a length/count prefix using its declared integer/varint type."""
+    codec = prefix_spec(prefix_type)
+    if isinstance(codec, IntegerCodec):
+        return reader.read_int(
+            codec.bits, codec.signed, codec.byte_order or byte_order, path
+        )
+    return reader.read_varint(codec.kind, codec.zigzag, bits=codec.bits, path=path)
+
+
+def _check_field_length(reader: Reader, length: int, path: str) -> None:
+    if length < 0:
+        raise DecodeError(
+            f"Negative length {length}",
+            path=path,
+            offset=reader.pos,
+            expected="a non-negative length",
+            received=length,
+            reason="Negative length",
+        )
+    if length > reader.limits.max_field_length:
+        raise DecodeError(
+            f"Field length {length} exceeds limit {reader.limits.max_field_length}",
+            path=path,
+            expected=f"at most {reader.limits.max_field_length}",
+            received=length,
+            reason="Field too large",
+        )
+
+
+def _decode_str(raw: bytes, encoding: str, path: str) -> str:
+    try:
+        return raw.decode(encoding)
+    except (UnicodeDecodeError, LookupError) as exc:
+        raise DecodeError(
+            f"Cannot decode string with {encoding}: {exc}",
+            path=path,
+            received=raw,
+            reason="Invalid string encoding",
+        ) from exc
+
+
+def _min_element_bytes(elem_spec: FieldSpec) -> int:
+    """Minimum bytes one list element can occupy (0 if unknown)."""
+    if elem_spec.kind == "bit":
+        return 0
+    if elem_spec.kind == "varint":
+        return 1
+    if elem_spec.int_spec is not None:
+        return elem_spec.int_spec.bits // 8
+    if elem_spec.float_spec is not None:
+        return elem_spec.float_spec.bits // 8
+    if elem_spec.kind == "bool":
+        return 1
+    if elem_spec.kind == "enum":
+        if elem_spec.int_spec is not None:
+            return elem_spec.int_spec.bits // 8
+        return 1
+    if elem_spec.kind == "model" and elem_spec.nested is not None:
+        size = elem_spec.nested.fixed_size()
+        return size if size is not None else 0
+    if elem_spec.kind in ("bytes", "str"):
+        if elem_spec.fixed is not None:
+            return elem_spec.fixed.length
+        if elem_spec.prefixed is not None:
+            codec = prefix_spec(elem_spec.prefixed.prefix_type)
+            if isinstance(codec, IntegerCodec):
+                return codec.bits // 8
+            return 1
+        if elem_spec.null_terminated is not None:
+            return 1
+        return 0
+    if elem_spec.kind == "codec" and elem_spec.codec_storage_spec is not None:
+        return _min_element_bytes(elem_spec.codec_storage_spec)
+    return 0
 
 
 def decode_into(
+    cls: Any,
+    reader: Reader,
+    byte_order: str,
+    path: str = "",
+) -> Any:
+    if reader.depth >= reader.limits.max_nesting_depth:
+        raise DecodeError(
+            "Maximum nesting depth exceeded",
+            path=path or cls.__name__,
+            reason="Maximum nesting depth exceeded",
+        )
+    reader.depth += 1
+    try:
+        return _decode_into_inner(cls, reader, byte_order, path)
+    finally:
+        reader.depth -= 1
+
+
+def _decode_into_inner(
     cls: Any,
     reader: Reader,
     byte_order: str,
@@ -30,6 +118,7 @@ def decode_into(
     values: dict[str, Any] = {}
     offsets: dict[str, tuple[int, int]] = {}
     checksum_specs: list[FieldSpec] = []
+    skipped: set[str] = set()
 
     for spec in specs:
         field_path = f"{path}.{spec.name}" if path else spec.name
@@ -37,11 +126,21 @@ def decode_into(
             cond = values.get(spec.when.field)
             if cond != spec.when.equals:
                 values[spec.name] = None
+                skipped.add(spec.name)
                 continue
         if spec.align is not None:
             reader.align_byte()
             while reader.pos % spec.align.alignment != 0:
-                reader.read_bytes(1, field_path)
+                byte = reader.read_bytes(1, field_path)
+                if byte != b"\x00":
+                    raise DecodeError(
+                        "Non-zero alignment padding",
+                        path=field_path,
+                        offset=reader.pos - 1,
+                        expected="zero bytes",
+                        received=byte,
+                        reason="Non-zero alignment padding",
+                    )
         start = reader.pos
 
         if spec.magic is not None:
@@ -52,6 +151,7 @@ def decode_into(
                     path=field_path,
                     offset=start,
                     expected=spec.magic.value,
+                    received=raw,
                     reason="Magic bytes mismatch",
                 )
             values[spec.name] = spec.magic.value
@@ -59,6 +159,15 @@ def decode_into(
             continue
         if spec.padding is not None:
             raw = reader.read_bytes(spec.padding.length, field_path)
+            if any(raw):
+                raise DecodeError(
+                    "Non-zero padding bytes",
+                    path=field_path,
+                    offset=start,
+                    expected="zero bytes",
+                    received=raw,
+                    reason="Non-zero padding bytes",
+                )
             values[spec.name] = raw
             offsets[spec.name] = (start, reader.pos)
             continue
@@ -96,10 +205,15 @@ def decode_into(
             spec, reader, byte_order, field_path, values, specs_by_name
         )
         values[spec.name] = value
-        offsets[spec.name] = (start, reader.pos)
+        # bytes_consumed() counts a partially-read byte, so a bit
+        # field's recorded range includes its final partial byte.
+        offsets[spec.name] = (start, reader.bytes_consumed())
 
-    # Verify derived lengths.
+    # Verify derived lengths/counts. A derived field whose When
+    # condition was false is absent, so there is nothing to verify.
     for spec in specs:
+        if spec.name in skipped:
+            continue
         if spec.length_of is not None:
             target = values.get(spec.length_of.field)
             target_spec = specs_by_name.get(spec.length_of.field)
@@ -110,7 +224,7 @@ def decode_into(
                     path=spec.name,
                     offset=None,
                     expected=expected,
-                    available=values.get(spec.name),
+                    received=values.get(spec.name),
                     reason="Derived length mismatch",
                 )
         if spec.count_of is not None:
@@ -121,7 +235,7 @@ def decode_into(
                     "Derived count mismatch",
                     path=spec.name,
                     expected=expected,
-                    available=values.get(spec.name),
+                    received=values.get(spec.name),
                     reason="Derived count mismatch",
                 )
 
@@ -139,7 +253,7 @@ def decode_into(
                 "Checksum mismatch",
                 path=spec.name,
                 expected=expected,
-                available=values.get(spec.name),
+                received=values.get(spec.name),
                 reason="Checksum mismatch",
             )
 
@@ -148,7 +262,8 @@ def decode_into(
         if spec.name in values and values[spec.name] is not None:
             if spec.magic is not None or spec.padding is not None:
                 continue
-            check_constraints(spec, values[spec.name], spec.name)
+            field_path = f"{path}.{spec.name}" if path else spec.name
+            check_constraints(spec, values[spec.name], field_path)
 
     instance = object.__new__(cls)
     instance.__dict__.update(values)
@@ -169,8 +284,18 @@ def _decode_field(
         storage_spec = spec.codec_storage_spec
         if storage_spec is None:
             raise DecodeError(f"Codec for {path} has no storage type", path=path)
-        storage_value = _decode_storage(storage_spec, reader, byte_order, path)
-        return codec.decode(storage_value)
+        storage_value = _decode_storage(
+            storage_spec, reader, byte_order, path, values, specs_by_name
+        )
+        try:
+            return codec.decode(storage_value)
+        except BinalError:
+            raise
+        except Exception as exc:
+            raise DecodeError(
+                f"Codec for {path} failed to decode {storage_value!r}: {exc}",
+                path=path,
+            ) from exc
 
     if spec.kind == "int" and spec.int_spec is not None:
         value = reader.read_int(
@@ -194,7 +319,11 @@ def _decode_field(
         raw = reader.read_bytes(1, path)
         if raw[0] not in (0, 1):
             raise DecodeError(
-                "Invalid boolean byte", path=path, expected="0 or 1", available=raw[0]
+                "Invalid boolean byte",
+                path=path,
+                expected="0 or 1",
+                received=raw[0],
+                reason="Invalid boolean byte",
             )
         return bool(raw[0])
     if spec.kind == "bit":
@@ -203,22 +332,30 @@ def _decode_field(
         # bool bit fields decode to bool.
         if spec.origin is bool:
             return bool(raw)
+        if spec.bits is not None and spec.bits.signed and raw & (1 << (width - 1)):
+            return raw - (1 << width)
         return raw
     if spec.kind == "bytes":
         if spec.prefixed is not None:
-            prefix = _prefix_int_spec(spec.prefixed.prefix_type)
-            length = reader.read_int(prefix.bits, prefix.signed, byte_order, path)
+            length = _read_prefix(reader, spec.prefixed.prefix_type, byte_order, path)
+            _check_field_length(reader, length, path)
             return reader.read_bytes(length, path)
         if spec.fixed is not None:
-            return reader.read_bytes(spec.fixed.length, path)
+            raw = reader.read_bytes(spec.fixed.length, path)
+            # Fixed bytes are zero-padded on encode; strip the padding
+            # so decode(encode(x)) == x. Values with meaningful trailing
+            # zero bytes need Prefixed or Sized instead.
+            return raw.rstrip(b"\x00")
         if spec.sized is not None:
             length = values.get(spec.sized.field)
             if length is None:
                 raise DecodeError(f"Sized field {path} has no length", path=path)
+            _check_field_length(reader, int(length), path)
             return reader.read_bytes(int(length), path)
         # Greedy: read remaining bytes.
         remaining = reader.remaining()
-        return reader.read_bytes(remaining, path)
+        _check_field_length(reader, remaining, path)
+        return reader.read_to_end(path)
     if spec.kind == "str":
         encoding = (
             (spec.fixed.encoding if spec.fixed else None)
@@ -227,13 +364,33 @@ def _decode_field(
             or "utf-8"
         )
         if spec.prefixed is not None:
-            prefix = _prefix_int_spec(spec.prefixed.prefix_type)
-            length = reader.read_int(prefix.bits, prefix.signed, byte_order, path)
+            length = _read_prefix(reader, spec.prefixed.prefix_type, byte_order, path)
+            _check_field_length(reader, length, path)
             raw = reader.read_bytes(length, path)
-            return raw.decode(encoding)
+            return _decode_str(raw, encoding, path)
         if spec.fixed is not None:
             raw = reader.read_bytes(spec.fixed.length, path)
-            return raw.split(b"\x00", 1)[0].decode(encoding)
+            if encoding in (
+                "utf-16",
+                "utf-16-le",
+                "utf-16-be",
+                "utf-32",
+                "utf-32-le",
+                "utf-32-be",
+            ):
+                # Multi-byte encodings contain NUL bytes inside ordinary
+                # characters; strip trailing NUL characters instead.
+                return _decode_str(raw, encoding, path).rstrip("\x00")
+            head, sep, tail = raw.partition(b"\x00")
+            if sep and any(tail):
+                raise DecodeError(
+                    "Non-zero bytes after NUL in fixed string",
+                    path=path,
+                    expected="zero padding after the terminating NUL",
+                    received=raw,
+                    reason="Non-zero bytes after NUL in fixed string",
+                )
+            return _decode_str(head, encoding, path)
         if spec.null_terminated is not None:
             buf = bytearray()
             while True:
@@ -241,18 +398,18 @@ def _decode_field(
                 if byte == b"\x00":
                     break
                 buf.extend(byte)
-            return bytes(buf).decode(encoding)
+            return _decode_str(bytes(buf), encoding, path)
         if spec.sized is not None:
             length = values.get(spec.sized.field)
             if length is None:
                 raise DecodeError(f"Sized field {path} has no length", path=path)
+            _check_field_length(reader, int(length), path)
             raw = reader.read_bytes(int(length), path)
-            return raw.decode(encoding)
+            return _decode_str(raw, encoding, path)
         raise DecodeError(f"String field {path} needs a length mechanism", path=path)
     if spec.kind == "list":
         if spec.array is not None and spec.array.count_prefix is not None:
-            prefix = _prefix_int_spec(spec.array.count_prefix)
-            count = reader.read_int(prefix.bits, prefix.signed, byte_order, path)
+            count = _read_prefix(reader, spec.array.count_prefix, byte_order, path)
         elif spec.array is not None and isinstance(spec.array.count, int):
             count = spec.array.count
         elif spec.array is not None and isinstance(spec.array.count, str):
@@ -262,9 +419,40 @@ def _decode_field(
             count = int(count_val)
         else:
             raise DecodeError(f"Array {path} has no count mechanism", path=path)
+        if count < 0:
+            raise DecodeError(
+                f"Negative count {count}",
+                path=path,
+                offset=reader.pos,
+                expected="a non-negative count",
+                received=count,
+                reason="Negative count",
+            )
+        if count > reader.limits.max_collection_size:
+            raise DecodeError(
+                f"Collection size {count} exceeds limit "
+                f"{reader.limits.max_collection_size}",
+                path=path,
+                expected=f"at most {reader.limits.max_collection_size}",
+                received=count,
+                reason="Collection too large",
+            )
         elem_spec = spec.element_spec
         if elem_spec is None:
             raise DecodeError(f"No element spec for {path}", path=path)
+        # A claimed count that cannot possibly fit in the remaining
+        # input fails fast instead of looping (this also bounds
+        # zero-size elements, which consume no input at all).
+        min_size = _min_element_bytes(elem_spec)
+        if min_size and count * min_size > reader.remaining():
+            raise DecodeError(
+                f"Collection {path} of {count} elements does not fit in "
+                f"the remaining input",
+                path=path,
+                expected=f"at least {count * min_size} bytes",
+                available=reader.remaining(),
+                reason="Collection too large for input",
+            )
         items: list[Any] = []
         for i in range(count):
             items.append(_decode_element(elem_spec, reader, byte_order, f"{path}[{i}]"))
@@ -284,7 +472,7 @@ def _decode_field(
                 f"Unknown enum value {raw} for {spec.enum_type.__name__}",
                 path=path,
                 expected=f"a value of {spec.enum_type.__name__}",
-                available=raw,
+                received=raw,
                 reason="Unknown enum value",
             ) from None
     if spec.kind == "union":
@@ -305,25 +493,60 @@ def _decode_field(
 
 
 def _decode_storage(
-    storage_spec: FieldSpec, reader: Reader, byte_order: str, path: str
+    storage_spec: FieldSpec,
+    reader: Reader,
+    byte_order: str,
+    path: str,
+    values: dict[str, Any],
+    specs_by_name: dict[str, FieldSpec],
 ) -> Any:
-    if storage_spec.kind == "model" and storage_spec.nested is not None:
-        return decode_into(storage_spec.nested, reader, byte_order, path)
-    if storage_spec.int_spec is not None:
-        return reader.read_int(
-            storage_spec.int_spec.bits,
-            storage_spec.int_spec.signed,
-            storage_spec.int_spec.byte_order or byte_order,
-            path,
-        )
-    if storage_spec.float_spec is not None:
-        return reader.read_float(storage_spec.float_spec.bits, byte_order, path)
+    try:
+        if storage_spec.kind in ("bytes", "str"):
+            return _decode_field(
+                storage_spec, reader, byte_order, path, values, specs_by_name
+            )
+        if storage_spec.kind == "model" and storage_spec.nested is not None:
+            return decode_into(storage_spec.nested, reader, byte_order, path)
+        if storage_spec.int_spec is not None:
+            return reader.read_int(
+                storage_spec.int_spec.bits,
+                storage_spec.int_spec.signed,
+                storage_spec.int_spec.byte_order or byte_order,
+                path,
+            )
+        if storage_spec.float_spec is not None:
+            return reader.read_float(storage_spec.float_spec.bits, byte_order, path)
+    except BinalError:
+        raise
+    except Exception as exc:
+        raise DecodeError(
+            f"Cannot decode storage value for {path}: {exc}", path=path
+        ) from exc
     raise DecodeError(f"Unsupported codec storage type for {path}", path=path)
 
 
 def _decode_element(
     elem_spec: FieldSpec, reader: Reader, byte_order: str, path: str
 ) -> Any:
+    if elem_spec.kind == "codec" and elem_spec.codec is not None:
+        codec = (
+            elem_spec.codec
+            if not isinstance(elem_spec.codec, type)
+            else elem_spec.codec()
+        )
+        storage_spec = elem_spec.codec_storage_spec
+        if storage_spec is None:
+            raise DecodeError(f"Codec for {path} has no storage type", path=path)
+        storage_value = _decode_storage(storage_spec, reader, byte_order, path, {}, {})
+        try:
+            return codec.decode(storage_value)
+        except BinalError:
+            raise
+        except Exception as exc:
+            raise DecodeError(
+                f"Codec for {path} failed to decode {storage_value!r}: {exc}",
+                path=path,
+            ) from exc
     if elem_spec.kind == "model" and elem_spec.nested is not None:
         return decode_into(elem_spec.nested, reader, byte_order, path)
     if elem_spec.kind == "enum" and elem_spec.enum_type is not None:
@@ -331,23 +554,109 @@ def _decode_element(
         raw = reader.read_int(underlying.bits, underlying.signed, byte_order, path)
         try:
             return elem_spec.enum_type(raw)
-        except ValueError as exc:
-            raise DecodeError(f"Unknown enum value {raw}", path=path) from exc
+        except ValueError:
+            on_unknown = (
+                elem_spec.enum_field.on_unknown if elem_spec.enum_field else "raise"
+            )
+            if on_unknown == "keep":
+                return raw
+            raise DecodeError(
+                f"Unknown enum value {raw} for {elem_spec.enum_type.__name__}",
+                path=path,
+                expected=f"a value of {elem_spec.enum_type.__name__}",
+                received=raw,
+                reason="Unknown enum value",
+            ) from None
+    if elem_spec.kind == "varint" and elem_spec.varint_spec is not None:
+        return reader.read_varint(
+            elem_spec.varint_spec.kind,
+            elem_spec.varint_spec.zigzag,
+            bits=elem_spec.varint_spec.bits,
+            path=path,
+        )
     if elem_spec.int_spec is not None:
-        return reader.read_int(
+        value = reader.read_int(
             elem_spec.int_spec.bits,
             elem_spec.int_spec.signed,
             elem_spec.int_spec.byte_order or byte_order,
             path,
         )
+        _check_int_range(elem_spec, value, path)
+        return value
     if elem_spec.float_spec is not None:
         return reader.read_float(elem_spec.float_spec.bits, byte_order, path)
     if elem_spec.kind == "bool":
-        return bool(reader.read_bytes(1, path)[0])
+        raw = reader.read_bytes(1, path)
+        if raw[0] not in (0, 1):
+            raise DecodeError(
+                "Invalid boolean byte",
+                path=path,
+                expected="0 or 1",
+                received=raw[0],
+                reason="Invalid boolean byte",
+            )
+        return bool(raw[0])
+    if elem_spec.kind == "bit":
+        width = elem_spec.bits.width if elem_spec.bits else 1
+        raw = reader.read_bits(width, path)
+        if elem_spec.origin is bool:
+            return bool(raw)
+        if (
+            elem_spec.bits is not None
+            and elem_spec.bits.signed
+            and raw & (1 << (width - 1))
+        ):
+            return raw - (1 << width)
+        return raw
     if elem_spec.kind == "bytes":
-        # Greedy element not supported; treat as error.
+        if elem_spec.prefixed is not None:
+            length = _read_prefix(
+                reader, elem_spec.prefixed.prefix_type, byte_order, path
+            )
+            _check_field_length(reader, length, path)
+            return reader.read_bytes(length, path)
+        if elem_spec.fixed is not None:
+            raw = reader.read_bytes(elem_spec.fixed.length, path)
+            return raw.rstrip(b"\x00")
         raise DecodeError(f"Unsupported bytes array element for {path}", path=path)
     if elem_spec.kind == "str":
+        encoding = (
+            (elem_spec.fixed.encoding if elem_spec.fixed else None)
+            or (elem_spec.prefixed.encoding if elem_spec.prefixed else None)
+            or (
+                elem_spec.null_terminated.encoding
+                if elem_spec.null_terminated
+                else None
+            )
+            or "utf-8"
+        )
+        if elem_spec.prefixed is not None:
+            length = _read_prefix(
+                reader, elem_spec.prefixed.prefix_type, byte_order, path
+            )
+            _check_field_length(reader, length, path)
+            raw = reader.read_bytes(length, path)
+            return _decode_str(raw, encoding, path)
+        if elem_spec.fixed is not None:
+            raw = reader.read_bytes(elem_spec.fixed.length, path)
+            head, sep, tail = raw.partition(b"\x00")
+            if sep and any(tail):
+                raise DecodeError(
+                    "Non-zero bytes after NUL in fixed string",
+                    path=path,
+                    expected="zero padding after the terminating NUL",
+                    received=raw,
+                    reason="Non-zero bytes after NUL in fixed string",
+                )
+            return _decode_str(head, encoding, path)
+        if elem_spec.null_terminated is not None:
+            buf = bytearray()
+            while True:
+                byte = reader.read_bytes(1, path)
+                if byte == b"\x00":
+                    break
+                buf.extend(byte)
+            return _decode_str(bytes(buf), encoding, path)
         raise DecodeError(f"Unsupported str array element for {path}", path=path)
     raise DecodeError(f"Unsupported array element type for {path}", path=path)
 
