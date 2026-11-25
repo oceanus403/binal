@@ -3,23 +3,125 @@
 from __future__ import annotations
 
 import copy
+import typing
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any, BinaryIO, Self, TypeVar
+from typing import Any, BinaryIO, Self, TypeVar, cast
 
 from ._internal.buffer import Reader, Writer
-from ._internal.compiler import FieldSpec, compile_fields, compute_fixed_size
+from ._internal.compiler import (
+    FieldSpec,
+    compile_fields,
+    compute_field_layout,
+    compute_fixed_size,
+)
 from ._internal.decoder import decode_into
 from ._internal.encoder import (
+    check_bit_range,
     check_constraints,
+    check_float_range,
+    check_varint_range,
     derived_length,
     encode_into,
     int_range,
 )
-from .errors import DecodeError, ValidationError
+from .errors import DecodeError, EncodeError, SchemaError, ValidationError
+from .limits import Limits
 from .schema import FieldInfo, Schema
 
 T = TypeVar("T", bound="BinaryModel")
+
+
+def _validate_value(spec: FieldSpec, value: Any, path: str) -> None:
+    """Strictly validate one constructed value against its field spec.
+
+    No implicit conversions: an int field takes an ``int`` (not a bool,
+    float, or str), a bool field takes a ``bool``, and so on. Numeric
+    ranges are checked for every numeric kind, including bit fields and
+    varints.
+    """
+    kind = spec.kind
+    if kind == "int" and spec.int_spec is not None:
+        if type(value) is not int:
+            raise ValidationError("", path=path, expected="an integer", received=value)
+        lo, hi = int_range(spec)
+        if not (lo <= value <= hi):
+            raise ValidationError(
+                "", path=path, expected=f"integer between {lo} and {hi}", received=value
+            )
+        return
+    if kind == "varint" and spec.varint_spec is not None:
+        if type(value) is not int:
+            raise ValidationError("", path=path, expected="an integer", received=value)
+        check_varint_range(spec, value, path)
+        return
+    if kind == "float" and spec.float_spec is not None:
+        if type(value) is bool or not isinstance(value, (int, float)):
+            raise ValidationError("", path=path, expected="a float", received=value)
+        check_float_range(spec, value, path)
+        return
+    if kind == "bool":
+        if type(value) is not bool:
+            raise ValidationError("", path=path, expected="a bool", received=value)
+        return
+    if kind == "bit":
+        if spec.origin is bool:
+            if type(value) is not bool:
+                raise ValidationError("", path=path, expected="a bool", received=value)
+        else:
+            if type(value) is not int:
+                raise ValidationError(
+                    "", path=path, expected="an integer", received=value
+                )
+            check_bit_range(spec, value, path)
+        return
+    if kind == "bytes":
+        if not isinstance(value, (bytes, bytearray)):
+            raise ValidationError("", path=path, expected="bytes", received=value)
+        return
+    if kind == "str":
+        if type(value) is not str:
+            raise ValidationError("", path=path, expected="a str", received=value)
+        return
+    if kind == "list":
+        if not isinstance(value, (list, tuple)):
+            raise ValidationError("", path=path, expected="a list", received=value)
+        if spec.element_spec is not None:
+            for i, item in enumerate(cast(list[Any], value)):
+                _validate_value(spec.element_spec, item, f"{path}[{i}]")
+        return
+    if kind == "model" and spec.nested is not None:
+        if not isinstance(value, spec.nested):
+            raise ValidationError(
+                "",
+                path=path,
+                expected=f"a {spec.nested.__name__}",
+                received=value,
+            )
+        return
+    if kind == "enum" and spec.enum_type is not None:
+        if isinstance(value, spec.enum_type):
+            return
+        if type(value) is int:
+            if spec.int_spec is not None:
+                lo, hi = int_range(spec)
+                if not (lo <= value <= hi):
+                    raise ValidationError(
+                        "",
+                        path=path,
+                        expected=f"integer between {lo} and {hi}",
+                        received=value,
+                    )
+            return
+        raise ValidationError(
+            "",
+            path=path,
+            expected=f"a {spec.enum_type.__name__} member or integer",
+            received=value,
+        )
+    if kind == "codec":
+        # The codec defines its own value domain; its encode() validates.
+        return
 
 
 class BinaryModel:
@@ -34,15 +136,37 @@ class BinaryModel:
 
     _binal_byte_order: str = "big"
     _binal_bit_order: str = "msb"
+    _binal_limits: Limits = Limits()
     _binal_specs_cache: list[FieldSpec] | None = None
 
     def __init_subclass__(
-        cls, byte_order: str = "big", bit_order: str = "msb", **kwargs: Any
+        cls,
+        byte_order: str = "big",
+        bit_order: str = "msb",
+        limits: Limits | None = None,
+        **kwargs: Any,
     ) -> None:
         super().__init_subclass__(**kwargs)
+        if byte_order not in ("big", "little"):
+            raise SchemaError(
+                f"byte_order must be 'big' or 'little', got {byte_order!r}"
+            )
+        if bit_order not in ("msb", "lsb"):
+            raise SchemaError(f"bit_order must be 'msb' or 'lsb', got {bit_order!r}")
         cls._binal_byte_order = byte_order
         cls._binal_bit_order = bit_order
+        cls._binal_limits = limits if limits is not None else Limits()
         cls._binal_specs_cache = None
+        # Compile eagerly so schema mistakes fail at class definition.
+        # If the annotations cannot be resolved yet (a forward reference
+        # to a class defined later, including the class itself), defer
+        # compilation to first use. Resolution can fail with several
+        # exception types, so any failure defers.
+        try:
+            hints = typing.get_type_hints(cls, include_extras=True)
+        except Exception:  # noqa: BLE001 - any resolution failure defers
+            return
+        cls._binal_specs_cache = compile_fields(cls, hints=hints)
 
     @classmethod
     def _binal_specs(cls) -> list[FieldSpec]:
@@ -103,26 +227,34 @@ class BinaryModel:
             elif spec.checksum is not None:
                 object.__setattr__(self, spec.name, 0)
 
-        # Validate.
+        # Validate. A field whose When condition is false is absent on
+        # the wire; its value is stored but not validated.
         for spec in init_specs:
             value = values.get(spec.name)
             if value is None:
                 continue
-            check_constraints(spec, value, f"{type(self).__name__}.{spec.name}")
-            if spec.int_spec is not None and isinstance(value, int):
-                lo, hi = int_range(spec)
-                if not (lo <= value <= hi):
-                    raise ValidationError(
-                        "",
-                        path=f"{type(self).__name__}.{spec.name}",
-                        expected=f"integer between {lo} and {hi}",
-                        received=value,
-                    )
+            if (
+                spec.when is not None
+                and values.get(spec.when.field) != spec.when.equals
+            ):
+                continue
+            path = f"{type(self).__name__}.{spec.name}"
+            check_constraints(spec, value, path)
+            _validate_value(spec, value, path)
 
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):
             return NotImplemented
-        return self.__dict__ == other.__dict__
+        # Compare init fields only: derived values (lengths, counts,
+        # checksums) are functions of them, so a fresh instance and a
+        # decoded one compare equal even though their stored derived
+        # values differ (0 vs. the computed digest).
+        for spec in self.__class__._binal_specs():
+            if not spec.is_init_field:
+                continue
+            if getattr(self, spec.name, None) != getattr(other, spec.name, None):
+                return False
+        return True
 
     def __repr__(self) -> str:
         specs = self.__class__._binal_specs()
@@ -136,21 +268,49 @@ class BinaryModel:
     # -- Encoding / decoding -------------------------------------------------
 
     def encode(self) -> bytes:
-        writer = Writer(bit_order=self.__class__._binal_bit_order)
-        encode_into(self, writer, self.__class__._binal_byte_order, type(self).__name__)
+        writer = Writer(
+            bit_order=self.__class__._binal_bit_order,
+            limits=self.__class__._binal_limits,
+        )
+        try:
+            encode_into(
+                self, writer, self.__class__._binal_byte_order, type(self).__name__
+            )
+        except RecursionError as exc:
+            raise EncodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=type(self).__name__,
+            ) from exc
         return writer.bytes()
 
     @classmethod
     def decode(cls, data: bytes | bytearray | memoryview) -> Self:
-        reader = Reader(bytes(data), bit_order=cls._binal_bit_order)
-        instance = decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+        raw = bytes(data)
+        if len(raw) > cls._binal_limits.max_model_size:
+            raise DecodeError(
+                f"Model size {len(raw)} exceeds limit "
+                f"{cls._binal_limits.max_model_size}",
+                path=cls.__name__,
+                expected=f"at most {cls._binal_limits.max_model_size}",
+                available=len(raw),
+                reason="Model too large",
+            )
+        reader = Reader(raw, bit_order=cls._binal_bit_order, limits=cls._binal_limits)
+        try:
+            instance = decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+        except RecursionError as exc:
+            raise DecodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=cls.__name__,
+                reason="Maximum nesting depth exceeded",
+            ) from exc
         # Reject trailing data.
         remaining = reader.remaining()
         if remaining:
             raise DecodeError(
                 "Unexpected trailing data",
                 path=cls.__name__,
-                offset=reader.pos,
+                offset=reader.bytes_consumed(),
                 expected=0,
                 available=remaining,
                 reason="Unexpected trailing data",
@@ -167,21 +327,15 @@ class BinaryModel:
     @classmethod
     def schema(cls) -> Schema:
         specs = cls._binal_specs()
+        layout = compute_field_layout(specs)
         fields: list[FieldInfo] = []
-        offset: int | None = 0
-        for spec in specs:
-            field_offset = offset
-            if spec.fixed_size is None or spec.when is not None:
-                field_offset = None
-                offset = None
-            elif offset is not None:
-                offset += spec.fixed_size
+        for spec, (offset, size) in zip(specs, layout):
             fields.append(
                 FieldInfo(
                     name=spec.name,
                     type_name=_type_name(spec),
-                    offset=field_offset,
-                    size=spec.fixed_size,
+                    offset=offset,
+                    size=size,
                     metadata=tuple(spec.metadata),
                 )
             )
@@ -297,14 +451,6 @@ class BitModel(BinaryModel):
 
     Fields use ``Annotated[int, Bits(n)]`` or ``Annotated[bool, Bits(1)]``.
     """
-
-    _binal_byte_order: str = "big"
-    _binal_bit_order: str = "msb"
-
-    def __init_subclass__(
-        cls, byte_order: str = "big", bit_order: str = "msb", **kwargs: Any
-    ) -> None:
-        super().__init_subclass__(byte_order=byte_order, bit_order=bit_order, **kwargs)
 
 
 __all__ = ["BinaryModel", "BitModel"]

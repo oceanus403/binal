@@ -12,7 +12,10 @@ def test_schema_introspection():
     assert schema.model_name == "Packet"
     assert schema.field("version").offset == 0
     assert schema.field("version").size == 1
-    assert schema.field("payload").offset is None
+    # A prefixed field starts at a known offset (1) even though its size
+    # is dynamic.
+    assert schema.field("payload").offset == 1
+    assert schema.field("payload").size is None
     assert schema.fixed_size is None
 
 
