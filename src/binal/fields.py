@@ -1,0 +1,202 @@
+"""Field markers used inside ``Annotated`` type annotations."""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+class Prefixed:
+    """Length-prefixed field.
+
+    ``Prefixed(UInt16)`` writes a length prefix using the given integer
+    type, followed by the field data. For strings, ``encoding`` selects
+    the text encoding.
+    """
+
+    def __init__(self, prefix_type: Any, encoding: str | None = None) -> None:
+        self.prefix_type = prefix_type
+        self.encoding = encoding
+
+    def __repr__(self) -> str:
+        return f"Prefixed({self.prefix_type!r}, encoding={self.encoding!r})"
+
+
+class Fixed:
+    """Fixed-length field, padded with zero bytes."""
+
+    def __init__(self, length: int, encoding: str | None = None) -> None:
+        self.length = length
+        self.encoding = encoding
+
+    def __repr__(self) -> str:
+        return f"Fixed({self.length!r}, encoding={self.encoding!r})"
+
+
+class NullTerminated:
+    """Null-terminated string field."""
+
+    def __init__(self, encoding: str = "utf-8") -> None:
+        self.encoding = encoding
+
+    def __repr__(self) -> str:
+        return f"NullTerminated(encoding={self.encoding!r})"
+
+
+class Array:
+    """Collection field.
+
+    ``Array(count=16)`` is fixed-length, ``Array(count_prefix=UInt16)``
+    prefixes the element count, and ``Array(count="n")`` reads the count
+    from an earlier field named ``n``.
+    """
+
+    def __init__(
+        self,
+        count: int | str | None = None,
+        count_prefix: Any = None,
+    ) -> None:
+        self.count = count
+        self.count_prefix = count_prefix
+
+    def __repr__(self) -> str:
+        return f"Array(count={self.count!r}, count_prefix={self.count_prefix!r})"
+
+
+class Bits:
+    """Bit field of ``width`` bits, for use in :class:`BitModel`."""
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+
+    def __repr__(self) -> str:
+        return f"Bits({self.width!r})"
+
+
+class EnumField:
+    """Enumeration field backed by an integer type.
+
+    ``on_unknown`` controls decoding of values not in the enum:
+    ``"raise"`` (default) raises a decode error, ``"keep"`` keeps the
+    raw integer value.
+    """
+
+    def __init__(self, underlying: Any, on_unknown: str = "raise") -> None:
+        self.underlying = underlying
+        self.on_unknown = on_unknown
+
+    def __repr__(self) -> str:
+        return f"EnumField({self.underlying!r}, on_unknown={self.on_unknown!r})"
+
+
+class When:
+    """Conditional field presence.
+
+    ``When("has_timestamp", equals=True)`` includes the field only when
+    the named field equals the given value.
+    """
+
+    def __init__(self, field: str, equals: Any = None, **kwargs: Any) -> None:
+        if "equals" in kwargs:
+            equals = kwargs["equals"]
+        self.field = field
+        self.equals = equals
+
+    def __repr__(self) -> str:
+        return f"When({self.field!r}, equals={self.equals!r})"
+
+
+class LengthOf:
+    """Derived length field: its value is the length of another field."""
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+
+    def __repr__(self) -> str:
+        return f"LengthOf({self.field!r})"
+
+
+class CountOf:
+    """Derived count field: its value is the number of elements in another field."""
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+
+    def __repr__(self) -> str:
+        return f"CountOf({self.field!r})"
+
+
+class Sized:
+    """Variable-length field whose size comes from another field."""
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+
+    def __repr__(self) -> str:
+        return f"Sized({self.field!r})"
+
+
+class Magic:
+    """Constant magic bytes; verified on decode, written on encode."""
+
+    def __init__(self, value: bytes) -> None:
+        self.value = bytes(value)
+
+    def __repr__(self) -> str:
+        return f"Magic({self.value!r})"
+
+
+class Padding:
+    """Reserved padding of ``length`` zero bytes."""
+
+    def __init__(self, length: int) -> None:
+        self.length = length
+
+    def __repr__(self) -> str:
+        return f"Padding({self.length!r})"
+
+
+class Align:
+    """Align the next field to a multiple of ``alignment`` bytes."""
+
+    def __init__(self, alignment: int) -> None:
+        self.alignment = alignment
+
+    def __repr__(self) -> str:
+        return f"Align({self.alignment!r})"
+
+
+class TaggedUnion:
+    """Discriminated union.
+
+    ``TaggedUnion(discriminator="kind", variants={...})`` selects the
+    variant model from the value of the discriminator field.
+    """
+
+    def __init__(
+        self,
+        discriminator: str,
+        variants: dict[Any, Any],
+    ) -> None:
+        self.discriminator = discriminator
+        self.variants = dict(variants)
+
+    def __repr__(self) -> str:
+        return f"TaggedUnion(discriminator={self.discriminator!r}, variants={self.variants!r})"
+
+
+__all__ = [
+    "Align",
+    "Array",
+    "Bits",
+    "CountOf",
+    "EnumField",
+    "Fixed",
+    "LengthOf",
+    "Magic",
+    "NullTerminated",
+    "Padding",
+    "Prefixed",
+    "Sized",
+    "TaggedUnion",
+    "When",
+]
