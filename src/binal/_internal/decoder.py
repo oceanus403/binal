@@ -182,7 +182,12 @@ def _decode_field(
         _check_int_range(spec, value, path)
         return value
     if spec.kind == "varint" and spec.varint_spec is not None:
-        return reader.read_varint(spec.varint_spec.kind, spec.varint_spec.zigzag, path)
+        return reader.read_varint(
+            spec.varint_spec.kind,
+            spec.varint_spec.zigzag,
+            bits=spec.varint_spec.bits,
+            path=path,
+        )
     if spec.kind == "float" and spec.float_spec is not None:
         return reader.read_float(spec.float_spec.bits, byte_order, path)
     if spec.kind == "bool":

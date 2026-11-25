@@ -6,19 +6,28 @@ import struct
 from typing import Literal, cast
 
 from ..errors import DecodeError
+from ..limits import Limits
 
 
 class Writer:
     """Append-only binary writer with bit-level support."""
 
-    def __init__(self, bit_order: str = "msb") -> None:
+    def __init__(self, bit_order: str = "msb", limits: Limits | None = None) -> None:
         self.data = bytearray()
         self.bit_order = bit_order
+        self.limits = limits if limits is not None else Limits()
+        # Nesting depth of the model currently being encoded (tracked by
+        # encode_into); used to enforce max_nesting_depth.
+        self.depth = 0
         self._bits = 0
         self._nbits = 0
 
     def tell(self) -> int:
-        return len(self.data)
+        # A pending partial byte already occupies a byte position on the
+        # wire (it is flushed by the next byte-aligned write), so it
+        # counts here. This keeps field offsets -- and checksum
+        # placeholders recorded after bit fields -- correct.
+        return len(self.data) + (1 if self._nbits else 0)
 
     def flush_bits(self) -> None:
         if self._nbits == 0:
@@ -62,6 +71,8 @@ class Writer:
                 self._nbits -= 8
 
     def write_int(self, value: int, bits: int, signed: bool, byte_order: str) -> None:
+        if bits < 1:
+            raise ValueError(f"integer width must be at least 1, got {bits}")
         if bits % 8 == 0:
             self.flush_bits()
             nbytes = bits // 8
@@ -82,14 +93,30 @@ class Writer:
 
     def write_float(self, value: float, bits: int, byte_order: str) -> None:
         self.flush_bits()
-        fmt_char = {16: "e", 32: "f", 64: "d"}[bits]
+        fmt_char = {16: "e", 32: "f", 64: "d"}.get(bits)
+        if fmt_char is None:
+            raise ValueError(f"float width must be 16, 32, or 64 bits, got {bits}")
         prefix = ">" if byte_order == "big" else "<"
-        self.data.extend(struct.pack(f"{prefix}{fmt_char}", value))
+        try:
+            self.data.extend(struct.pack(f"{prefix}{fmt_char}", value))
+        except (struct.error, OverflowError) as exc:
+            raise ValueError(f"float {value} does not fit in {bits} bits") from exc
 
-    def write_varint(self, value: int, kind: str, zigzag: bool) -> None:
+    def write_varint(
+        self, value: int, kind: str, zigzag: bool, bits: int | None = None
+    ) -> None:
         self.flush_bits()
         if zigzag:
-            value = (value << 1) ^ (value >> 63)
+            shift = (bits - 1) if bits is not None else 63
+            if bits is not None:
+                lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+                if not (lo <= value <= hi):
+                    raise ValueError(
+                        f"zigzag value {value} out of range for {bits}-bit varint"
+                    )
+            value = (value << 1) ^ (value >> shift)
+        max_bytes = self._varint_cap(zigzag, bits)
+        written = 0
         if kind == "sleb128":
             # Signed LEB128.
             more = True
@@ -102,6 +129,9 @@ class Writer:
                     more = False
                 else:
                     byte |= 0x80
+                written += 1
+                if written > max_bytes:
+                    raise ValueError("varint exceeds maximum encoded length")
                 self.data.append(byte)
             return
         # ULEB128 (unsigned, also used for zigzag-encoded values).
@@ -111,11 +141,20 @@ class Writer:
         while True:
             byte = v & 0x7F
             v >>= 7
+            written += 1
+            if written > max_bytes:
+                raise ValueError("varint exceeds maximum encoded length")
             if v:
                 self.data.append(byte | 0x80)
             else:
                 self.data.append(byte)
                 break
+
+    def _varint_cap(self, zigzag: bool, bits: int | None) -> int:
+        if zigzag and bits is not None:
+            # A zigzag value of `bits` bits encodes to ceil((bits + 1) / 7).
+            return (bits + 1 + 6) // 7
+        return self.limits.max_varint_bytes
 
     def bytes(self) -> bytes:
         self.flush_bits()
@@ -126,11 +165,18 @@ class Reader:
     """Sequential binary reader with bit-level support."""
 
     def __init__(
-        self, data: bytes | bytearray | memoryview, bit_order: str = "msb"
+        self,
+        data: bytes | bytearray | memoryview,
+        bit_order: str = "msb",
+        limits: Limits | None = None,
     ) -> None:
         self.data = bytes(data)
         self.pos = 0
         self.bit_order = bit_order
+        self.limits = limits if limits is not None else Limits()
+        # Nesting depth of the model currently being decoded (tracked by
+        # decode_into); used to enforce max_nesting_depth.
+        self.depth = 0
         self._bit_byte = 0
         self._bit_pos = 0  # bits already consumed in _bit_byte (0-7)
 
@@ -145,7 +191,15 @@ class Reader:
     def bytes_consumed(self) -> int:
         return self.pos + (1 if self._bit_pos else 0)
 
+    def _fill(self, n: int) -> None:
+        """Ensure ``n`` bytes are buffered from the current position.
+
+        A no-op for the in-memory reader; streaming readers override it
+        to pull more bytes from the underlying stream.
+        """
+
     def _ensure(self, n: int, path: str = "") -> None:
+        self._fill(n)
         if self.remaining() < n:
             raise DecodeError(
                 "Unexpected end of input",
@@ -162,11 +216,24 @@ class Reader:
             self._bit_pos = 0
 
     def read_bytes(self, n: int, path: str = "") -> bytes:
+        if n < 0:
+            raise DecodeError(
+                f"Negative length {n}",
+                path=path,
+                offset=self.pos,
+                expected="a non-negative length",
+                received=n,
+                reason="Negative length",
+            )
         self.align_byte()
         self._ensure(n, path)
         chunk = self.data[self.pos : self.pos + n]
         self.pos += n
         return chunk
+
+    def read_to_end(self, path: str = "") -> bytes:
+        """Read all remaining bytes (greedy fields)."""
+        return self.read_bytes(self.remaining(), path)
 
     def read_byte(self, path: str = "") -> int:
         return self.read_bytes(1, path)[0]
@@ -197,6 +264,8 @@ class Reader:
         return result
 
     def read_int(self, bits: int, signed: bool, byte_order: str, path: str = "") -> int:
+        if bits < 1:
+            raise ValueError(f"integer width must be at least 1, got {bits}")
         if bits % 8 == 0:
             raw = self.read_bytes(bits // 8, path)
             return int.from_bytes(
@@ -208,20 +277,34 @@ class Reader:
         return value
 
     def read_float(self, bits: int, byte_order: str, path: str = "") -> float:
-        fmt_char = {16: "e", 32: "f", 64: "d"}[bits]
+        fmt_char = {16: "e", 32: "f", 64: "d"}.get(bits)
+        if fmt_char is None:
+            raise ValueError(f"float width must be 16, 32, or 64 bits, got {bits}")
         prefix = ">" if byte_order == "big" else "<"
         size = bits // 8
         raw = self.read_bytes(size, path)
         return float(struct.unpack(f"{prefix}{fmt_char}", raw)[0])
 
-    def read_varint(self, kind: str, zigzag: bool, path: str = "") -> int:
+    def read_varint(
+        self, kind: str, zigzag: bool, bits: int | None = None, path: str = ""
+    ) -> int:
         if kind == "sleb128":
             result = 0
             shift = 0
+            count = 0
+            cap = self._varint_cap(zigzag, bits)
             while True:
                 byte = self.read_byte(path)
                 result |= (byte & 0x7F) << shift
                 shift += 7
+                count += 1
+                if count > cap:
+                    raise DecodeError(
+                        "Varint too long",
+                        path=path,
+                        expected=f"at most {cap} bytes",
+                        reason="Varint too long",
+                    )
                 if not (byte & 0x80):
                     if byte & 0x40:
                         result |= -(1 << shift)
@@ -230,15 +313,41 @@ class Reader:
         # ULEB128.
         result = 0
         shift = 0
+        count = 0
+        cap = self._varint_cap(zigzag, bits)
         while True:
             byte = self.read_byte(path)
             result |= (byte & 0x7F) << shift
             shift += 7
+            count += 1
+            if count > cap:
+                raise DecodeError(
+                    "Varint too long",
+                    path=path,
+                    expected=f"at most {cap} bytes",
+                    reason="Varint too long",
+                )
             if not (byte & 0x80):
                 break
         if zigzag:
-            return (result >> 1) ^ -(result & 1)
+            value = (result >> 1) ^ -(result & 1)
+            if bits is not None:
+                lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+                if not (lo <= value <= hi):
+                    raise DecodeError(
+                        f"Zigzag value {value} out of range for {bits}-bit varint",
+                        path=path,
+                        expected=f"integer between {lo} and {hi}",
+                        received=value,
+                        reason="Zigzag value out of range",
+                    )
+            return value
         return result
+
+    def _varint_cap(self, zigzag: bool, bits: int | None) -> int:
+        if zigzag and bits is not None:
+            return (bits + 1 + 6) // 7
+        return self.limits.max_varint_bytes
 
 
 __all__ = ["Reader", "Writer"]

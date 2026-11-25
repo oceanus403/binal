@@ -285,7 +285,12 @@ def _encode_field(
         )
         return
     if spec.kind == "varint" and spec.varint_spec is not None:
-        writer.write_varint(int(value), spec.varint_spec.kind, spec.varint_spec.zigzag)
+        writer.write_varint(
+            int(value),
+            spec.varint_spec.kind,
+            spec.varint_spec.zigzag,
+            bits=spec.varint_spec.bits,
+        )
         return
     if spec.kind == "float" and spec.float_spec is not None:
         writer.write_float(float(value), spec.float_spec.bits, byte_order)
