@@ -82,6 +82,18 @@ def check_varint_range(spec: FieldSpec, value: Any, path: str) -> None:
         lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
         if not (lo <= value <= hi):
             _range_error(spec, value, path, lo, hi)
+    elif (
+        spec.varint_spec.kind == "uleb128" and not spec.varint_spec.zigzag and value < 0
+    ):
+        # Plain ULEB128 is unsigned and arbitrary precision: any
+        # non-negative integer is valid, negatives are not.
+        raise ValidationError(
+            "",
+            path=path,
+            expected="a non-negative integer",
+            received=value,
+        )
+    # Plain SLEB128 is signed and arbitrary precision: any int is valid.
 
 
 _FLOAT_MAX = {16: 65504.0, 32: 3.4028234663852886e38}
