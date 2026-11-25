@@ -1,0 +1,22 @@
+---
+import Layout from '@/layouts/Layout.astro';
+import { Home } from '@/components/home';
+import { docsRoute } from '@/lib/shared';
+---
+
+<Layout title="binal" description="Declarative, type-safe binary modeling for Python.">
+  <Home client:load pathname={Astro.url.pathname} params={Astro.params}>
+    <main class="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center px-6 py-20">
+      <h1 class="text-5xl font-semibold tracking-tight">binal</h1>
+      <p class="mt-4 text-lg text-fd-muted-foreground">
+        Declarative, type-safe binary modeling for Python.
+      </p>
+      <a
+        href={docsRoute}
+        class="mt-8 w-fit rounded-md bg-fd-primary px-4 py-2 font-medium text-fd-primary-foreground"
+      >
+        Read the documentation
+      </a>
+    </main>
+  </Home>
+</Layout>

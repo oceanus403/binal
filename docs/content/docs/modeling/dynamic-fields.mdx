@@ -21,7 +21,7 @@ packet.length  # 5
 packet.encode()  # b'\x00\x05Hello'
 ```
 
-`CountOf` is the same idea for the element count of a list, paired with `Array(count="n")`. See [Field Markers](/docs/api/fields) for the full list of length, count, and framing markers.
+`CountOf` is the same idea for the element count of a list, paired with `Array(count="n")`. See [Field Markers](../api/fields) for the full list of length, count, and framing markers.
 
 ## Conditional fields
 
@@ -135,7 +135,7 @@ Shape(kind=2, shape=Square(side=5)).encode()  # b'\x02\x00\x05'
 
 ## Model-level validation
 
-A model may define `__binal_validate__(self)` to check invariants spanning several fields. It runs after construction and after decode, and raises `ValidationError`. See [Schema and Layout](/docs/api/schema) and [Validation](/docs/validation).
+A model may define `__binal_validate__(self)` to check invariants spanning several fields. It runs after construction and after decode, and raises `ValidationError`. See [Schema and Layout](../api/schema) and [Validation](../validation).
 
 ```python
 from binal import BinaryModel, UInt8, ValidationError
@@ -153,4 +153,4 @@ class Range(BinaryModel, byte_order="big"):
 Range(lo=5, hi=2)  # ValidationError
 ```
 
-The full reference for every marker is in [Field Markers](/docs/api/fields); checksums are in [Checksums](/docs/api/checksums), constraints in [Constraints](/docs/api/constraints), and custom codecs in [Custom Codecs](/docs/advanced/custom-codecs).
+The full reference for every marker is in [Field Markers](../api/fields); checksums are in [Checksums](../api/checksums), constraints in [Constraints](../api/constraints), and custom codecs in [Custom Codecs](../advanced/custom-codecs).

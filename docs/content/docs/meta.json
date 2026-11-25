@@ -1,1 +1,14 @@
-{"pages":["index","getting-started","fundamentals","binary-types","modeling","validation","io","advanced","api","contributing"]}
+{
+  "pages": [
+    "index",
+    "getting-started",
+    "fundamentals",
+    "binary-types",
+    "modeling",
+    "validation",
+    "io",
+    "advanced",
+    "api",
+    "contributing"
+  ]
+}

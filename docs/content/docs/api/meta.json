@@ -1,1 +1,14 @@
-{"pages":["fields","checksums","constraints","codecs","errors","schema","io","limits"],"title":"API Reference"}
+{
+  "pages": [
+    "index",
+    "fields",
+    "checksums",
+    "constraints",
+    "codecs",
+    "errors",
+    "schema",
+    "io",
+    "limits"
+  ],
+  "title": "API Reference"
+}

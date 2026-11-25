@@ -39,7 +39,7 @@ final = parser.close()  # the last record, or None
 
 ## `iter_read` / `iter_read_async`
 
-`Packet.iter_read(stream)` yields records from a binary stream until end of stream, buffering only the current record. `Packet.iter_read_async(reader)` is the async equivalent, for any async reader such as `asyncio.StreamReader`. Use the iterators (not repeated `read()` / `read_async()` calls) to read several records from one stream, so bytes buffered past one record's end are kept for the next. A record that makes no progress raises `DecodeError` instead of looping forever. See [I/O](/docs/io) for the stream semantics.
+`Packet.iter_read(stream)` yields records from a binary stream until end of stream, buffering only the current record. `Packet.iter_read_async(reader)` is the async equivalent, for any async reader such as `asyncio.StreamReader`. Use the iterators (not repeated `read()` / `read_async()` calls) to read several records from one stream, so bytes buffered past one record's end are kept for the next. A record that makes no progress raises `DecodeError` instead of looping forever. See [I/O](../io) for the stream semantics.
 
 ## `BinaryReader` / `BinaryWriter`
 

@@ -37,7 +37,7 @@ mypy_cache/
 *.swo
 .DS_Store
 
-# Docs (Next.js / Fumadocs)
+# Docs (Astro / Fumadocs, Vite+ toolchain)
 docs/node_modules/
-docs/.next/
-docs/out/
+docs/dist/
+docs/.astro/
