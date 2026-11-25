@@ -24,6 +24,7 @@ from .fields import (
     TaggedUnion,
     When,
 )
+from .limits import Limits
 from .model import BinaryModel
 from .schema import FieldInfo, Schema
 from .types import (
@@ -103,6 +104,7 @@ __all__ = [
     "Integer",
     "IntegerCodec",
     "LengthOf",
+    "Limits",
     "Magic",
     "MaxLength",
     "MinLength",

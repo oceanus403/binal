@@ -63,12 +63,20 @@ class Array:
 
 
 class Bits:
-    """Bit field of ``width`` bits, for use in :class:`BitModel`."""
+    """Bit field of ``width`` bits, for use in :class:`BitModel`.
 
-    def __init__(self, width: int) -> None:
+    ``int`` bit fields are unsigned by default (range ``0 .. 2**width-1``);
+    pass ``signed=True`` for a two's-complement field (range
+    ``-2**(width-1) .. 2**(width-1)-1``), which sign-extends on decode.
+    """
+
+    def __init__(self, width: int, signed: bool = False) -> None:
         self.width = width
+        self.signed = signed
 
     def __repr__(self) -> str:
+        if self.signed:
+            return f"Bits({self.width!r}, signed=True)"
         return f"Bits({self.width!r})"
 
 
@@ -81,6 +89,10 @@ class EnumField:
     """
 
     def __init__(self, underlying: Any, on_unknown: str = "raise") -> None:
+        if on_unknown not in ("raise", "keep"):
+            raise ValueError(
+                f"EnumField on_unknown must be 'raise' or 'keep', got {on_unknown!r}"
+            )
         self.underlying = underlying
         self.on_unknown = on_unknown
 
@@ -95,9 +107,7 @@ class When:
     the named field equals the given value.
     """
 
-    def __init__(self, field: str, equals: Any = None, **kwargs: Any) -> None:
-        if "equals" in kwargs:
-            equals = kwargs["equals"]
+    def __init__(self, field: str, equals: Any = None) -> None:
         self.field = field
         self.equals = equals
 

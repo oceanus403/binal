@@ -105,12 +105,14 @@ class DecodeError(BinalError):
         offset: int | None = None,
         expected: object = None,
         available: int | None = None,
+        received: object = None,
         reason: str = "",
     ) -> None:
         self.path = path
         self.offset = offset
         self.expected = expected
         self.available = available
+        self.received = received
         self.reason = reason
         super().__init__(message or reason or "Decoding failed")
 
@@ -125,8 +127,12 @@ class DecodeError(BinalError):
             lines.append(f"Offset: {self.offset} bytes")
         if self.expected is not None:
             lines.append(f"Expected: {self.expected}")
+        # ``available`` is always a byte count; a received *value* (a
+        # checksum, a length, an offending byte) goes in ``received``.
         if self.available is not None:
             lines.append(f"Available: {self.available} bytes")
+        if self.received is not None:
+            lines.append(f"Received: {self.received!r}")
         if self.reason:
             lines.append(f"Reason: {self.reason}")
         return "\n".join(lines)

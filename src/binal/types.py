@@ -8,7 +8,7 @@ binary representation, so static typing and runtime encoding agree::
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, cast
 
 
 class IntegerCodec:
@@ -25,7 +25,8 @@ class IntegerCodec:
         self.byte_order = byte_order
 
     def __repr__(self) -> str:
-        return f"IntegerCodec(bits={self.bits}, signed={self.signed})"
+        order = f", byte_order={self.byte_order!r}" if self.byte_order else ""
+        return f"IntegerCodec(bits={self.bits}, signed={self.signed}{order})"
 
 
 class FloatCodec:
@@ -46,27 +47,52 @@ class BoolCodec:
 
 
 class VarIntCodec:
-    """Variable-length integer encoding."""
+    """Variable-length integer encoding.
 
-    def __init__(self, kind: str = "uleb128", zigzag: bool = False) -> None:
+    ``bits`` bounds zigzag-encoded values: a zigzag varint with
+    ``bits=32`` only accepts values in the int32 range (and encodes to at
+    most 5 bytes); ``bits=64`` accepts the int64 range (at most 10 bytes).
+    Plain ULEB128/SLEB128 values (``bits=None``) are arbitrary precision,
+    bounded only by the configured varint byte limit.
+    """
+
+    def __init__(
+        self,
+        kind: str = "uleb128",
+        zigzag: bool = False,
+        bits: int | None = None,
+    ) -> None:
         self.kind = kind
         self.zigzag = zigzag
+        self.bits = bits
 
     def __repr__(self) -> str:
-        return f"VarIntCodec(kind={self.kind!r}, zigzag={self.zigzag})"
+        bits = f", bits={self.bits}" if self.bits is not None else ""
+        return f"VarIntCodec(kind={self.kind!r}, zigzag={self.zigzag}{bits})"
 
 
-def Integer(bits: int, signed: bool = False) -> Any:
+def Integer(bits: int, signed: bool = False) -> Annotated[int, IntegerCodec]:
     """Custom-width integer type, e.g. ``Integer(24, signed=False)``."""
-    return Annotated[int, IntegerCodec(bits=bits, signed=signed)]
+    # The returned object is the annotation itself, not an int value; the
+    # cast tells the type checker the field it annotates is an int.
+    return cast(
+        Annotated[int, IntegerCodec],
+        Annotated[int, IntegerCodec(bits=bits, signed=signed)],
+    )
 
 
-def Signed(bits: int) -> Any:
-    return Annotated[int, IntegerCodec(bits=bits, signed=True)]
+def Signed(bits: int) -> Annotated[int, IntegerCodec]:
+    return cast(
+        Annotated[int, IntegerCodec],
+        Annotated[int, IntegerCodec(bits=bits, signed=True)],
+    )
 
 
-def Unsigned(bits: int) -> Any:
-    return Annotated[int, IntegerCodec(bits=bits, signed=False)]
+def Unsigned(bits: int) -> Annotated[int, IntegerCodec]:
+    return cast(
+        Annotated[int, IntegerCodec],
+        Annotated[int, IntegerCodec(bits=bits, signed=False)],
+    )
 
 
 UInt8 = Annotated[int, IntegerCodec(bits=8, signed=False)]
@@ -91,8 +117,8 @@ ULEB128 = Annotated[int, VarIntCodec(kind="uleb128")]
 SLEB128 = Annotated[int, VarIntCodec(kind="sleb128")]
 VarUInt = Annotated[int, VarIntCodec(kind="uleb128")]
 VarInt = Annotated[int, VarIntCodec(kind="sleb128")]
-ZigZag32 = Annotated[int, VarIntCodec(kind="uleb128", zigzag=True)]
-ZigZag64 = Annotated[int, VarIntCodec(kind="uleb128", zigzag=True)]
+ZigZag32 = Annotated[int, VarIntCodec(kind="uleb128", zigzag=True, bits=32)]
+ZigZag64 = Annotated[int, VarIntCodec(kind="uleb128", zigzag=True, bits=64)]
 
 __all__ = [
     "SLEB128",

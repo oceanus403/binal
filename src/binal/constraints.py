@@ -18,7 +18,7 @@ class Range:
         return f"Range({self.minimum!r}, {self.maximum!r})"
 
     def describe(self) -> str:
-        return f"integer between {self.minimum} and {self.maximum}"
+        return f"value between {self.minimum} and {self.maximum}"
 
     def check(self, value: Any) -> bool:
         return self.minimum <= value <= self.maximum
