@@ -267,13 +267,19 @@ def _validate_markers(spec: FieldSpec, base: Any) -> None:
         prefix_spec(spec.array.count_prefix)
 
 
-def _compile_storage(ann: Any, name: str) -> FieldSpec:
+def _compile_storage(ann: Any, name: str, parent: FieldSpec | None = None) -> FieldSpec:
     """Compile a codec's ``storage`` annotation into a FieldSpec.
 
     Storage must be self-delimiting: an int, float, bool, varint, nested
     model, or bytes/str with a length mechanism. A codec whose storage
     is missing or unsupported is a schema error at class definition
     time, not an encode-time surprise.
+
+    The length mechanism (or integer/float width) usually lives on the
+    field, not on the storage annotation -- e.g.
+    ``Annotated[str, UpperCodec(), Prefixed(UInt8)]`` -- so markers the
+    storage annotation does not carry are inherited from the field
+    (``parent``); the storage annotation's own markers win.
     """
     base, metadata = split_annotated(ann)
     sub = FieldSpec(name=name, annotation=ann, origin=base, metadata=metadata)
@@ -290,6 +296,21 @@ def _compile_storage(ann: Any, name: str) -> FieldSpec:
             sub.constraints.append(meta)
     _parse_primitive_spec(sub, base, metadata)
     _validate_markers(sub, base)
+    if parent is not None:
+        if sub.fixed is None:
+            sub.fixed = parent.fixed
+        if sub.prefixed is None:
+            sub.prefixed = parent.prefixed
+        if sub.null_terminated is None:
+            sub.null_terminated = parent.null_terminated
+        if sub.sized is None:
+            sub.sized = parent.sized
+        if sub.int_spec is None:
+            sub.int_spec = parent.int_spec
+        if sub.varint_spec is None:
+            sub.varint_spec = parent.varint_spec
+        if sub.float_spec is None:
+            sub.float_spec = parent.float_spec
     if isinstance(base, type):
         try:
             from ..model import BinaryModel, BitModel  # local import to avoid cycle
@@ -384,7 +405,7 @@ def _compile_element(ann: Any, name: str) -> FieldSpec:
         storage = getattr(sub.codec, "storage", None)
         if storage is None:
             raise SchemaError(f"Field '{name}': codec has no storage type")
-        sub.codec_storage_spec = _compile_storage(storage, name)
+        sub.codec_storage_spec = _compile_storage(storage, name, parent=sub)
         sub.kind = "codec"
         return sub
     # Nested model element.
@@ -551,7 +572,7 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             storage = getattr(cast(Any, meta), "storage", None)
             if storage is None:
                 raise SchemaError(f"Field '{name}': codec has no storage type")
-            spec.codec_storage_spec = _compile_storage(storage, name)
+            spec.codec_storage_spec = _compile_storage(storage, name, parent=spec)
             spec.kind = "codec"
             return spec
 
