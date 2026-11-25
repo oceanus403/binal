@@ -188,6 +188,27 @@ class ByteOrder:
         return f"ByteOrder({self.order!r})"
 
 
+class Offset:
+    """An offset/pointer field: its value is the byte position of another field.
+
+    ``Offset("payload")`` on an int field means the field's value is the
+    byte offset of the ``payload`` field. ``base`` selects the origin:
+    ``"start"`` measures from the start of the model, ``"self"`` from
+    the offset field's own position. The field is derived (computed on
+    encode, no constructor argument) and must be declared before its
+    target. On decode the target is read from the recorded offset and
+    the reader position is restored, so data that lives elsewhere in
+    the input (a gap, an out-of-order section) still decodes.
+    """
+
+    def __init__(self, target: str, base: str = "start") -> None:
+        self.target = target
+        self.base = base
+
+    def __repr__(self) -> str:
+        return f"Offset({self.target!r}, base={self.base!r})"
+
+
 class Padding:
     """Reserved padding of ``length`` zero bytes."""
 
@@ -239,6 +260,7 @@ __all__ = [
     "LengthOf",
     "Magic",
     "NullTerminated",
+    "Offset",
     "Padding",
     "Prefixed",
     "Sized",

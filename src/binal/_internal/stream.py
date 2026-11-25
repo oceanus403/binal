@@ -71,6 +71,42 @@ class StreamReader(Reader):
         # More data may arrive; the total is not known.
         return None
 
+    def seek(self, pos: int, path: str = "") -> None:
+        """Seek forward in a stream (offset/pointer fields).
+
+        A stream cannot seek backwards, so an offset that points
+        behind the current position is a decode error. A forward seek
+        pulls the intervening bytes from the stream.
+        """
+        if self._bit_pos:
+            raise DecodeError(
+                "Cannot seek while a bit field is in progress",
+                path=path,
+                reason="Cannot seek while a bit field is in progress",
+            )
+        if pos < self.pos:
+            raise DecodeError(
+                f"Offset {pos} points behind the current position "
+                f"{self.pos}; a stream cannot seek backwards",
+                path=path,
+                offset=pos,
+                expected=f"at least {self.pos}",
+                received=pos,
+                reason="Offset points backwards in a stream",
+            )
+        if pos > self.pos:
+            self._fill(pos - self.pos)
+            if len(self._data) < pos:
+                raise DecodeError(
+                    f"Offset {pos} beyond end of input",
+                    path=path,
+                    offset=pos,
+                    expected=f"at most {len(self._data)}",
+                    received=pos,
+                    reason="Offset out of range",
+                )
+            self.pos = pos
+
     def _fill(self, n: int) -> None:
         """Buffer at least ``n`` bytes from the current position, or EOF.
 

@@ -458,6 +458,7 @@ def _encode_into_inner(
     if offsets is None:
         offsets = {}
     checksum_placeholders: list[tuple[FieldSpec, int, int]] = []
+    offset_placeholders: list[tuple[FieldSpec, int, int]] = []
 
     for spec in specs:
         field_path = f"{path}.{spec.name}" if path else spec.name
@@ -483,6 +484,16 @@ def _encode_into_inner(
             writer.write_bytes(b"\x00" * size)
             offsets[spec.name] = (start, writer.tell())
             checksum_placeholders.append((spec, placeholder_pos, size))
+            continue
+        if spec.offset is not None:
+            # The target's position is not known until it is encoded,
+            # so write a placeholder and patch it after the loop.
+            assert spec.int_spec is not None
+            size = spec.fixed_size or (spec.int_spec.bits // 8)
+            placeholder_pos = writer.tell()
+            writer.write_bytes(b"\x00" * size)
+            offsets[spec.name] = (start, writer.tell())
+            offset_placeholders.append((spec, placeholder_pos, size))
             continue
         if spec.length_of is not None or spec.count_of is not None:
             target_name = (
@@ -526,6 +537,28 @@ def _encode_into_inner(
             values,
         )
         offsets[spec.name] = (start, writer.tell())
+
+    # Patch offsets now that every target field is encoded. Offsets are
+    # patched before checksums so a checksum covering an offset field
+    # digests the final value. Flush any pending bits first so the
+    # target positions recorded in `offsets` are byte positions.
+    writer.flush_bits()
+    data = writer.data
+    for spec, pos, size in offset_placeholders:
+        assert spec.offset is not None
+        assert spec.int_spec is not None
+        target_start, _ = offsets[spec.offset.target]
+        if spec.offset.base == "self":
+            own_start, _ = offsets[spec.name]
+            value = target_start - own_start
+        else:
+            value = target_start
+        checkint_range(spec, value, spec.name)
+        order = effective_byte_order(spec, byte_order)
+        data[pos : pos + size] = int(value).to_bytes(
+            size, cast(Literal["big", "little"], order), signed=False
+        )
+        values[spec.name] = value
 
     # Patch checksums now that all target fields are encoded. Flush any
     # pending bits first so the digest is computed over complete bytes

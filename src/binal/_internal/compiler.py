@@ -30,6 +30,7 @@ from ..fields import (
     LengthOf,
     Magic,
     NullTerminated,
+    Offset,
     Padding,
     Prefixed,
     Sized,
@@ -74,6 +75,7 @@ class FieldSpec:
     sized: Sized | None = None
     magic: Magic | None = None
     const: Const | None = None
+    offset: Offset | None = None
     # Field-level byte order ("big"/"little"), or None to use the
     # model's byte order. Normalized at compile time from a ByteOrder
     # marker or an IntegerCodec(byte_order=...) override.
@@ -220,6 +222,7 @@ def _validate_markers(spec: FieldSpec, base: Any) -> None:
         for label, marker in (
             ("Magic", spec.magic),
             ("Const", spec.const),
+            ("Offset", spec.offset),
             ("Padding", spec.padding),
             ("Checksum", spec.checksum),
             ("LengthOf", spec.length_of),
@@ -494,6 +497,44 @@ def _default_int_for_enum() -> Any:
     return UInt8
 
 
+def _validate_offsets(cls: Any, specs: list[FieldSpec]) -> None:
+    """An Offset's target must exist, come after the offset field, and
+    be a byte-aligned, unconditional field (offsets are byte positions).
+    The offset field itself is unconditional, so its value is always
+    available when the target is decoded.
+    """
+    by_name = {s.name: s for s in specs}
+    for i, spec in enumerate(specs):
+        if spec.offset is None:
+            continue
+        if spec.when is not None:
+            raise SchemaError(
+                f"Field '{spec.name}': Offset field cannot be conditional"
+            )
+        target_name = spec.offset.target
+        target = by_name.get(target_name)
+        if target is None:
+            raise SchemaError(
+                f"Field '{spec.name}': Offset target {target_name!r} "
+                f"is not a field of {cls.__name__}"
+            )
+        if specs.index(target) <= i:
+            raise SchemaError(
+                f"Field '{spec.name}': Offset target {target_name!r} must be "
+                "declared after the offset field"
+            )
+        if target.kind == "bit":
+            raise SchemaError(
+                f"Field '{spec.name}': Offset target {target_name!r} is a bit "
+                "field; offsets are byte positions"
+            )
+        if target.when is not None:
+            raise SchemaError(
+                f"Field '{spec.name}': Offset target {target_name!r} is "
+                "conditional; offsets need an unconditional target"
+            )
+
+
 def compile_fields(cls: Any, hints: dict[str, Any] | None = None) -> list[FieldSpec]:
     """Compile a model class's annotations into field specs.
 
@@ -535,6 +576,7 @@ def _compile_fields_inner(cls: Any, hints: dict[str, Any]) -> list[FieldSpec]:
         specs.append(spec)
 
     _validate_dependencies(cls, specs)
+    _validate_offsets(cls, specs)
     for spec in specs:
         _validate_byte_order(spec, spec.name)
     return specs
@@ -670,6 +712,8 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             spec.const = meta
         elif isinstance(meta, ByteOrder):
             spec.byte_order = meta.order
+        elif isinstance(meta, Offset):
+            spec.offset = meta
         elif isinstance(meta, Padding):
             spec.padding = meta
         elif isinstance(meta, Checksum):
@@ -727,6 +771,22 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             raise SchemaError(
                 f"Field '{name}': LengthOf/CountOf field needs an integer "
                 "type (e.g. UInt16)"
+            )
+        spec.fixed_size = _int_fixed_size(spec)
+        return spec
+    if spec.offset is not None:
+        # An offset is an integer whose value is the target field's byte
+        # position; it is derived, so it takes no constructor argument.
+        spec.kind = "offset"
+        spec.is_derived = True
+        if spec.offset.base not in ("start", "self"):
+            raise SchemaError(
+                f"Field '{name}': Offset base must be 'start' or 'self', "
+                f"got {spec.offset.base!r}"
+            )
+        if spec.int_spec is None:
+            raise SchemaError(
+                f"Field '{name}': Offset field needs an integer type (e.g. UInt16)"
             )
         spec.fixed_size = _int_fixed_size(spec)
         return spec

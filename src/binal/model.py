@@ -244,6 +244,9 @@ class BinaryModel:
                 )
             elif spec.checksum is not None:
                 object.__setattr__(self, spec.name, 0)
+            elif spec.offset is not None:
+                # The target's position is only known at encode time.
+                object.__setattr__(self, spec.name, 0)
 
         # Validate. A field whose When condition is false is absent on
         # the wire; its value is stored but not validated.

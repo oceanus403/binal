@@ -247,6 +247,30 @@ class Reader:
             self.pos += 1
             self._bit_pos = 0
 
+    def seek(self, pos: int, path: str = "") -> None:
+        """Move to an absolute byte position (offset/pointer fields).
+
+        The position is relative to the start of the input this reader
+        covers (the model start). Seeking is to a byte boundary, so it
+        is an error while a bit field is in progress.
+        """
+        if self._bit_pos:
+            raise DecodeError(
+                "Cannot seek while a bit field is in progress",
+                path=path,
+                reason="Cannot seek while a bit field is in progress",
+            )
+        if pos < 0 or pos > len(self._data):
+            raise DecodeError(
+                f"Offset {pos} out of range for input of {len(self._data)} bytes",
+                path=path,
+                offset=pos,
+                expected=f"between 0 and {len(self._data)}",
+                received=pos,
+                reason="Offset out of range",
+            )
+        self.pos = pos
+
     def read_bytes(self, n: int, path: str = "") -> bytes:
         if n < 0:
             raise DecodeError(

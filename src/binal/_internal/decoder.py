@@ -190,6 +190,11 @@ def _decode_into_inner(
     offsets: dict[str, tuple[int, int]] = {}
     checksum_specs: list[FieldSpec] = []
     skipped: set[str] = set()
+    # Offset fields point at their target by name; when the target is
+    # decoded, the reader seeks to the recorded offset and restores.
+    offset_by_target: dict[str, FieldSpec] = {
+        s.offset.target: s for s in specs if s.offset is not None
+    }
 
     for spec in specs:
         field_path = f"{path}.{spec.name}" if path else spec.name
@@ -271,10 +276,51 @@ def _decode_into_inner(
             values[spec.name] = raw_val
             offsets[spec.name] = (start, reader.bytes_consumed())
             continue
+        if spec.offset is not None:
+            if spec.int_spec is None:
+                raise DecodeError("Offset field needs an integer type", path=field_path)
+            raw_val = reader.read_int(
+                spec.int_spec.bits,
+                spec.int_spec.signed,
+                effective_byte_order(spec, byte_order),
+                field_path,
+            )
+            values[spec.name] = raw_val
+            offsets[spec.name] = (start, reader.bytes_consumed())
+            continue
 
-        value = _decode_field(
-            spec, reader, byte_order, field_path, values, specs_by_name
-        )
+        # A target of an Offset field is read from the recorded offset,
+        # then the reader position is restored to the furthest of the
+        # sequential position and the target's end, so the model's
+        # consumed bytes cover both the sequential layout and data
+        # placed ahead of it (overlap reads restore to the sequential
+        # position, since that is further).
+        offset_spec = offset_by_target.get(spec.name)
+        if offset_spec is not None:
+            assert offset_spec.offset is not None
+            off_value = values.get(offset_spec.name)
+            if not isinstance(off_value, int):
+                raise DecodeError(
+                    f"Offset field {offset_spec.name} has no value",
+                    path=field_path,
+                    reason="Offset field has no value",
+                )
+            base_pos = (
+                0
+                if offset_spec.offset.base == "start"
+                else offsets[offset_spec.name][0]
+            )
+            target_pos = base_pos + off_value
+            reader.seek(target_pos, field_path)
+            value = _decode_field(
+                spec, reader, byte_order, field_path, values, specs_by_name
+            )
+            target_size = reader.bytes_consumed() - target_pos
+            reader.seek(max(start + target_size, target_pos + target_size), field_path)
+        else:
+            value = _decode_field(
+                spec, reader, byte_order, field_path, values, specs_by_name
+            )
         if spec.const is not None and value != spec.const.value:
             raise DecodeError(
                 f"Constant field {field_path} mismatch",
