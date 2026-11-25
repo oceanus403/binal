@@ -5,6 +5,69 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-25
+
+### Added
+
+- Incremental streaming I/O: `StreamReader` reads one record at a time
+  from a stream without slurping it; `iter_read` / `iter_read_async`
+  iterate multi-record streams; `IncrementalParser` feeds fragmented
+  input and returns complete records as they arrive.
+- Partial decoding: `BinaryModel.decode_partial(data, offset=0)` decodes
+  one record at an offset, allows trailing data, and reports the
+  consumed byte count and error offsets relative to the original input.
+- Offset / pointer fields: `Offset(target, base="start" | "self")`.
+- Bounded nested models: `Prefixed` / `Sized` / `Fixed` framing on
+  nested-model fields, with the frame fully consumed or rejected.
+- Terminated collections: `Terminated(sentinel, include=False)` with
+  value or predicate sentinels and missing-terminator detection.
+- Greedy fields: `Greedy()` lists that consume the remaining input.
+- Constant fields generalized: `Const(value)` for int, float, bool,
+  bytes, str, and enum, beyond `Magic`.
+- Unified field-level byte order: `ByteOrder("big" | "little")`.
+- Predicate conditions: `When(predicate)` for compound and custom
+  conditions over already-decoded values; the field-equality form is
+  unchanged.
+- Recursive unions: `TaggedUnion` variants may be named as strings.
+- Cross-field validation: models may define `__binal_validate__`,
+  run after construction and after decode.
+- Runtime layout introspection: `BinaryModel.layout()` returns a
+  `ModelLayout` with each field's path, byte/bit offsets and sizes.
+- Public low-level binary I/O: `BinaryReader` / `BinaryWriter`.
+- Configurable resource limits: `Limits` (per model via `limits=`).
+- `ZigZag32` and `ZigZag64` are now genuinely distinct widths.
+- API reference documentation for every public API.
+- Hypothesis property tests for round-trip invariants.
+
+### Fixed
+
+- Release pipeline: the release workflow now verifies (lint, typecheck,
+  tests, distribution build and verification, isolated wheel install)
+  before publishing; the GitHub Release lists exactly the wheel and
+  sdist.
+- `encode()` no longer mutates the instance; derived lengths, counts,
+  and checksums are computed into a local dict.
+- Negative lengths no longer move the reader backwards; checksums after
+  bit fields no longer corrupt the stream; unbounded zero-size list
+  decode is capped by `max_collection_size`.
+- Strict encode-time type checks: no silent coercion of values.
+- Varint length caps enforced (ZigZag32: 5 bytes, ZigZag64: 10 bytes).
+- Bit values are range-checked instead of silently masked.
+- Unions are validated on encode; `TaggedUnion` on a non-union field
+  is a schema error.
+- `decode()` enforces `max_model_size` and converts `RecursionError`
+  to `DecodeError`.
+- `pyproject.toml` is the single version source; `binal.__version__`
+  derives from installed distribution metadata.
+- CI now covers Python 3.11–3.15.
+
+### Changed
+
+- Overlong (non-canonical) varint encodings are accepted on decode;
+  only the length cap is enforced.
+- Fixed `bytes` decode strips trailing zero padding; values with
+  meaningful trailing zeros need `Prefixed` / `Sized`.
+
 ## [0.1.1] - 2026-11-25
 
 ### Fixed
