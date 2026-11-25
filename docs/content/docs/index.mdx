@@ -1,11 +1,31 @@
 ---
 title: Binal
-description: Declarative, type-safe binary modeling for Python
+description: Declarative, type-safe binary modeling for Python.
 ---
 
-Binal is a pure-Python library for defining, encoding, decoding, validating, and composing binary data structures using native Python classes and type annotations.
+## Install
 
-The data model serves as the single source of truth for both Python objects and their binary representations.
+binal supports Python 3.11 and newer, with zero runtime dependencies. Add it to a uv project:
+
+```sh
+uv add binal
+```
+
+To install it in an active Python environment:
+
+```sh
+pip install binal
+```
+
+### Build from source
+
+Run these commands from the repository root with uv and Python 3.11 or newer.
+
+```sh
+uv sync --locked
+```
+
+## Encode a packet
 
 ```python
 from typing import Annotated
@@ -19,20 +39,30 @@ class Packet(BinaryModel, byte_order="big"):
 
 
 packet = Packet(version=1, payload=b"Hello")
-data = packet.encode()  # b'\x01\x00\x05Hello'
-packet = Packet.decode(data)
+data = packet.encode()  # b"\x01\x00\x05Hello"
+print(Packet.decode(data))
 ```
 
-Binal handles binary layout, length calculation, encoding, decoding, and validation while preserving native Python objects and static typing.
+## API reference
 
-## Features
-
-- Declarative models with native type annotations
-- Integers, floats, booleans, bytes, strings, and bit fields
-- Nested models, collections, enums, and tagged unions
-- Length-prefixed, fixed-length, and null-terminated fields
-- Derived lengths, counts, and checksums
-- Conditional and dependent fields
-- Schema introspection
-- File, buffer, stream, and asynchronous I/O
-- Zero runtime dependencies, pure Python
+- [Installation](./getting-started/installation)
+- [Quick start](./getting-started/quick-start)
+- [Binary models](./fundamentals/binary-models)
+- [Integers](./binary-types/integers)
+- [Strings](./binary-types/strings)
+- [Collections](./modeling/collections)
+- [Bit fields](./modeling/bit-fields)
+- [Dynamic fields](./modeling/dynamic-fields)
+- [Validation](./validation)
+- [I/O](./io)
+- [Custom codecs](./advanced/custom-codecs)
+- [Schema and layout](./advanced/schema)
+- [Field markers](./api/fields)
+- [Checksums](./api/checksums)
+- [Constraints](./api/constraints)
+- [Codecs](./api/codecs)
+- [Errors](./api/errors)
+- [Schema types](./api/schema)
+- [I/O types](./api/io)
+- [Limits](./api/limits)
+- [Contributing](./contributing)
