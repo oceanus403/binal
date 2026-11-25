@@ -13,7 +13,7 @@ from binal import (
     UInt8,
     UInt16,
 )
-from binal.errors import DecodeError
+from binal.errors import DecodeError, ValidationError
 
 
 class Inner(BinaryModel):
@@ -77,5 +77,5 @@ def test_fixed_nested_model_wrong_size_rejected():
     class Bad(BinaryModel):
         inner: Annotated[Inner, Fixed(3)]
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         Bad(inner=Inner(x=1, y=2)).encode()
