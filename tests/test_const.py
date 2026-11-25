@@ -9,7 +9,6 @@ from binal import (
     BinaryModel,
     Bool8,
     Const,
-    EnumField,
     Fixed,
     Float32,
     Magic,
