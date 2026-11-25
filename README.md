@@ -8,10 +8,6 @@ It provides a unified binary modeling system that eliminates repetitive serializ
 
 The data model serves as the single source of truth for both Python objects and their binary representations.
 
-## Status
-
-Early scaffolding. The package structure, metadata, and development toolchain are set up. The binary modeling API described below is the design target and is not yet implemented.
-
 ## Installation
 
 Requires Python 3.11+.
@@ -24,7 +20,7 @@ uv add binal
 pip install binal
 ```
 
-## Intended API
+## Quick Start
 
 ```python
 from typing import Annotated
@@ -43,6 +39,22 @@ data = packet.encode()
 packet = Packet.decode(data)
 # Packet(version=1, payload=b'Hello')
 ```
+
+## Features
+
+- Declarative models with native type annotations
+- Integers (including custom widths), floats, booleans, bytes, strings, and bit fields
+- Nested models, collections, enums, and tagged unions
+- Length-prefixed, fixed-length, null-terminated, and length-dependent fields
+- Derived lengths, counts, and checksums (CRC32, CRC16, Adler32)
+- Conditional and dependent fields
+- Variable-length integers: ULEB128, SLEB128, ZigZag
+- Schema introspection with field offsets and sizes
+- File, buffer, stream, and asynchronous I/O
+- Structured errors with field paths and byte offsets
+- Zero runtime dependencies, pure Python
+
+See the [documentation](docs/) and `examples/` for more.
 
 ## Development
 
