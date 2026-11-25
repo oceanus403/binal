@@ -669,6 +669,8 @@ def _decode_field(
     if spec.kind == "list":
         if spec.terminated is not None:
             return _decode_terminated_array(spec, reader, byte_order, path)
+        if spec.greedy is not None:
+            return _decode_greedy_array(spec, reader, byte_order, path)
         if spec.array is not None and spec.array.count_prefix is not None:
             count = _read_prefix(reader, spec.array.count_prefix, byte_order, path)
         elif spec.array is not None and isinstance(spec.array.count, int):

@@ -231,6 +231,21 @@ class Terminated:
         return f"Terminated({self.sentinel!r}, include={self.include!r})"
 
 
+class Greedy:
+    """A greedy collection: read elements until the end of the input.
+
+    ``Greedy()`` on a list field reads elements until the input is
+    exhausted (a fixed-size element stops cleanly at padding bits
+    that cannot form another element). The field must be the last
+    field, since nothing can follow a field that consumes the rest of
+    the input. On encode the elements are written with no count or
+    terminator.
+    """
+
+    def __repr__(self) -> str:
+        return "Greedy()"
+
+
 class Padding:
     """Reserved padding of ``length`` zero bytes."""
 
@@ -279,6 +294,7 @@ __all__ = [
     "CountOf",
     "EnumField",
     "Fixed",
+    "Greedy",
     "LengthOf",
     "Magic",
     "NullTerminated",

@@ -27,6 +27,7 @@ from ..fields import (
     CountOf,
     EnumField,
     Fixed,
+    Greedy,
     LengthOf,
     Magic,
     NullTerminated,
@@ -78,6 +79,7 @@ class FieldSpec:
     const: Const | None = None
     offset: Offset | None = None
     terminated: Terminated | None = None
+    greedy: Greedy | None = None
     # Field-level byte order ("big"/"little"), or None to use the
     # model's byte order. Normalized at compile time from a ByteOrder
     # marker or an IntegerCodec(byte_order=...) override.
@@ -239,10 +241,19 @@ def _validate_markers(spec: FieldSpec, base: Any) -> None:
             f"Field '{name}': conflicting markers {', '.join(roles)}; "
             "a field can have only one role"
         )
-    # A list has one count mechanism: Array or Terminated, not both.
-    if spec.array is not None and spec.terminated is not None:
+    # A list has one count mechanism: Array, Terminated, or Greedy.
+    mechanisms = [
+        label
+        for label, marker in (
+            ("Array", spec.array),
+            ("Terminated", spec.terminated),
+            ("Greedy", spec.greedy),
+        )
+        if marker is not None
+    ]
+    if len(mechanisms) > 1:
         raise SchemaError(
-            f"Field '{name}': Array and Terminated conflict; a list has "
+            f"Field '{name}': {', '.join(mechanisms)} conflict; a list has "
             "one count mechanism"
         )
     # Length mechanisms for bytes/str: at most one.
@@ -724,6 +735,8 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             spec.offset = meta
         elif isinstance(meta, Terminated):
             spec.terminated = meta
+        elif isinstance(meta, Greedy):
+            spec.greedy = meta
         elif isinstance(meta, Padding):
             spec.padding = meta
         elif isinstance(meta, Checksum):
@@ -852,10 +865,10 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
         spec.kind = "list"
         spec.element = elem_ann
         spec.element_spec = _compile_element(elem_ann, name)
-        if spec.array is None and spec.terminated is None:
+        if spec.array is None and spec.terminated is None and spec.greedy is None:
             raise SchemaError(
-                f"Field '{name}': list fields need Array(...) or "
-                "Terminated(...) metadata, e.g. "
+                f"Field '{name}': list fields need Array(...), "
+                "Terminated(...), or Greedy() metadata, e.g. "
                 "Annotated[list[Float32], Array(count_prefix=UInt16)]"
             )
         if spec.sized is not None:
@@ -1136,6 +1149,11 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                 f"Field '{spec.name}': a bytes field without Fixed, "
                 "Prefixed, or Sized reads to the end of the input and "
                 "must be the last field"
+            )
+        if spec.kind == "list" and spec.greedy is not None and i != len(specs) - 1:
+            raise SchemaError(
+                f"Field '{spec.name}': a Greedy list reads to the end of "
+                "the input and must be the last field"
             )
 
 
