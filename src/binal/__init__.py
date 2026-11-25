@@ -13,6 +13,7 @@ from .constraints import Custom, MaxLength, MinLength, Pattern, Range
 from .errors import BinalError, DecodeError, EncodeError, SchemaError, ValidationError
 from .fields import (
     Align,
+    ByteOrder,
     Const,
     CountOf,
     EnumField,
@@ -86,6 +87,7 @@ __all__ = [
     "Bits",
     "Bool8",
     "BoolCodec",
+    "ByteOrder",
     "Checksum",
     "ChecksumAlgorithm",
     "Codec",

@@ -7,7 +7,7 @@ from typing import Any
 from ..errors import BinalError, DecodeError, ValidationError
 from ..types import IntegerCodec
 from .buffer import Reader
-from .compiler import FieldSpec, prefix_spec
+from .compiler import FieldSpec, effective_byte_order, prefix_spec
 from .encoder import check_constraints, derived_length
 
 
@@ -250,7 +250,7 @@ def _decode_into_inner(
             raw_val = reader.read_int(
                 spec.int_spec.bits,
                 spec.int_spec.signed,
-                spec.int_spec.byte_order or byte_order,
+                effective_byte_order(spec, byte_order),
                 field_path,
             )
             values[spec.name] = raw_val
@@ -265,7 +265,7 @@ def _decode_into_inner(
             raw_val = reader.read_int(
                 spec.int_spec.bits,
                 spec.int_spec.signed,
-                spec.int_spec.byte_order or byte_order,
+                effective_byte_order(spec, byte_order),
                 field_path,
             )
             values[spec.name] = raw_val
@@ -380,7 +380,7 @@ def _decode_field(
         value = reader.read_int(
             spec.int_spec.bits,
             spec.int_spec.signed,
-            spec.int_spec.byte_order or byte_order,
+            effective_byte_order(spec, byte_order),
             path,
         )
         _check_int_range(spec, value, path)
@@ -393,7 +393,9 @@ def _decode_field(
             path=path,
         )
     if spec.kind == "float" and spec.float_spec is not None:
-        return reader.read_float(spec.float_spec.bits, byte_order, path)
+        return reader.read_float(
+            spec.float_spec.bits, effective_byte_order(spec, byte_order), path
+        )
     if spec.kind == "bool":
         raw = reader.read_bytes(1, path)
         if raw[0] not in (0, 1):
@@ -554,10 +556,17 @@ def _decode_field(
             items.append(_decode_element(elem_spec, reader, byte_order, f"{path}[{i}]"))
         return items
     if spec.kind == "model" and spec.nested is not None:
-        return decode_into(spec.nested, reader, byte_order, path)
+        return decode_into(
+            spec.nested, reader, effective_byte_order(spec, byte_order), path
+        )
     if spec.kind == "enum" and spec.enum_type is not None:
         underlying = spec.int_spec or IntegerCodec(bits=8, signed=False)
-        raw = reader.read_int(underlying.bits, underlying.signed, byte_order, path)
+        raw = reader.read_int(
+            underlying.bits,
+            underlying.signed,
+            effective_byte_order(spec, byte_order),
+            path,
+        )
         try:
             return spec.enum_type(raw)
         except ValueError:
@@ -581,7 +590,9 @@ def _decode_field(
                     path=path,
                     reason="Unknown discriminator",
                 )
-            return decode_into(variant, reader, byte_order, path)
+            return decode_into(
+                variant, reader, effective_byte_order(spec, byte_order), path
+            )
         raise DecodeError(
             f"Unsupported union field {path} (needs TaggedUnion)", path=path
         )
@@ -602,16 +613,25 @@ def _decode_storage(
                 storage_spec, reader, byte_order, path, values, specs_by_name
             )
         if storage_spec.kind == "model" and storage_spec.nested is not None:
-            return decode_into(storage_spec.nested, reader, byte_order, path)
+            return decode_into(
+                storage_spec.nested,
+                reader,
+                effective_byte_order(storage_spec, byte_order),
+                path,
+            )
         if storage_spec.int_spec is not None:
             return reader.read_int(
                 storage_spec.int_spec.bits,
                 storage_spec.int_spec.signed,
-                storage_spec.int_spec.byte_order or byte_order,
+                effective_byte_order(storage_spec, byte_order),
                 path,
             )
         if storage_spec.float_spec is not None:
-            return reader.read_float(storage_spec.float_spec.bits, byte_order, path)
+            return reader.read_float(
+                storage_spec.float_spec.bits,
+                effective_byte_order(storage_spec, byte_order),
+                path,
+            )
     except BinalError:
         raise
     except Exception as exc:
@@ -644,10 +664,17 @@ def _decode_element(
                 path=path,
             ) from exc
     if elem_spec.kind == "model" and elem_spec.nested is not None:
-        return decode_into(elem_spec.nested, reader, byte_order, path)
+        return decode_into(
+            elem_spec.nested, reader, effective_byte_order(elem_spec, byte_order), path
+        )
     if elem_spec.kind == "enum" and elem_spec.enum_type is not None:
         underlying = elem_spec.int_spec or IntegerCodec(bits=8, signed=False)
-        raw = reader.read_int(underlying.bits, underlying.signed, byte_order, path)
+        raw = reader.read_int(
+            underlying.bits,
+            underlying.signed,
+            effective_byte_order(elem_spec, byte_order),
+            path,
+        )
         try:
             return elem_spec.enum_type(raw)
         except ValueError:
@@ -674,13 +701,15 @@ def _decode_element(
         value = reader.read_int(
             elem_spec.int_spec.bits,
             elem_spec.int_spec.signed,
-            elem_spec.int_spec.byte_order or byte_order,
+            effective_byte_order(elem_spec, byte_order),
             path,
         )
         _check_int_range(elem_spec, value, path)
         return value
     if elem_spec.float_spec is not None:
-        return reader.read_float(elem_spec.float_spec.bits, byte_order, path)
+        return reader.read_float(
+            elem_spec.float_spec.bits, effective_byte_order(elem_spec, byte_order), path
+        )
     if elem_spec.kind == "bool":
         raw = reader.read_bytes(1, path)
         if raw[0] not in (0, 1):

@@ -172,6 +172,22 @@ class Const:
         return f"Const({self.value!r})"
 
 
+class ByteOrder:
+    """Per-field byte order: ``ByteOrder("little")`` or ``ByteOrder("big")``.
+
+    Overrides the model's byte order for this field only. Applies to
+    int, float, enum, and nested-model fields. It is the unified
+    spelling; the older ``IntegerCodec(byte_order=...)`` override still
+    works and means the same thing.
+    """
+
+    def __init__(self, order: str) -> None:
+        self.order = order
+
+    def __repr__(self) -> str:
+        return f"ByteOrder({self.order!r})"
+
+
 class Padding:
     """Reserved padding of ``length`` zero bytes."""
 
@@ -215,6 +231,7 @@ __all__ = [
     "Align",
     "Array",
     "Bits",
+    "ByteOrder",
     "Const",
     "CountOf",
     "EnumField",

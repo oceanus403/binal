@@ -22,6 +22,7 @@ from ..fields import (
     Align,
     Array,
     Bits,
+    ByteOrder,
     Const,
     CountOf,
     EnumField,
@@ -73,6 +74,10 @@ class FieldSpec:
     sized: Sized | None = None
     magic: Magic | None = None
     const: Const | None = None
+    # Field-level byte order ("big"/"little"), or None to use the
+    # model's byte order. Normalized at compile time from a ByteOrder
+    # marker or an IntegerCodec(byte_order=...) override.
+    byte_order: str | None = None
     padding: Padding | None = None
     checksum: Checksum | None = None
     align: Align | None = None
@@ -295,6 +300,8 @@ def _compile_storage(ann: Any, name: str, parent: FieldSpec | None = None) -> Fi
             sub.null_terminated = meta
         elif isinstance(meta, Sized):
             sub.sized = meta
+        elif isinstance(meta, ByteOrder):
+            sub.byte_order = meta.order
         elif isinstance(meta, (Range, MaxLength, MinLength, Pattern, Custom)):
             sub.constraints.append(meta)
     _parse_primitive_spec(sub, base, metadata)
@@ -399,6 +406,8 @@ def _compile_element(ann: Any, name: str) -> FieldSpec:
             sub.null_terminated = meta
         elif isinstance(meta, EnumField):
             sub.enum_field = meta
+        elif isinstance(meta, ByteOrder):
+            sub.byte_order = meta.order
         elif isinstance(meta, (Range, MaxLength, MinLength, Pattern, Custom)):
             sub.constraints.append(meta)
     _parse_primitive_spec(sub, base, metadata)
@@ -526,6 +535,8 @@ def _compile_fields_inner(cls: Any, hints: dict[str, Any]) -> list[FieldSpec]:
         specs.append(spec)
 
     _validate_dependencies(cls, specs)
+    for spec in specs:
+        _validate_byte_order(spec, spec.name)
     return specs
 
 
@@ -592,6 +603,38 @@ def _apply_const(spec: FieldSpec, name: str, base: Any) -> None:
     spec.is_derived = True
 
 
+def effective_byte_order(spec: FieldSpec, model_byte_order: str) -> str:
+    """The byte order a field is read/written with.
+
+    A ByteOrder marker wins, then an IntegerCodec(byte_order=...)
+    override, then the model's byte order.
+    """
+    if spec.byte_order is not None:
+        return spec.byte_order
+    if spec.int_spec is not None and spec.int_spec.byte_order:
+        return spec.int_spec.byte_order
+    return model_byte_order
+
+
+def _validate_byte_order(spec: FieldSpec, name: str) -> None:
+    """A ByteOrder marker only applies to int, float, enum, and model fields."""
+    if spec.byte_order is not None:
+        if spec.byte_order not in ("big", "little"):
+            raise SchemaError(
+                f"Field '{name}': byte_order must be 'big' or 'little', "
+                f"got {spec.byte_order!r}"
+            )
+        if spec.kind not in ("int", "float", "enum", "model"):
+            raise SchemaError(
+                f"Field '{name}': ByteOrder only applies to int, float, "
+                f"enum, and nested-model fields, not {spec.kind or 'this type'}"
+            )
+    if spec.element_spec is not None:
+        _validate_byte_order(spec.element_spec, name)
+    if spec.codec_storage_spec is not None:
+        _validate_byte_order(spec.codec_storage_spec, name)
+
+
 def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
     base, metadata = split_annotated(ann)
     spec = FieldSpec(name=name, annotation=ann, origin=base, metadata=metadata)
@@ -625,6 +668,8 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             spec.magic = meta
         elif isinstance(meta, Const):
             spec.const = meta
+        elif isinstance(meta, ByteOrder):
+            spec.byte_order = meta.order
         elif isinstance(meta, Padding):
             spec.padding = meta
         elif isinstance(meta, Checksum):

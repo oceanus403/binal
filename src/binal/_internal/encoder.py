@@ -13,7 +13,7 @@ from typing import Any, Literal, cast
 from ..errors import BinalError, EncodeError, ValidationError
 from ..types import IntegerCodec
 from .buffer import Writer
-from .compiler import FieldSpec, prefix_spec
+from .compiler import FieldSpec, effective_byte_order, prefix_spec
 
 
 def check_constraints(spec: FieldSpec, value: Any, path: str) -> None:
@@ -206,7 +206,13 @@ def _encode_storage(
         if storage_spec.kind == "model" and storage_spec.nested is not None:
             if not isinstance(value, storage_spec.nested):
                 raise _wrong_type(path, storage_spec.nested.__name__, value)
-            encode_into(value, writer, byte_order, path, offsets)
+            encode_into(
+                value,
+                writer,
+                effective_byte_order(storage_spec, byte_order),
+                path,
+                offsets,
+            )
             return
         if storage_spec.int_spec is not None:
             if type(value) is not int:
@@ -216,14 +222,18 @@ def _encode_storage(
                 value,
                 storage_spec.int_spec.bits,
                 storage_spec.int_spec.signed,
-                storage_spec.int_spec.byte_order or byte_order,
+                effective_byte_order(storage_spec, byte_order),
             )
             return
         if storage_spec.float_spec is not None:
             if type(value) is bool or not isinstance(value, (int, float)):
                 raise _wrong_type(path, "a float", value)
             check_float_range(storage_spec, value, path)
-            writer.write_float(float(value), storage_spec.float_spec.bits, byte_order)
+            writer.write_float(
+                float(value),
+                storage_spec.float_spec.bits,
+                effective_byte_order(storage_spec, byte_order),
+            )
             return
     except BinalError:
         raise
@@ -266,13 +276,20 @@ def _encode_element(
     if elem_spec.kind == "model" and elem_spec.nested is not None:
         if not isinstance(value, elem_spec.nested):
             raise _wrong_type(path, elem_spec.nested.__name__, value)
-        encode_into(value, writer, byte_order, path, {})
+        encode_into(
+            value, writer, effective_byte_order(elem_spec, byte_order), path, {}
+        )
         return
     if elem_spec.kind == "enum" and elem_spec.enum_type is not None:
         raw = _enum_raw(elem_spec, value, path)
         underlying = elem_spec.int_spec or IntegerCodec(bits=8, signed=False)
         checkint_range(elem_spec, raw, path)
-        writer.write_int(raw, underlying.bits, underlying.signed, byte_order)
+        writer.write_int(
+            raw,
+            underlying.bits,
+            underlying.signed,
+            effective_byte_order(elem_spec, byte_order),
+        )
         return
     if elem_spec.kind == "varint" and elem_spec.varint_spec is not None:
         if type(value) is not int:
@@ -293,14 +310,18 @@ def _encode_element(
             value,
             elem_spec.int_spec.bits,
             elem_spec.int_spec.signed,
-            elem_spec.int_spec.byte_order or byte_order,
+            effective_byte_order(elem_spec, byte_order),
         )
         return
     if elem_spec.float_spec is not None:
         if type(value) is bool or not isinstance(value, (int, float)):
             raise _wrong_type(path, "a float", value)
         check_float_range(elem_spec, value, path)
-        writer.write_float(float(value), elem_spec.float_spec.bits, byte_order)
+        writer.write_float(
+            float(value),
+            elem_spec.float_spec.bits,
+            effective_byte_order(elem_spec, byte_order),
+        )
         return
     if elem_spec.kind == "bool":
         if type(value) is not bool:
@@ -479,7 +500,7 @@ def _encode_into_inner(
                     derived,
                     spec.int_spec.bits,
                     spec.int_spec.signed,
-                    spec.int_spec.byte_order or byte_order,
+                    effective_byte_order(spec, byte_order),
                 )
             else:
                 raise EncodeError(
@@ -517,9 +538,7 @@ def _encode_into_inner(
             data[s:e] for name in spec.checksum.fields for (s, e) in [offsets[name]]
         )
         digest = spec.checksum.algorithm(parts)
-        order = byte_order
-        if spec.int_spec is not None and spec.int_spec.byte_order:
-            order = spec.int_spec.byte_order
+        order = effective_byte_order(spec, byte_order)
         digest_bytes = int(digest).to_bytes(
             size, cast(Literal["big", "little"], order), signed=False
         )
@@ -577,7 +596,7 @@ def _encode_field(
             value,
             spec.int_spec.bits,
             spec.int_spec.signed,
-            spec.int_spec.byte_order or byte_order,
+            effective_byte_order(spec, byte_order),
         )
         return
     if spec.kind == "varint" and spec.varint_spec is not None:
@@ -599,7 +618,11 @@ def _encode_field(
             raise _wrong_type(path, "a float", value)
         check_float_range(spec, value, path)
         try:
-            writer.write_float(float(value), spec.float_spec.bits, byte_order)
+            writer.write_float(
+                float(value),
+                spec.float_spec.bits,
+                effective_byte_order(spec, byte_order),
+            )
         except ValueError as exc:
             raise EncodeError(str(exc), path=path) from exc
         return
@@ -728,13 +751,18 @@ def _encode_field(
     if spec.kind == "model" and spec.nested is not None:
         if not isinstance(value, spec.nested):
             raise _wrong_type(path, spec.nested.__name__, value)
-        encode_into(value, writer, byte_order, path, {})
+        encode_into(value, writer, effective_byte_order(spec, byte_order), path, {})
         return
     if spec.kind == "enum" and spec.enum_type is not None:
         raw = _enum_raw(spec, value, path)
         underlying = spec.int_spec or IntegerCodec(bits=8, signed=False)
         checkint_range(spec, raw, path)
-        writer.write_int(raw, underlying.bits, underlying.signed, byte_order)
+        writer.write_int(
+            raw,
+            underlying.bits,
+            underlying.signed,
+            effective_byte_order(spec, byte_order),
+        )
         return
     if spec.kind == "union":
         if spec.tagged_union is not None:
@@ -751,7 +779,7 @@ def _encode_field(
                     f"{discriminator!r}",
                     path=path,
                 )
-            encode_into(value, writer, byte_order, path, {})
+            encode_into(value, writer, effective_byte_order(spec, byte_order), path, {})
             return
         raise EncodeError(
             f"Unsupported union field {path} (needs TaggedUnion)", path=path
