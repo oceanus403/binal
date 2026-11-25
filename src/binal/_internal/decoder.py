@@ -141,7 +141,7 @@ def _decode_into_inner(
                         received=byte,
                         reason="Non-zero alignment padding",
                     )
-        start = reader.pos
+        start = reader.bytes_consumed()
 
         if spec.magic is not None:
             raw = reader.read_bytes(len(spec.magic.value), field_path)
@@ -155,7 +155,7 @@ def _decode_into_inner(
                     reason="Magic bytes mismatch",
                 )
             values[spec.name] = spec.magic.value
-            offsets[spec.name] = (start, reader.pos)
+            offsets[spec.name] = (start, reader.bytes_consumed())
             continue
         if spec.padding is not None:
             raw = reader.read_bytes(spec.padding.length, field_path)
@@ -169,7 +169,7 @@ def _decode_into_inner(
                     reason="Non-zero padding bytes",
                 )
             values[spec.name] = raw
-            offsets[spec.name] = (start, reader.pos)
+            offsets[spec.name] = (start, reader.bytes_consumed())
             continue
         if spec.checksum is not None:
             if spec.int_spec is None:
@@ -183,7 +183,7 @@ def _decode_into_inner(
                 field_path,
             )
             values[spec.name] = raw_val
-            offsets[spec.name] = (start, reader.pos)
+            offsets[spec.name] = (start, reader.bytes_consumed())
             checksum_specs.append(spec)
             continue
         if spec.length_of is not None or spec.count_of is not None:
@@ -198,7 +198,7 @@ def _decode_into_inner(
                 field_path,
             )
             values[spec.name] = raw_val
-            offsets[spec.name] = (start, reader.pos)
+            offsets[spec.name] = (start, reader.bytes_consumed())
             continue
 
         value = _decode_field(
