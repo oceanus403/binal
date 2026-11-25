@@ -8,5 +8,9 @@ export function baseOptions(): BaseLayoutProps {
       title: appName,
     },
     githubUrl: `https://github.com/${gitConfig.user}/${gitConfig.repo}`,
+    // Static export on GitHub Pages has no search API route.
+    searchToggle: {
+      enabled: false,
+    },
   };
 }

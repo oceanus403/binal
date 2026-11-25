@@ -5,17 +5,11 @@ const withMDX = createMDX();
 /** @type {import('next').NextConfig} */
 const config = {
   reactStrictMode: true,
-  async rewrites() {
-    return [
-      {
-        source: '/docs/:path*.md',
-        destination: '/llms.mdx/docs/:path*.md',
-      },
-      {
-        source: '/docs/:path*.txt',
-        destination: '/llms.mdx/docs/:path*.txt',
-      },
-    ];
+  // Static export for GitHub Pages (project site at /binal).
+  output: 'export',
+  basePath: '/binal',
+  images: {
+    unoptimized: true,
   },
 };
 
