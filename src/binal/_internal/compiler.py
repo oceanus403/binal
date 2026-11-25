@@ -12,7 +12,7 @@ import enum
 import typing
 from dataclasses import dataclass, field
 from types import UnionType
-from typing import Any, cast, get_args, get_origin
+from typing import Annotated, Any, cast, get_args, get_origin
 
 from ..checksum import Checksum
 from ..codecs import Codec
@@ -96,18 +96,16 @@ def _flatten_metadata(metadata: tuple[Any, ...]) -> tuple[Any, ...]:
 
 
 def split_annotated(ann: Any) -> tuple[Any, tuple[Any, ...]]:
-    # typing.get_origin(Annotated[int, x]) returns Annotated in py3.11+
-    # get_args returns (int, x, ...)
-    if get_origin(ann) is not None:
-        args = get_args(ann)
-        # Annotated is detected by origin being Annotated-like; check first
-        # arg handling via __metadata__ attribute as fallback.
-        if hasattr(ann, "__metadata__"):
-            return ann.__origin__, _flatten_metadata(tuple(ann.__metadata__))  # type: ignore[attr-defined]
-        if args:
-            return args[0], _flatten_metadata(tuple(args[1:]))
+    # Only Annotated[...] carries metadata. Every other generic (a
+    # union, list[...], ...) is returned whole: splitting on
+    # get_args()[0] would collapse `Circle | Square` to `Circle` and
+    # hide the union from the caller.
     if hasattr(ann, "__metadata__"):
         return ann.__origin__, _flatten_metadata(tuple(ann.__metadata__))  # type: ignore[attr-defined]
+    if get_origin(ann) is Annotated:
+        args = get_args(ann)
+        if args:
+            return args[0], _flatten_metadata(tuple(args[1:]))
     return ann, ()
 
 
