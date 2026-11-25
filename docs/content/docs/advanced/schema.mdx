@@ -1,0 +1,15 @@
+---
+title: Schema Introspection
+description: Inspect fields, sizes, and offsets
+---
+
+```python
+schema = Packet.schema()
+schema.fields
+schema.fixed_size
+schema.field("version").offset
+schema.field("version").size
+packet.encoded_size()
+```
+
+`fixed_size()` returns the total size in bytes for fixed-size models, or `None` for dynamic models. Field offsets are available when all preceding fields have a known fixed size.

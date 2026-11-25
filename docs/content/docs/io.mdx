@@ -1,0 +1,22 @@
+---
+title: I/O
+description: Bytes, files, streams, and async streams
+---
+
+```python
+data = packet.encode()
+packet = Packet.decode(data)
+packet = Packet.decode(memoryview(buffer))
+
+packet = Packet.read_file("packet.bin")
+packet.write_file("packet.bin")
+
+packet = Packet.read(stream)
+packet.write(stream)
+
+for packet in Packet.iter_read(stream):
+    process(packet)
+
+packet = await Packet.read_async(reader)
+await packet.write_async(writer)
+```

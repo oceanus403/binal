@@ -1,0 +1,38 @@
+---
+title: Binal
+description: Declarative, type-safe binary modeling for Python
+---
+
+Binal is a pure-Python library for defining, encoding, decoding, validating, and composing binary data structures using native Python classes and type annotations.
+
+The data model serves as the single source of truth for both Python objects and their binary representations.
+
+```python
+from typing import Annotated
+
+from binal import BinaryModel, Prefixed, UInt8, UInt16
+
+
+class Packet(BinaryModel, byte_order="big"):
+    version: UInt8
+    payload: Annotated[bytes, Prefixed(UInt16)]
+
+
+packet = Packet(version=1, payload=b"Hello")
+data = packet.encode()  # b'\x01\x00\x05Hello'
+packet = Packet.decode(data)
+```
+
+Binal handles binary layout, length calculation, encoding, decoding, and validation while preserving native Python objects and static typing.
+
+## Features
+
+- Declarative models with native type annotations
+- Integers, floats, booleans, bytes, strings, and bit fields
+- Nested models, collections, enums, and tagged unions
+- Length-prefixed, fixed-length, and null-terminated fields
+- Derived lengths, counts, and checksums
+- Conditional and dependent fields
+- Schema introspection
+- File, buffer, stream, and asynchronous I/O
+- Zero runtime dependencies, pure Python

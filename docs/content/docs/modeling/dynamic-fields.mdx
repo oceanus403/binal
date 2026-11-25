@@ -1,0 +1,24 @@
+---
+title: Dynamic Fields
+description: Lengths, counts, conditions, and unions
+---
+
+Derived lengths are computed automatically:
+
+```python
+from typing import Annotated
+
+from binal import BinaryModel, LengthOf, Sized, UInt16
+
+
+class Packet(BinaryModel, byte_order="big"):
+    length: Annotated[UInt16, LengthOf("payload")]
+    payload: Annotated[bytes, Sized("length")]
+
+
+packet = Packet(payload=b"Hello")
+packet.length  # 5
+packet.encode()  # b'\x00\x05Hello'
+```
+
+Conditional fields use `When`, and discriminated unions use `TaggedUnion` with a discriminator field. See the API reference and examples in the repository for full patterns.

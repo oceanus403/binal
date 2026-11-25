@@ -1,0 +1,18 @@
+---
+title: Integers
+description: Signed and unsigned integers
+---
+
+| Type | Python type | Size |
+| --- | --- | --- |
+| `UInt8`, `Int8` | `int` | 1 byte |
+| `UInt16`, `Int16` | `int` | 2 bytes |
+| `UInt24`, `Int24` | `int` | 3 bytes |
+| `UInt32`, `Int32` | `int` | 4 bytes |
+| `UInt64`, `Int64` | `int` | 8 bytes |
+| `Float16`, `Float32`, `Float64` | `float` | 2 / 4 / 8 bytes |
+| `Bool8` | `bool` | 1 byte |
+
+Custom widths are available with `Integer(bits, signed=False)`.
+
+Variable-length integers: `ULEB128`, `SLEB128`, `VarUInt`, `VarInt`, `ZigZag32`, `ZigZag64`.

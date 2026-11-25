@@ -1,0 +1,20 @@
+---
+title: Contributing
+description: How to contribute to Binal
+---
+
+Contributions use Atomic Commits and Conventional Commits: one logical change per commit, with messages in the form `<type>(<scope>): <description>`.
+
+Development workflow:
+
+```bash
+uv sync --locked
+uv run ruff format
+uv run ruff check
+uv run pyright
+uv run pytest
+uv run pytest --cov=binal
+uv build
+```
+
+All documentation and code in this project is in English.
