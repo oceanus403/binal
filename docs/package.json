@@ -2,6 +2,7 @@
   "name": "binal-docs",
   "version": "0.0.69",
   "private": true,
+  "packageManager": "pnpm@12.23.0",
   "scripts": {
     "build": "next build",
     "dev": "next dev",
