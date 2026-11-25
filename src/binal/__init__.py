@@ -25,7 +25,7 @@ from .fields import (
     When,
 )
 from .limits import Limits
-from .model import BinaryModel
+from .model import AsyncReader, AsyncWriter, BinaryModel
 from .schema import FieldInfo, Schema
 from .types import (
     SLEB128,
@@ -76,6 +76,8 @@ __all__ = [
     "Adler32",
     "Align",
     "Array",
+    "AsyncReader",
+    "AsyncWriter",
     "BinalError",
     "BinaryModel",
     "BitModel",

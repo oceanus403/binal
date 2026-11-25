@@ -25,11 +25,26 @@ from ._internal.encoder import (
     encode_into,
     int_range,
 )
+from ._internal.stream import AsyncRecordReader, StreamReader
 from .errors import DecodeError, EncodeError, SchemaError, ValidationError
 from .limits import Limits
 from .schema import FieldInfo, Schema
 
 T = TypeVar("T", bound="BinaryModel")
+
+
+class AsyncReader(typing.Protocol):
+    """An async byte source, e.g. ``asyncio.StreamReader``."""
+
+    async def read(self, n: int = -1) -> bytes: ...
+
+
+class AsyncWriter(typing.Protocol):
+    """An async byte sink, e.g. ``asyncio.StreamWriter``."""
+
+    def write(self, data: bytes) -> None: ...
+
+    def drain(self) -> Any: ...
 
 
 def _validate_value(spec: FieldSpec, value: Any, path: str) -> None:
@@ -357,17 +372,32 @@ class BinaryModel:
         Path(path).write_bytes(self.encode())
 
     # -- Stream I/O ----------------------------------------------------------
+    # Streams are read incrementally: one record at a time, pulling only
+    # the bytes the record needs. read() leaves the stream positioned
+    # exactly after the record, so consecutive records can be read from
+    # the same stream.
 
     @classmethod
     def read(cls, stream: BinaryIO) -> Self:
-        data = stream.read()
-        if not data:
+        reader = StreamReader(
+            stream,
+            bit_order=cls._binal_bit_order,
+            limits=cls._binal_limits,
+        )
+        if reader.at_eof():
             raise DecodeError(
                 "Unexpected end of input",
                 path=cls.__name__,
                 reason="Unexpected end of input",
             )
-        return cls.decode(data)
+        try:
+            return decode_into(cls, reader, cls._binal_byte_order, cls.__name__)  # type: ignore[return-value]
+        except RecursionError as exc:
+            raise DecodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=cls.__name__,
+                reason="Maximum nesting depth exceeded",
+            ) from exc
 
     def write(self, stream: BinaryIO) -> None:
         stream.write(self.encode())
@@ -377,39 +407,43 @@ class BinaryModel:
 
     @classmethod
     def iter_read(cls, stream: BinaryIO) -> Iterator[Self]:
-        data = stream.read()
-        if not data:
-            return
-        pos = 0
-        while pos < len(data):
-            reader = Reader(data[pos:], bit_order=cls._binal_bit_order)
-            instance = decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+        reader = StreamReader(
+            stream,
+            bit_order=cls._binal_bit_order,
+            limits=cls._binal_limits,
+        )
+        while not reader.at_eof():
+            try:
+                instance = decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+            except RecursionError as exc:
+                raise DecodeError(
+                    "Maximum nesting depth exceeded (recursion limit reached)",
+                    path=cls.__name__,
+                    reason="Maximum nesting depth exceeded",
+                ) from exc
             consumed = reader.bytes_consumed()
             if consumed <= 0:
                 raise DecodeError("No progress reading stream", path=cls.__name__)
+            reader.compact()
             yield instance  # type: ignore[misc]
-            pos += consumed
 
     @classmethod
-    async def read_async(cls, reader: Any) -> Self:
-        # Collect until EOF; works for asyncio StreamReader and async
-        # readers whose read() returns b"" at EOF.
-        chunks: list[bytes] = []
-        while True:
-            chunk = await reader.read(4096)
-            if not chunk:
-                break
-            chunks.append(bytes(chunk))
-        data = b"".join(chunks)
-        if not data:
+    async def read_async(cls, reader: AsyncReader) -> Self:
+        record_reader = AsyncRecordReader(
+            reader,
+            bit_order=cls._binal_bit_order,
+            limits=cls._binal_limits,
+        )
+        instance = await record_reader.read_record(cls, cls._binal_byte_order)
+        if instance is None:
             raise DecodeError(
                 "Unexpected end of input",
                 path=cls.__name__,
                 reason="Unexpected end of input",
             )
-        return cls.decode(data)
+        return instance
 
-    async def write_async(self, writer: Any) -> None:
+    async def write_async(self, writer: AsyncWriter) -> None:
         writer.write(self.encode())
         drain = getattr(writer, "drain", None)
         if callable(drain):
@@ -418,23 +452,17 @@ class BinaryModel:
                 await result  # type: ignore[misc]
 
     @classmethod
-    async def iter_read_async(cls, reader: Any) -> AsyncIterator[Self]:
-        chunks: list[bytes] = []
+    async def iter_read_async(cls, reader: AsyncReader) -> AsyncIterator[Self]:
+        record_reader = AsyncRecordReader(
+            reader,
+            bit_order=cls._binal_bit_order,
+            limits=cls._binal_limits,
+        )
         while True:
-            chunk = await reader.read(4096)
-            if not chunk:
-                break
-            chunks.append(bytes(chunk))
-        data = b"".join(chunks)
-        pos = 0
-        while pos < len(data):
-            sub_reader = Reader(data[pos:], bit_order=cls._binal_bit_order)
-            instance = decode_into(cls, sub_reader, cls._binal_byte_order, cls.__name__)
-            consumed = sub_reader.bytes_consumed()
-            if consumed <= 0:
-                break
+            instance = await record_reader.read_record(cls, cls._binal_byte_order)
+            if instance is None:
+                return
             yield instance  # type: ignore[misc]
-            pos += consumed
 
 
 def _type_name(spec: FieldSpec) -> str:
@@ -453,4 +481,4 @@ class BitModel(BinaryModel):
     """
 
 
-__all__ = ["BinaryModel", "BitModel"]
+__all__ = ["AsyncReader", "AsyncWriter", "BinaryModel", "BitModel"]

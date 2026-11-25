@@ -170,7 +170,10 @@ class Reader:
         bit_order: str = "msb",
         limits: Limits | None = None,
     ) -> None:
-        self.data = bytes(data)
+        # The input bytes. A streaming reader replaces this with its
+        # growing bytearray buffer; internal reads use _data directly
+        # so they never copy, while `data` returns a bytes snapshot.
+        self._data: bytes | bytearray = bytes(data)
         self.pos = 0
         self.bit_order = bit_order
         self.limits = limits if limits is not None else Limits()
@@ -180,10 +183,23 @@ class Reader:
         self._bit_byte = 0
         self._bit_pos = 0  # bits already consumed in _bit_byte (0-7)
 
+    @property
+    def data(self) -> bytes:
+        """All bytes available to this reader (the whole input)."""
+        return bytes(self._data)
+
     def remaining(self) -> int:
         if self._bit_pos:
-            return len(self.data) - self.pos - 1
-        return len(self.data) - self.pos
+            return len(self._data) - self.pos - 1
+        return len(self._data) - self.pos
+
+    def remaining_total(self) -> int | None:
+        """Total bytes left in the input, or None if it is not known.
+
+        The in-memory reader knows its total; a streaming reader does
+        not (more data may arrive), so it returns None.
+        """
+        return self.remaining()
 
     def offset(self) -> int:
         return self.pos
@@ -227,7 +243,7 @@ class Reader:
             )
         self.align_byte()
         self._ensure(n, path)
-        chunk = self.data[self.pos : self.pos + n]
+        chunk = bytes(self._data[self.pos : self.pos + n])
         self.pos += n
         return chunk
 
@@ -246,7 +262,7 @@ class Reader:
         while bits_read < width:
             if self._bit_pos == 0:
                 self._ensure(1, path)
-                self._bit_byte = self.data[self.pos]
+                self._bit_byte = self._data[self.pos]
             avail = 8 - self._bit_pos
             take = min(avail, width - bits_read)
             if self.bit_order == "msb":

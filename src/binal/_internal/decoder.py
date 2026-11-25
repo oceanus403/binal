@@ -442,15 +442,19 @@ def _decode_field(
             raise DecodeError(f"No element spec for {path}", path=path)
         # A claimed count that cannot possibly fit in the remaining
         # input fails fast instead of looping (this also bounds
-        # zero-size elements, which consume no input at all).
+        # zero-size elements, which consume no input at all). A
+        # streaming reader does not know its total remaining input, so
+        # the check is skipped there; the per-element reads fail at EOF
+        # and max_collection_size still bounds zero-size elements.
         min_size = _min_element_bytes(elem_spec)
-        if min_size and count * min_size > reader.remaining():
+        total = reader.remaining_total()
+        if total is not None and min_size and count * min_size > total:
             raise DecodeError(
                 f"Collection {path} of {count} elements does not fit in "
                 f"the remaining input",
                 path=path,
                 expected=f"at least {count * min_size} bytes",
-                available=reader.remaining(),
+                available=total,
                 reason="Collection too large for input",
             )
         items: list[Any] = []

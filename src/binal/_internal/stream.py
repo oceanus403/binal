@@ -1,0 +1,217 @@
+"""Incremental stream reading: one record at a time, without slurping.
+
+A :class:`StreamReader` wraps a binary stream and exposes the same
+interface the decoder uses for in-memory input, but it pulls bytes from
+the stream only as the decoder asks for them -- and never asks for more
+than the decoder needs, so a single ``read()`` leaves the stream
+positioned exactly after the record. The buffer holds the current
+record's bytes (plus the field currently being read) and is compacted
+between records, so memory stays proportional to one record, not to
+the whole stream.
+
+The async side cannot await inside the synchronous decoder, so
+:class:`AsyncRecordReader` fills a shared buffer in growing chunks and
+re-decodes from the buffer, telling "incomplete" (needs more data)
+from "invalid" (a real decode error) by the error's reason. A model
+with a greedy bytes field reads to EOF first, since only EOF ends
+such a record.
+"""
+
+from __future__ import annotations
+
+from typing import Any, BinaryIO
+
+from ..errors import DecodeError
+from ..limits import Limits
+from .buffer import Reader
+from .decoder import decode_into
+
+_INITIAL_CHUNK = 4096
+_MAX_CHUNK = 1 << 16
+
+
+def has_greedy_bytes(cls: Any) -> bool:
+    """True if the model has a bytes field with no length mechanism.
+
+    Such a field reads to the end of the input, so the record only ends
+    at EOF.
+    """
+    for spec in cls._binal_specs():  # type: ignore[attr-defined]
+        if (
+            spec.kind == "bytes"
+            and spec.fixed is None
+            and spec.prefixed is None
+            and spec.sized is None
+        ):
+            return True
+    return False
+
+
+class StreamReader(Reader):
+    """A reader that pulls bytes from a binary stream on demand."""
+
+    def __init__(
+        self,
+        stream: BinaryIO,
+        bit_order: str = "msb",
+        limits: Limits | None = None,
+    ) -> None:
+        self.stream = stream
+        # The buffer is the reader's _data: it grows as bytes arrive and
+        # is compacted between records.
+        self._data: bytes | bytearray = bytearray()
+        self.pos = 0
+        self.bit_order = bit_order
+        self.limits = limits if limits is not None else Limits()
+        self.depth = 0
+        self._bit_byte = 0
+        self._bit_pos = 0
+
+    def remaining_total(self) -> int | None:
+        # More data may arrive; the total is not known.
+        return None
+
+    def _fill(self, n: int) -> None:
+        """Buffer at least ``n`` bytes from the current position, or EOF.
+
+        Each underlying read requests exactly the bytes still needed,
+        so the stream is never over-read: after one record, the stream
+        sits exactly after that record's last byte.
+        """
+        while len(self._data) - self.pos < n:
+            needed = n - (len(self._data) - self.pos)
+            chunk = self.stream.read(needed)
+            if not chunk:
+                return
+            self._data.extend(chunk)  # type: ignore[union-attr]
+            if len(self._data) > self.limits.max_buffered_input:
+                raise DecodeError(
+                    f"Buffered input exceeds limit {self.limits.max_buffered_input}",
+                    expected=f"at most {self.limits.max_buffered_input}",
+                    reason="Buffered input too large",
+                )
+
+    def read_to_end(self, path: str = "") -> bytes:
+        """Read all remaining bytes (greedy fields drain to EOF)."""
+        self.align_byte()
+        out = bytearray(self._data[self.pos :])  # type: ignore[index]
+        self.pos = len(self._data)
+        while True:
+            chunk = self.stream.read(8192)
+            if not chunk:
+                break
+            out.extend(chunk)
+            if len(out) > self.limits.max_field_length:
+                raise DecodeError(
+                    f"Field length exceeds limit {self.limits.max_field_length}",
+                    path=path,
+                    expected=f"at most {self.limits.max_field_length}",
+                    reason="Field too large",
+                )
+        return bytes(out)
+
+    def at_eof(self) -> bool:
+        """True if no more bytes can be read (one byte is buffered)."""
+        self._fill(1)
+        return len(self._data) - self.pos == 0
+
+    def compact(self) -> None:
+        """Drop the bytes of the record just decoded.
+
+        Called between records so the buffer stays proportional to one
+        record. The consumed count includes a final partial byte.
+        """
+        consumed = self.bytes_consumed()
+        del self._data[:consumed]  # type: ignore[index]
+        self.pos = 0
+        self._bit_byte = 0
+        self._bit_pos = 0
+
+
+class AsyncRecordReader:
+    """Reads records from an async reader using a shared buffer.
+
+    The buffer is shared across records, so bytes pulled past one
+    record's end are kept for the next. A single-record read may pull
+    extra bytes into the buffer; use an iterator (``iter_read_async``)
+    to read several records from one stream without losing them.
+    """
+
+    def __init__(
+        self,
+        stream: Any,
+        bit_order: str = "msb",
+        limits: Limits | None = None,
+    ) -> None:
+        self.stream = stream
+        self.bit_order = bit_order
+        self.limits = limits if limits is not None else Limits()
+        self.buffer = bytearray()
+        self.chunk_size = _INITIAL_CHUNK
+        self.eof = False
+
+    async def _fill_more(self) -> bool:
+        """Read one more chunk; False if the stream is at EOF."""
+        chunk = await self.stream.read(self.chunk_size)
+        if not chunk:
+            self.eof = True
+            return False
+        self.buffer.extend(bytes(chunk))
+        if len(self.buffer) > self.limits.max_buffered_input:
+            raise DecodeError(
+                f"Buffered input exceeds limit {self.limits.max_buffered_input}",
+                expected=f"at most {self.limits.max_buffered_input}",
+                reason="Buffered input too large",
+            )
+        self.chunk_size = min(self.chunk_size * 2, _MAX_CHUNK)
+        return True
+
+    async def _drain(self) -> None:
+        while await self._fill_more():
+            pass
+
+    async def read_record(self, cls: Any, byte_order: str) -> Any | None:
+        """Decode one record, or None at a clean end of stream.
+
+        Raises DecodeError for truncated or invalid input, and for a
+        record that makes no progress (a zero-size record with more
+        data after it).
+        """
+        if has_greedy_bytes(cls):
+            # A greedy field only ends at EOF.
+            await self._drain()
+        while True:
+            if not self.buffer:
+                if self.eof:
+                    return None
+                if not await self._fill_more():
+                    return None
+            reader = Reader(
+                bytes(self.buffer),
+                bit_order=self.bit_order,
+                limits=self.limits,
+            )
+            try:
+                instance = decode_into(cls, reader, byte_order, cls.__name__)
+            except DecodeError as exc:
+                # Truncation means "needs more data" while the stream
+                # is still open; any other error is invalid input.
+                if exc.reason == "Unexpected end of input" and not self.eof:
+                    if not await self._fill_more():
+                        raise
+                    continue
+                raise
+            except RecursionError as exc:
+                raise DecodeError(
+                    "Maximum nesting depth exceeded (recursion limit reached)",
+                    path=cls.__name__,
+                    reason="Maximum nesting depth exceeded",
+                ) from exc
+            consumed = reader.bytes_consumed()
+            if consumed <= 0:
+                raise DecodeError("No progress reading stream", path=cls.__name__)
+            del self.buffer[:consumed]
+            return instance
+
+
+__all__ = ["AsyncRecordReader", "StreamReader", "has_greedy_bytes"]
