@@ -1,0 +1,55 @@
+---
+title: Errors
+description: The structured error hierarchy
+---
+
+Every binal error is a subclass of `BinalError`, so catching `BinalError` catches all of them. Each error carries the field path, byte/bit offset, expected value, and actual value where they are known, so failures are actionable instead of bare messages.
+
+- `BinalError` — base class for all binal errors.
+- `SchemaError` — the model definition is invalid. Raised at class definition (eager compilation) or at first use for forward references: conflicting markers, a `When` or `LengthOf` naming a field that does not exist or comes later, a `TaggedUnion` on a non-union field, an unframed `list[bytes]`, and similar.
+- `ValidationError` — a value violates a declared constraint, a strict type check, or a model-level `__binal_validate__` hook. Carries `path`, `expected`, and `received`. A derived length that does not fit its integer type is stored at construction and raises `ValidationError` at encode.
+- `EncodeError` — a value cannot be encoded. Carries `path`, `offset`, `expected`, and `received`. `encode()` never mutates the instance: derived lengths, counts, and checksums are computed into a local dict.
+- `DecodeError` — binary data cannot be decoded. Carries `path`, `offset`, `expected`, `available` (a byte count), `received` (an offending value), and `reason` (a short machine-readable string such as `"Unexpected end of input"`, `"Unexpected trailing data"`, or `"Missing terminator"`).
+
+```python
+from typing import Annotated
+
+from binal import (
+    BinaryModel,
+    DecodeError,
+    LengthOf,
+    Prefixed,
+    Sized,
+    UInt16,
+    ValidationError,
+)
+
+
+class Packet(BinaryModel, byte_order="big"):
+    payload: Annotated[bytes, Prefixed(UInt16)]
+
+
+class SizedPacket(BinaryModel, byte_order="big"):
+    length: Annotated[UInt16, LengthOf("payload")]
+    payload: Annotated[bytes, Sized("length")]
+
+
+try:
+    Packet.decode(b"\x00\x05Hi")  # truncated: 5 promised, 2 present
+except DecodeError as e:
+    e.path  # "Packet.payload"
+    e.offset  # 2, the byte offset where the failure happened
+    e.reason  # "Unexpected end of input"
+    print(e)  # path, message, offset, expected, available, reason
+
+try:
+    # The derived length 70000 does not fit UInt16; it is stored at
+    # construction and fails here, at encode.
+    SizedPacket(payload=b"x" * 70000).encode()
+except ValidationError as e:
+    e.path  # "SizedPacket.length"
+    e.expected  # "integer between 0 and 65535"
+    e.received  # 70000
+```
+
+`decode()` rejects trailing data; `decode_partial()` allows it and reports how many bytes the record consumed. Streaming readers distinguish incomplete input (reason `"Unexpected end of input"`, more data may complete it) from invalid input (any other reason), which is how `IncrementalParser` and the async reader tell the two apart.

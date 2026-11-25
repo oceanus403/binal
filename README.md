@@ -54,7 +54,7 @@ packet = Packet.decode(data)
 - Structured errors with field paths and byte offsets
 - Zero runtime dependencies, pure Python
 
-See the [documentation](docs/) and `examples/` for more.
+See the [documentation](https://oceanus403.github.io/binal/) and `examples/` for more.
 
 ## Development
 
