@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version
 
+from ._internal.stream import IncrementalParser
 from .bits import BitModel, Bits
 from .checksum import CRC16, CRC32, Adler32, Checksum, ChecksumAlgorithm
 from .codecs import Codec, PyT, StorageT
@@ -98,6 +99,7 @@ __all__ = [
     "Float32",
     "Float64",
     "FloatCodec",
+    "IncrementalParser",
     "Int8",
     "Int16",
     "Int24",

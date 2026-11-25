@@ -214,4 +214,118 @@ class AsyncRecordReader:
             return instance
 
 
-__all__ = ["AsyncRecordReader", "StreamReader", "has_greedy_bytes"]
+class IncrementalParser:
+    """Feeds a model records a chunk at a time.
+
+    Bytes are appended to a buffer and complete records are decoded
+    from it as they arrive; bytes after a record's end are retained for
+    the next record. A decode failure with reason "Unexpected end of
+    input" means the record is incomplete (more data may complete it),
+    so the bytes are kept; any other decode error means the input is
+    invalid and is raised immediately. A model with a greedy bytes
+    field only ends at EOF, so its record is produced by ``close()``.
+    """
+
+    def __init__(
+        self,
+        cls: Any,
+        byte_order: str,
+        bit_order: str = "msb",
+        limits: Limits | None = None,
+    ) -> None:
+        self.cls = cls
+        self.byte_order = byte_order
+        self.bit_order = bit_order
+        self.limits = limits if limits is not None else Limits()
+        self.buffer = bytearray()
+        self.closed = False
+        self._greedy = has_greedy_bytes(cls)
+
+    def feed(self, data: bytes | bytearray | memoryview) -> list[Any]:
+        """Feed a chunk; return the records completed by it."""
+        if self.closed:
+            raise DecodeError(
+                "Parser is closed", path=self.cls.__name__, reason="Parser closed"
+            )
+        self.buffer.extend(bytes(data))
+        if len(self.buffer) > self.limits.max_buffered_input:
+            raise DecodeError(
+                f"Buffered input exceeds limit {self.limits.max_buffered_input}",
+                expected=f"at most {self.limits.max_buffered_input}",
+                reason="Buffered input too large",
+            )
+        if self._greedy:
+            # A greedy record only ends at EOF.
+            return []
+        records: list[Any] = []
+        while self.buffer:
+            reader = Reader(
+                bytes(self.buffer),
+                bit_order=self.bit_order,
+                limits=self.limits,
+            )
+            try:
+                instance = decode_into(
+                    self.cls, reader, self.byte_order, self.cls.__name__
+                )
+            except DecodeError as exc:
+                if exc.reason == "Unexpected end of input":
+                    break
+                raise
+            except RecursionError as exc:
+                raise DecodeError(
+                    "Maximum nesting depth exceeded (recursion limit reached)",
+                    path=self.cls.__name__,
+                    reason="Maximum nesting depth exceeded",
+                ) from exc
+            consumed = reader.bytes_consumed()
+            if consumed <= 0:
+                raise DecodeError("No progress reading stream", path=self.cls.__name__)
+            del self.buffer[:consumed]
+            records.append(instance)
+        return records
+
+    def close(self) -> Any | None:
+        """Signal end of input; return the final record, if any.
+
+        Raises DecodeError if the buffered bytes are a truncated
+        record.
+        """
+        self.closed = True
+        if not self.buffer:
+            return None
+        reader = Reader(
+            bytes(self.buffer),
+            bit_order=self.bit_order,
+            limits=self.limits,
+        )
+        try:
+            instance = decode_into(self.cls, reader, self.byte_order, self.cls.__name__)
+        except RecursionError as exc:
+            raise DecodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=self.cls.__name__,
+                reason="Maximum nesting depth exceeded",
+            ) from exc
+        consumed = reader.bytes_consumed()
+        if consumed <= 0:
+            raise DecodeError("No progress reading stream", path=self.cls.__name__)
+        if consumed < len(self.buffer):
+            raise DecodeError(
+                "Unexpected trailing data",
+                path=self.cls.__name__,
+                offset=consumed,
+                expected=0,
+                available=len(self.buffer) - consumed,
+                reason="Unexpected trailing data",
+            )
+        self.buffer.clear()
+        return instance
+
+
+__all__ = [
+    "AsyncRecordReader",
+    "IncrementalParser",
+    "StreamReader",
+    "has_greedy_bytes",
+]

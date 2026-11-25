@@ -25,7 +25,7 @@ from ._internal.encoder import (
     encode_into,
     int_range,
 )
-from ._internal.stream import AsyncRecordReader, StreamReader
+from ._internal.stream import AsyncRecordReader, IncrementalParser, StreamReader
 from .errors import DecodeError, EncodeError, SchemaError, ValidationError
 from .limits import Limits
 from .schema import FieldInfo, Schema
@@ -332,6 +332,56 @@ class BinaryModel:
                 reason="Unexpected trailing data",
             )
         return instance  # type: ignore[return-value]
+
+    @classmethod
+    def decode_partial(
+        cls, data: bytes | bytearray | memoryview, offset: int = 0
+    ) -> tuple[Self, int]:
+        """Decode one record starting at ``offset``.
+
+        Returns the instance and the number of bytes it consumed.
+        Bytes after the record are left for the caller (unlike
+        ``decode()``, which rejects trailing data). Error offsets are
+        relative to the start of ``data``, not to ``offset``.
+        """
+        raw = bytes(data)
+        if offset < 0 or offset > len(raw):
+            raise DecodeError(
+                f"Offset {offset} out of range for input of {len(raw)} bytes",
+                path=cls.__name__,
+                offset=offset,
+                expected=f"between 0 and {len(raw)}",
+                received=offset,
+                reason="Offset out of range",
+            )
+        reader = Reader(
+            raw[offset:],
+            bit_order=cls._binal_bit_order,
+            limits=cls._binal_limits,
+        )
+        try:
+            instance = decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+        except RecursionError as exc:
+            raise DecodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=cls.__name__,
+                reason="Maximum nesting depth exceeded",
+            ) from exc
+        except DecodeError as exc:
+            if exc.offset is not None:
+                exc.offset += offset
+            raise
+        return instance, reader.bytes_consumed()  # type: ignore[return-value]
+
+    @classmethod
+    def incremental_parser(cls) -> Any:
+        """A parser that decodes records from chunks fed over time."""
+        return IncrementalParser(
+            cls,
+            cls._binal_byte_order,
+            bit_order=cls._binal_bit_order,
+            limits=cls._binal_limits,
+        )
 
     @classmethod
     def fixed_size(cls) -> int | None:
