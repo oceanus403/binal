@@ -1,6 +1,6 @@
 [project]
 name = "binal"
-version = "0.1.1"
+version = "0.2.0"
 description = "Declarative, type-safe binary modeling for Python."
 readme = "README.md"
 license = "MIT"
@@ -15,12 +15,21 @@ Repository = "https://github.com/oceanus403/binal"
 requires = ["uv_build>=0.13.10,<0.14.0"]
 build-backend = "uv_build"
 
+# Explicit source layout: the package lives in src/binal.
+[tool.uv_build]
+module-root = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [tool.ruff]
 target-version = "py311"
 
 [tool.pyright]
 pythonVersion = "3.11"
 typeCheckingMode = "strict"
+# Pyright covers the library source only. Tests exercise runtime behavior
+# and are intentionally excluded from strict checking.
 include = ["src/binal"]
 
 [dependency-groups]

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
+
 from .bits import BitModel, Bits
-from .checksum import CRC16, CRC32, Adler32, Checksum
-from .codecs import Codec
+from .checksum import CRC16, CRC32, Adler32, Checksum, ChecksumAlgorithm
+from .codecs import Codec, PyT, StorageT
 from .collections import Array
 from .constraints import Custom, MaxLength, MinLength, Pattern, Range
 from .errors import BinalError, DecodeError, EncodeError, SchemaError, ValidationError
@@ -28,9 +30,11 @@ from .types import (
     SLEB128,
     ULEB128,
     Bool8,
+    BoolCodec,
     Float16,
     Float32,
     Float64,
+    FloatCodec,
     Int8,
     Int16,
     Int24,
@@ -38,18 +42,30 @@ from .types import (
     Int64,
     Integer,
     IntegerCodec,
+    Signed,
     UInt8,
     UInt16,
     UInt24,
     UInt32,
     UInt64,
+    Unsigned,
     VarInt,
+    VarIntCodec,
     VarUInt,
     ZigZag32,
     ZigZag64,
 )
 
-__version__ = "0.1.1"
+# The version is declared once, in pyproject.toml. __version__ is derived
+# from the installed distribution metadata so the two cannot drift apart.
+try:
+    __version__ = version("binal")
+except PackageNotFoundError:  # source checkout without installed metadata
+    __version__ = "0.0.0+unknown"
+
+# `from __future__ import annotations` binds the name `annotations` in this
+# module's namespace; remove it so it does not leak into the public API.
+del annotations
 
 __all__ = [
     "CRC16",
@@ -64,7 +80,9 @@ __all__ = [
     "BitModel",
     "Bits",
     "Bool8",
+    "BoolCodec",
     "Checksum",
+    "ChecksumAlgorithm",
     "Codec",
     "CountOf",
     "Custom",
@@ -76,6 +94,7 @@ __all__ = [
     "Float16",
     "Float32",
     "Float64",
+    "FloatCodec",
     "Int8",
     "Int16",
     "Int24",
@@ -91,18 +110,23 @@ __all__ = [
     "Padding",
     "Pattern",
     "Prefixed",
+    "PyT",
     "Range",
     "Schema",
     "SchemaError",
+    "Signed",
     "Sized",
+    "StorageT",
     "TaggedUnion",
     "UInt8",
     "UInt16",
     "UInt24",
     "UInt32",
     "UInt64",
+    "Unsigned",
     "ValidationError",
     "VarInt",
+    "VarIntCodec",
     "VarUInt",
     "When",
     "ZigZag32",
