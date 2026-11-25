@@ -229,6 +229,8 @@ class BinaryModel:
         for spec in specs:
             if spec.magic is not None:
                 object.__setattr__(self, spec.name, spec.magic.value)
+            elif spec.const is not None:
+                object.__setattr__(self, spec.name, spec.const.value)
             elif spec.padding is not None:
                 object.__setattr__(self, spec.name, b"\x00" * spec.padding.length)
             elif spec.length_of is not None:

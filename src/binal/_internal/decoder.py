@@ -275,6 +275,14 @@ def _decode_into_inner(
         value = _decode_field(
             spec, reader, byte_order, field_path, values, specs_by_name
         )
+        if spec.const is not None and value != spec.const.value:
+            raise DecodeError(
+                f"Constant field {field_path} mismatch",
+                path=field_path,
+                expected=spec.const.value,
+                received=value,
+                reason="Constant field mismatch",
+            )
         values[spec.name] = value
         # bytes_consumed() counts a partially-read byte, so a bit
         # field's recorded range includes its final partial byte.

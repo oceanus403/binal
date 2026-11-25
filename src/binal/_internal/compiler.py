@@ -22,6 +22,7 @@ from ..fields import (
     Align,
     Array,
     Bits,
+    Const,
     CountOf,
     EnumField,
     Fixed,
@@ -71,6 +72,7 @@ class FieldSpec:
     count_of: CountOf | None = None
     sized: Sized | None = None
     magic: Magic | None = None
+    const: Const | None = None
     padding: Padding | None = None
     checksum: Checksum | None = None
     align: Align | None = None
@@ -212,6 +214,7 @@ def _validate_markers(spec: FieldSpec, base: Any) -> None:
         label
         for label, marker in (
             ("Magic", spec.magic),
+            ("Const", spec.const),
             ("Padding", spec.padding),
             ("Checksum", spec.checksum),
             ("LengthOf", spec.length_of),
@@ -526,6 +529,69 @@ def _compile_fields_inner(cls: Any, hints: dict[str, Any]) -> list[FieldSpec]:
     return specs
 
 
+def _apply_const(spec: FieldSpec, name: str, base: Any) -> None:
+    """Validate a Const marker against the field's type.
+
+    The constant's type must match the field, and an integer constant
+    must fit its width. For bytes/str without a length mechanism, the
+    length is inferred from the constant. The field becomes derived:
+    it takes no constructor argument and always holds the constant.
+    """
+    assert spec.const is not None
+    value = spec.const.value
+    if base is int:
+        if type(value) is not int:
+            raise SchemaError(f"Field '{name}': Const value {value!r} is not an int")
+        if spec.int_spec is not None:
+            bits = spec.int_spec.bits
+            signed = spec.int_spec.signed
+            lo = -(1 << (bits - 1)) if signed else 0
+            hi = (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1
+            if not (lo <= value <= hi):
+                raise SchemaError(
+                    f"Field '{name}': Const value {value} does not fit "
+                    f"in {bits}-bit {'signed' if signed else 'unsigned'} int"
+                )
+        elif (
+            spec.varint_spec is not None
+            and spec.varint_spec.kind == "uleb128"
+            and value < 0
+        ):
+            raise SchemaError(
+                f"Field '{name}': Const value {value} is negative "
+                "for an unsigned varint"
+            )
+    elif base is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SchemaError(f"Field '{name}': Const value {value!r} is not a float")
+    elif base is bool:
+        if type(value) is not bool:
+            raise SchemaError(f"Field '{name}': Const value {value!r} is not a bool")
+    elif base is bytes:
+        if not isinstance(value, (bytes, bytearray)):
+            raise SchemaError(f"Field '{name}': Const value {value!r} is not bytes")
+        if spec.fixed is None and spec.prefixed is None and spec.sized is None:
+            spec.fixed = Fixed(len(value))
+    elif base is str:
+        if type(value) is not str:
+            raise SchemaError(f"Field '{name}': Const value {value!r} is not a str")
+        if (
+            spec.fixed is None
+            and spec.prefixed is None
+            and spec.null_terminated is None
+            and spec.sized is None
+        ):
+            spec.fixed = Fixed(len(value.encode("utf-8")))
+    elif isinstance(base, type) and issubclass(base, enum.Enum):
+        if not isinstance(value, base):
+            raise SchemaError(
+                f"Field '{name}': Const value {value!r} is not a {base.__name__}"
+            )
+    else:
+        raise SchemaError(f"Field '{name}': Const is not supported for type {base!r}")
+    spec.is_derived = True
+
+
 def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
     base, metadata = split_annotated(ann)
     spec = FieldSpec(name=name, annotation=ann, origin=base, metadata=metadata)
@@ -557,6 +623,8 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             spec.sized = meta
         elif isinstance(meta, Magic):
             spec.magic = meta
+        elif isinstance(meta, Const):
+            spec.const = meta
         elif isinstance(meta, Padding):
             spec.padding = meta
         elif isinstance(meta, Checksum):
@@ -617,6 +685,9 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             )
         spec.fixed_size = _int_fixed_size(spec)
         return spec
+
+    if spec.const is not None:
+        _apply_const(spec, name, base)
 
     # Union / Optional.
     origin = get_origin(base)

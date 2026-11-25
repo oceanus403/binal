@@ -490,6 +490,10 @@ def _encode_into_inner(
             continue
 
         value = values.get(spec.name)
+        if spec.const is not None:
+            # A constant field always writes its constant, whatever the
+            # instance holds.
+            value = spec.const.value
         _encode_field(
             spec,
             value,

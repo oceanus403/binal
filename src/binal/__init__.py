@@ -13,6 +13,7 @@ from .constraints import Custom, MaxLength, MinLength, Pattern, Range
 from .errors import BinalError, DecodeError, EncodeError, SchemaError, ValidationError
 from .fields import (
     Align,
+    Const,
     CountOf,
     EnumField,
     Fixed,
@@ -88,6 +89,7 @@ __all__ = [
     "Checksum",
     "ChecksumAlgorithm",
     "Codec",
+    "Const",
     "CountOf",
     "Custom",
     "DecodeError",
