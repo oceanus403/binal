@@ -206,13 +206,7 @@ def _encode_storage(
         if storage_spec.kind == "model" and storage_spec.nested is not None:
             if not isinstance(value, storage_spec.nested):
                 raise _wrong_type(path, storage_spec.nested.__name__, value)
-            encode_into(
-                value,
-                writer,
-                effective_byte_order(storage_spec, byte_order),
-                path,
-                offsets,
-            )
+            _encode_model(storage_spec, value, writer, byte_order, path, {})
             return
         if storage_spec.int_spec is not None:
             if type(value) is not int:
@@ -276,9 +270,7 @@ def _encode_element(
     if elem_spec.kind == "model" and elem_spec.nested is not None:
         if not isinstance(value, elem_spec.nested):
             raise _wrong_type(path, elem_spec.nested.__name__, value)
-        encode_into(
-            value, writer, effective_byte_order(elem_spec, byte_order), path, {}
-        )
+        _encode_model(elem_spec, value, writer, byte_order, path, {})
         return
     if elem_spec.kind == "enum" and elem_spec.enum_type is not None:
         raw = _enum_raw(elem_spec, value, path)
@@ -580,6 +572,51 @@ def _encode_into_inner(
     return offsets
 
 
+def _encode_model(
+    spec: FieldSpec,
+    value: Any,
+    writer: Writer,
+    byte_order: str,
+    path: str,
+    values: dict[str, Any],
+) -> None:
+    """Encode a nested model field, honoring a Prefixed/Sized/Fixed frame.
+
+    A bounded model is encoded to a temporary writer first, so its
+    length is known before the frame is written; an unframed model
+    encodes directly into the writer.
+    """
+    if spec.prefixed is None and spec.sized is None and spec.fixed is None:
+        encode_into(value, writer, effective_byte_order(spec, byte_order), path, {})
+        return
+    sub_writer = Writer(bit_order=writer.bit_order, limits=writer.limits)
+    sub_writer.depth = writer.depth
+    encode_into(value, sub_writer, effective_byte_order(spec, byte_order), path, {})
+    raw = bytes(sub_writer.data)
+    if spec.prefixed is not None:
+        _write_prefix(writer, spec.prefixed.prefix_type, len(raw), byte_order, path)
+        writer.write_bytes(raw)
+    elif spec.fixed is not None:
+        if len(raw) != spec.fixed.length:
+            raise ValidationError(
+                "",
+                path=path,
+                expected=f"length {spec.fixed.length}",
+                received=len(raw),
+            )
+        writer.write_bytes(raw)
+    else:  # Sized
+        expected_len = values.get(spec.sized.field)  # type: ignore[union-attr]
+        if expected_len is not None and len(raw) != expected_len:
+            raise ValidationError(
+                "",
+                path=path,
+                expected=f"length {expected_len}",
+                received=len(raw),
+            )
+        writer.write_bytes(raw)
+
+
 def _encode_field(
     spec: FieldSpec,
     value: Any,
@@ -784,7 +821,7 @@ def _encode_field(
     if spec.kind == "model" and spec.nested is not None:
         if not isinstance(value, spec.nested):
             raise _wrong_type(path, spec.nested.__name__, value)
-        encode_into(value, writer, effective_byte_order(spec, byte_order), path, {})
+        _encode_model(spec, value, writer, byte_order, path, values)
         return
     if spec.kind == "enum" and spec.enum_type is not None:
         raw = _enum_raw(spec, value, path)

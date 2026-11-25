@@ -1,0 +1,81 @@
+"""Bounded structures: length-prefixed / sized / fixed nested models (P2)."""
+
+from typing import Annotated
+
+import pytest
+
+from binal import (
+    BinaryModel,
+    Fixed,
+    LengthOf,
+    Prefixed,
+    Sized,
+    UInt8,
+    UInt16,
+)
+from binal.errors import DecodeError
+
+
+class Inner(BinaryModel):
+    x: UInt8
+    y: UInt8
+
+
+class OuterPrefixed(BinaryModel):
+    inner: Annotated[Inner, Prefixed(UInt16)]
+    tail: UInt8
+
+
+def test_prefixed_nested_model_round_trips():
+    o = OuterPrefixed(inner=Inner(x=1, y=2), tail=9)
+    enc = o.encode()
+    assert enc == bytes.fromhex("0002010209")
+    assert OuterPrefixed.decode(enc) == o
+
+
+def test_prefixed_nested_model_truncated_rejected():
+    with pytest.raises(DecodeError):
+        OuterPrefixed.decode(bytes.fromhex("0005010209"))
+
+
+def test_prefixed_nested_model_oversized_rejected():
+    with pytest.raises(DecodeError):
+        OuterPrefixed.decode(bytes.fromhex("00ff010209"))
+
+
+def test_prefixed_nested_model_short_frame_rejected():
+    # The frame is 1 byte but the model needs 2: the model does not
+    # consume its full frame.
+    with pytest.raises(DecodeError):
+        OuterPrefixed.decode(bytes.fromhex("0001010209"))
+
+
+class OuterSized(BinaryModel):
+    size: Annotated[UInt16, LengthOf("inner")]
+    inner: Annotated[Inner, Sized("size")]
+
+
+def test_sized_nested_model_round_trips():
+    o = OuterSized(inner=Inner(x=3, y=4))
+    enc = o.encode()
+    assert enc == bytes.fromhex("00020304")
+    assert OuterSized.decode(enc) == o
+
+
+class OuterFixed(BinaryModel):
+    inner: Annotated[Inner, Fixed(2)]
+
+
+def test_fixed_nested_model_round_trips():
+    o = OuterFixed(inner=Inner(x=5, y=6))
+    enc = o.encode()
+    assert enc == bytes.fromhex("0506")
+    assert OuterFixed.decode(enc) == o
+
+
+def test_fixed_nested_model_wrong_size_rejected():
+    class Bad(BinaryModel):
+        inner: Annotated[Inner, Fixed(3)]
+
+    with pytest.raises(Exception):
+        Bad(inner=Inner(x=1, y=2)).encode()

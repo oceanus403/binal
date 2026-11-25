@@ -395,6 +395,67 @@ def _decode_into_inner(
     return instance
 
 
+def _decode_model(
+    spec: FieldSpec,
+    reader: Reader,
+    byte_order: str,
+    path: str,
+    values: dict[str, Any],
+) -> Any:
+    """Decode a nested model field, honoring a Prefixed/Sized/Fixed frame.
+
+    A bounded model is read as exactly the framed bytes and must
+    consume all of them; an unframed model decodes directly from the
+    reader.
+    """
+    if spec.prefixed is None and spec.sized is None and spec.fixed is None:
+        return decode_into(
+            spec.nested, reader, effective_byte_order(spec, byte_order), path
+        )
+    if spec.prefixed is not None:
+        length = _read_prefix(reader, spec.prefixed.prefix_type, byte_order, path)
+    elif spec.fixed is not None:
+        length = spec.fixed.length
+    else:  # Sized
+        sized_len = values.get(spec.sized.field)  # type: ignore[union-attr]
+        if sized_len is None:
+            # The length field was skipped by its When condition.
+            remaining = reader.remaining()
+            _check_field_length(reader, remaining, path)
+            sub = Reader(
+                reader.read_to_end(path),
+                bit_order=reader.bit_order,
+                limits=reader.limits,
+            )
+            sub.depth = reader.depth
+            return decode_into(
+                spec.nested,
+                sub,
+                effective_byte_order(spec, byte_order),
+                path,
+            )
+        length = int(sized_len)
+    _check_field_length(reader, length, path)
+    raw = reader.read_bytes(length, path)
+    sub_reader = Reader(raw, bit_order=reader.bit_order, limits=reader.limits)
+    sub_reader.depth = reader.depth
+    inst = decode_into(
+        spec.nested,
+        sub_reader,
+        effective_byte_order(spec, byte_order),
+        path,
+    )
+    if sub_reader.bytes_consumed() != len(raw):
+        raise DecodeError(
+            "Bounded model did not consume its full frame",
+            path=path,
+            expected=f"{len(raw)} bytes",
+            received=sub_reader.bytes_consumed(),
+            reason="Bounded model did not consume its full frame",
+        )
+    return inst
+
+
 def _decode_field(
     spec: FieldSpec,
     reader: Reader,
@@ -602,9 +663,7 @@ def _decode_field(
             items.append(_decode_element(elem_spec, reader, byte_order, f"{path}[{i}]"))
         return items
     if spec.kind == "model" and spec.nested is not None:
-        return decode_into(
-            spec.nested, reader, effective_byte_order(spec, byte_order), path
-        )
+        return _decode_model(spec, reader, byte_order, path, values)
     if spec.kind == "enum" and spec.enum_type is not None:
         underlying = spec.int_spec or IntegerCodec(bits=8, signed=False)
         raw = reader.read_int(
@@ -659,12 +718,7 @@ def _decode_storage(
                 storage_spec, reader, byte_order, path, values, specs_by_name
             )
         if storage_spec.kind == "model" and storage_spec.nested is not None:
-            return decode_into(
-                storage_spec.nested,
-                reader,
-                effective_byte_order(storage_spec, byte_order),
-                path,
-            )
+            return _decode_model(storage_spec, reader, byte_order, path, values)
         if storage_spec.int_spec is not None:
             return reader.read_int(
                 storage_spec.int_spec.bits,
@@ -710,9 +764,7 @@ def _decode_element(
                 path=path,
             ) from exc
     if elem_spec.kind == "model" and elem_spec.nested is not None:
-        return decode_into(
-            elem_spec.nested, reader, effective_byte_order(elem_spec, byte_order), path
-        )
+        return _decode_model(elem_spec, reader, byte_order, path, {})
     if elem_spec.kind == "enum" and elem_spec.enum_type is not None:
         underlying = elem_spec.int_spec or IntegerCodec(bits=8, signed=False)
         raw = reader.read_int(
