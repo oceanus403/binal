@@ -1,0 +1,45 @@
+name: Release
+
+# Publish to PyPI from a version tag only.
+# Tag format: v0.x.y (for example, v0.1.0). Tags outside 0.x.y are not
+# published by this workflow.
+on:
+  push:
+    tags:
+      - "v0.*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - name: Check tag matches package version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PACKAGE_VERSION="$(uv run python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          echo "tag: $TAG_VERSION"
+          echo "package: $PACKAGE_VERSION"
+          if [ "$TAG_VERSION" != "$PACKAGE_VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match pyproject version $PACKAGE_VERSION" >&2
+            exit 1
+          fi
+          case "$TAG_VERSION" in
+            0.*) ;;
+            *) echo "Only 0.x.y releases are allowed, got $TAG_VERSION" >&2; exit 1 ;;
+          esac
+      - run: uv build
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*
