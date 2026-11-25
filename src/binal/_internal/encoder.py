@@ -790,7 +790,14 @@ def _encode_field(
         if not isinstance(value, (list, tuple)):
             raise _wrong_type(path, "a list", value)
         items: list[Any] = list(cast(Any, value))
-        if spec.array is not None and spec.array.count_prefix is not None:
+        if spec.terminated is not None:
+            # A value sentinel is appended when the list does not
+            # already end with it; a predicate sentinel cannot be
+            # synthesized, so the list must already end with one.
+            sentinel = spec.terminated.sentinel
+            if not callable(sentinel) and (not items or items[-1] != sentinel):
+                items.append(sentinel)
+        elif spec.array is not None and spec.array.count_prefix is not None:
             _write_prefix(
                 writer,
                 spec.array.count_prefix,

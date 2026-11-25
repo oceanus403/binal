@@ -26,6 +26,7 @@ from .fields import (
     Prefixed,
     Sized,
     TaggedUnion,
+    Terminated,
     When,
 )
 from .limits import Limits
@@ -130,6 +131,7 @@ __all__ = [
     "Sized",
     "StorageT",
     "TaggedUnion",
+    "Terminated",
     "UInt8",
     "UInt16",
     "UInt24",

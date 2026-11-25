@@ -159,6 +159,68 @@ def _decode_greedy_array(
     return items
 
 
+def _decode_terminated_array(
+    spec: FieldSpec,
+    reader: Reader,
+    byte_order: str,
+    path: str,
+) -> list[Any]:
+    """Decode a sentinel-terminated array.
+
+    Elements are read until one matches the sentinel (a value, or a
+    predicate when the sentinel is callable). The terminator is
+    consumed and included only when ``include`` is set. Reaching the
+    end of the input without the terminator is a decode error, as is
+    an element that consumes no bytes without terminating.
+    """
+    assert spec.terminated is not None
+    elem_spec = spec.element_spec
+    if elem_spec is None:
+        raise DecodeError(f"No element spec for {path}", path=path)
+    sentinel = spec.terminated.sentinel
+    include = spec.terminated.include
+    items: list[Any] = []
+    while True:
+        if reader.at_eof():
+            raise DecodeError(
+                f"Terminated array {path} ended without its terminator",
+                path=path,
+                reason="Missing terminator",
+            )
+        if len(items) >= reader.limits.max_collection_size:
+            raise DecodeError(
+                f"Collection size exceeds limit {reader.limits.max_collection_size}",
+                path=path,
+                expected=f"at most {reader.limits.max_collection_size}",
+                reason="Collection too large",
+            )
+        before = reader.bits_consumed()
+        try:
+            item = _decode_element(
+                elem_spec, reader, byte_order, f"{path}[{len(items)}]"
+            )
+        except DecodeError as exc:
+            if exc.reason == "Unexpected end of input":
+                raise DecodeError(
+                    f"Terminated array {path} ended without its terminator",
+                    path=path,
+                    reason="Missing terminator",
+                ) from exc
+            raise
+        if reader.bits_consumed() == before:
+            raise DecodeError(
+                f"Array {path} made no progress",
+                path=path,
+                reason="No progress reading array",
+            )
+        is_term = sentinel(item) if callable(sentinel) else item == sentinel
+        if is_term:
+            if include:
+                items.append(item)
+            return items
+        items.append(item)
+
+
 def decode_into(
     cls: Any,
     reader: Reader,
@@ -605,6 +667,8 @@ def _decode_field(
             return _decode_str(raw, encoding, path)
         raise DecodeError(f"String field {path} needs a length mechanism", path=path)
     if spec.kind == "list":
+        if spec.terminated is not None:
+            return _decode_terminated_array(spec, reader, byte_order, path)
         if spec.array is not None and spec.array.count_prefix is not None:
             count = _read_prefix(reader, spec.array.count_prefix, byte_order, path)
         elif spec.array is not None and isinstance(spec.array.count, int):

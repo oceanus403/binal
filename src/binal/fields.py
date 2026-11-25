@@ -209,6 +209,28 @@ class Offset:
         return f"Offset({self.target!r}, base={self.base!r})"
 
 
+class Terminated:
+    """A sentinel-terminated collection.
+
+    ``Terminated(0xFFFF)`` on a list field reads elements until one
+    equals the sentinel value. The terminator is consumed but not
+    included in the result unless ``include=True``. If the input ends
+    without the terminator, decoding fails. A callable sentinel is
+    treated as a predicate: reading stops at the first element for
+    which it returns True (the encoder cannot synthesize a terminator
+    for a predicate, so the list must already end with one). For a
+    value sentinel the encoder appends it when the list does not
+    already end with it.
+    """
+
+    def __init__(self, sentinel: Any, include: bool = False) -> None:
+        self.sentinel = sentinel
+        self.include = include
+
+    def __repr__(self) -> str:
+        return f"Terminated({self.sentinel!r}, include={self.include!r})"
+
+
 class Padding:
     """Reserved padding of ``length`` zero bytes."""
 
@@ -265,5 +287,6 @@ __all__ = [
     "Prefixed",
     "Sized",
     "TaggedUnion",
+    "Terminated",
     "When",
 ]

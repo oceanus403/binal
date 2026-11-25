@@ -35,6 +35,7 @@ from ..fields import (
     Prefixed,
     Sized,
     TaggedUnion,
+    Terminated,
     When,
 )
 from ..types import BoolCodec, FloatCodec, IntegerCodec, VarIntCodec
@@ -76,6 +77,7 @@ class FieldSpec:
     magic: Magic | None = None
     const: Const | None = None
     offset: Offset | None = None
+    terminated: Terminated | None = None
     # Field-level byte order ("big"/"little"), or None to use the
     # model's byte order. Normalized at compile time from a ByteOrder
     # marker or an IntegerCodec(byte_order=...) override.
@@ -236,6 +238,12 @@ def _validate_markers(spec: FieldSpec, base: Any) -> None:
         raise SchemaError(
             f"Field '{name}': conflicting markers {', '.join(roles)}; "
             "a field can have only one role"
+        )
+    # A list has one count mechanism: Array or Terminated, not both.
+    if spec.array is not None and spec.terminated is not None:
+        raise SchemaError(
+            f"Field '{name}': Array and Terminated conflict; a list has "
+            "one count mechanism"
         )
     # Length mechanisms for bytes/str: at most one.
     if base is bytes or base is str:
@@ -714,6 +722,8 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             spec.byte_order = meta.order
         elif isinstance(meta, Offset):
             spec.offset = meta
+        elif isinstance(meta, Terminated):
+            spec.terminated = meta
         elif isinstance(meta, Padding):
             spec.padding = meta
         elif isinstance(meta, Checksum):
@@ -842,25 +852,27 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
         spec.kind = "list"
         spec.element = elem_ann
         spec.element_spec = _compile_element(elem_ann, name)
-        if spec.array is None:
+        if spec.array is None and spec.terminated is None:
             raise SchemaError(
-                f"Field '{name}': list fields need Array(...) metadata, "
-                "e.g. Annotated[list[Float32], Array(count_prefix=UInt16)]"
+                f"Field '{name}': list fields need Array(...) or "
+                "Terminated(...) metadata, e.g. "
+                "Annotated[list[Float32], Array(count_prefix=UInt16)]"
             )
         if spec.sized is not None:
             raise SchemaError(
                 f"Field '{name}': Sized does not apply to list fields; "
                 "Array(count=...) or Array(count_prefix=...) sizes the list"
             )
-        if spec.array.count is not None and spec.array.count_prefix is not None:
-            raise SchemaError(
-                f"Field '{name}': Array cannot specify both count and "
-                "count_prefix; pick one"
-            )
-        if isinstance(spec.array.count, int):
-            elem_bits = _field_fixed_bits(spec.element_spec)
-            if elem_bits is not None and elem_bits % 8 == 0:
-                spec.fixed_size = spec.array.count * (elem_bits // 8)
+        if spec.array is not None:
+            if spec.array.count is not None and spec.array.count_prefix is not None:
+                raise SchemaError(
+                    f"Field '{name}': Array cannot specify both count and "
+                    "count_prefix; pick one"
+                )
+            if isinstance(spec.array.count, int):
+                elem_bits = _field_fixed_bits(spec.element_spec)
+                if elem_bits is not None and elem_bits % 8 == 0:
+                    spec.fixed_size = spec.array.count * (elem_bits // 8)
         return spec
 
     # Nested model.
