@@ -172,6 +172,7 @@ class BinaryModel:
         cls._binal_bit_order = bit_order
         cls._binal_limits = limits if limits is not None else Limits()
         cls._binal_specs_cache = None
+        cls._binal_compiling = False
         # Compile eagerly so schema mistakes fail at class definition.
         # If the annotations cannot be resolved yet (a forward reference
         # to a class defined later, including the class itself), defer
@@ -334,6 +335,13 @@ class BinaryModel:
 
     @classmethod
     def fixed_size(cls) -> int | None:
+        # A recursive model has no fixed size, and asking for it while
+        # its own schema is being compiled would re-enter compilation
+        # (compile -> fixed_size -> specs -> compile). While the flag
+        # is set the size is unknown, which is the correct answer for
+        # a model that (transitively) contains itself.
+        if getattr(cls, "_binal_compiling", False):
+            return None
         return compute_fixed_size(cls._binal_specs())
 
     def encoded_size(self) -> int:

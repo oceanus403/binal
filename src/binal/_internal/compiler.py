@@ -496,6 +496,17 @@ def compile_fields(cls: Any, hints: dict[str, Any] | None = None) -> list[FieldS
                 f"Cannot resolve annotations for {cls.__name__}: {exc}"
             ) from exc
 
+    # Mark the class as compiling so fixed_size() (called while a nested
+    # model field is compiled) returns None instead of re-entering this
+    # function for a recursive model.
+    cls._binal_compiling = True
+    try:
+        return _compile_fields_inner(cls, hints)
+    finally:
+        cls._binal_compiling = False
+
+
+def _compile_fields_inner(cls: Any, hints: dict[str, Any]) -> list[FieldSpec]:
     # Preserve definition order from __annotations__.
     names = list(getattr(cls, "__annotations__", {}).keys())
     # get_type_hints may include inherited fields; include them in order.
