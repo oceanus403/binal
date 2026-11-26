@@ -331,6 +331,28 @@ def _decode_list(
     return items
 
 
+def _decode_nested_model[ModelT: "BinaryModel"](
+    cls: type[ModelT],
+    reader: Reader,
+    byte_order: str,
+    path: str,
+) -> ModelT:
+    """Decode a nested model value with the model's own bit order.
+
+    The mirror of :func:`encoder._encode_nested_model`: the reader's
+    bit order switches to the nested model's bit order around the
+    call -- aligning to the next byte boundary on entry and exit
+    when the order changes -- and is restored afterwards.
+    """
+    bit_order = getattr(cls, "_binal_bit_order", "msb")
+    previous = reader.bit_order
+    reader.set_bit_order(bit_order)
+    try:
+        return decode_into(cls, reader, byte_order, path)
+    finally:
+        reader.set_bit_order(previous)
+
+
 def _decode_model_value(
     btype: ModelType,
     reader: Reader,
@@ -342,14 +364,24 @@ def _decode_model_value(
 
     A bounded model is read as exactly the framed bytes and must
     consume all of them; an unframed model decodes directly from the
-    reader.
+    reader. The nested model's own class-level orders win over the
+    parent's; a field-level ``ByteOrder`` marker wins over both. The
+    frame prefix itself is read with the parent's byte order (it
+    belongs to the parent field); the framed content uses the nested
+    model's orders.
     """
-    order = btype.byte_order or byte_order
+    order = btype.byte_order or getattr(btype.cls, "_binal_byte_order", "big")
     # The compiler only builds ModelType for BinaryModel subclasses;
     # the Protocol type exists to keep btype free of the model import.
     cls = cast("type[BinaryModel]", btype.cls)
     if btype.frame is None:
-        return decode_into(cls, reader, order, path)
+        # Fast path: the nested model's bit order agrees with the
+        # reader's, so no switch is needed -- and no extra stack
+        # frame, which matters for deeply nested models (each level
+        # already costs several frames against the recursion limit).
+        if getattr(cls, "_binal_bit_order", "msb") == reader.bit_order:
+            return decode_into(cls, reader, order, path)
+        return _decode_nested_model(cls, reader, order, path)
     match btype.frame:
         case PrefixedFrame(prefix=prefix):
             length = _read_prefix(reader, prefix, byte_order, path)
@@ -363,7 +395,7 @@ def _decode_model_value(
                 _check_field_length(reader, remaining, path)
                 sub = Reader(
                     reader.read_to_end(path),
-                    bit_order=reader.bit_order,
+                    bit_order=getattr(cls, "_binal_bit_order", "msb"),
                     limits=reader.limits,
                 )
                 sub.depth = reader.depth
@@ -374,7 +406,9 @@ def _decode_model_value(
             raise DecodeError(f"Unsupported model frame for {path}", path=path)
     _check_field_length(reader, length, path)
     raw = reader.read_bytes(length, path)
-    sub_reader = Reader(raw, bit_order=reader.bit_order, limits=reader.limits)
+    sub_reader = Reader(
+        raw, bit_order=getattr(cls, "_binal_bit_order", "msb"), limits=reader.limits
+    )
     sub_reader.depth = reader.depth
     inst = decode_into(cls, sub_reader, order, path)
     if sub_reader.bytes_consumed() != len(raw):
@@ -605,7 +639,13 @@ def decode_value(
                     path=path,
                     reason="Unknown discriminator",
                 )
-            return decode_into(variant, reader, byte_order, path)
+            # A union variant uses its own class-level orders.
+            # Fast path when the bit order agrees, to keep deeply
+            # nested unions within the recursion limit.
+            variant_order = getattr(variant, "_binal_byte_order", "big")
+            if getattr(variant, "_binal_bit_order", "msb") == reader.bit_order:
+                return decode_into(variant, reader, variant_order, path)
+            return _decode_nested_model(variant, reader, variant_order, path)
     raise DecodeError(f"Unsupported binary type for {path}", path=path)
 
 

@@ -155,6 +155,34 @@ def _enum_raw(btype: EnumType, value: Any, path: str) -> int:
     raise _wrong_type(path, f"a {btype.enum_cls.__name__} member or integer", value)
 
 
+def _encode_nested_model(
+    value: Any,
+    writer: Writer,
+    byte_order: str,
+    path: str,
+    cls: Any,
+) -> None:
+    """Encode a nested model value with the model's own bit order.
+
+    Precedence: a field-level ``ByteOrder`` marker wins over the
+    nested model's class-level orders, which win over the parent's;
+    the caller passes the resolved byte order. The writer's bit order
+    switches to the nested model's bit order around the call --
+    flushing to a byte boundary on entry and exit when the order
+    changes -- and is restored afterwards. A nested model with a
+    fixed storage width is byte-aligned on exit by construction; one
+    without storage ends at its bit position and the parent continues
+    packing (when the orders agree).
+    """
+    bit_order = getattr(cls, "_binal_bit_order", "msb")
+    previous = writer.bit_order
+    writer.set_bit_order(bit_order)
+    try:
+        encode_into(value, writer, byte_order, path, {})
+    finally:
+        writer.set_bit_order(previous)
+
+
 def _encode_model_value(
     btype: ModelType,
     value: Any,
@@ -167,15 +195,29 @@ def _encode_model_value(
 
     A bounded model is encoded to a temporary writer first, so its
     length is known before the frame is written; an unframed model
-    encodes directly into the writer.
+    encodes directly into the writer. The nested model's own
+    class-level orders win over the parent's; a field-level
+    ``ByteOrder`` marker wins over both. The frame prefix itself is
+    written with the parent's byte order (it belongs to the parent
+    field); the framed content uses the nested model's orders.
     """
     if not isinstance(value, btype.cls):
         raise _wrong_type(path, btype.cls.__name__, value)
-    order = btype.byte_order or byte_order
+    order = btype.byte_order or getattr(btype.cls, "_binal_byte_order", "big")
     if btype.frame is None:
-        encode_into(value, writer, order, path, {})
+        # Fast path: the nested model's bit order agrees with the
+        # writer's, so no switch is needed -- and no extra stack
+        # frame, which matters for deeply nested models (each level
+        # already costs several frames against the recursion limit).
+        if getattr(btype.cls, "_binal_bit_order", "msb") == writer.bit_order:
+            encode_into(value, writer, order, path, {})
+            return
+        _encode_nested_model(value, writer, order, path, btype.cls)
         return
-    sub_writer = Writer(bit_order=writer.bit_order, limits=writer.limits)
+    sub_writer = Writer(
+        bit_order=getattr(btype.cls, "_binal_bit_order", "msb"),
+        limits=writer.limits,
+    )
     sub_writer.depth = writer.depth
     encode_into(value, sub_writer, order, path, {})
     raw = bytes(sub_writer.data)
@@ -452,7 +494,22 @@ def encode_value(
                     f"{discriminator!r}",
                     path=path,
                 )
-            encode_into(value, writer, byte_order, path, {})
+            # A union variant uses its own class-level orders (a
+            # field-level ByteOrder marker is rejected on union
+            # fields at compile time). Fast path when the bit order
+            # agrees, to keep deeply nested unions within the
+            # recursion limit.
+            variant_order = getattr(variant, "_binal_byte_order", "big")
+            if getattr(variant, "_binal_bit_order", "msb") == writer.bit_order:
+                encode_into(value, writer, variant_order, path, {})
+            else:
+                _encode_nested_model(
+                    value,
+                    writer,
+                    variant_order,
+                    path,
+                    variant,
+                )
 
 
 def encode_into(
@@ -659,8 +716,13 @@ def _encode_into_inner(
     # Patch offsets now that every target field is encoded. Offsets are
     # patched before checksums so a checksum covering an offset field
     # digests the final value. Flush any pending bits first so the
-    # target positions recorded in `offsets` are byte positions.
-    writer.flush_bits()
+    # target positions recorded in `offsets` are byte positions --
+    # but only when there is something to patch: an unconditional
+    # flush would end a no-storage nested bit model at a byte
+    # boundary instead of its bit position, breaking contiguous
+    # same-order packing with the parent.
+    if offset_placeholders:
+        writer.flush_bits()
     data = writer.data
     for spec, pos, size in offset_placeholders:
         assert spec.offset is not None
@@ -681,8 +743,10 @@ def _encode_into_inner(
 
     # Patch checksums now that all target fields are encoded. Flush any
     # pending bits first so the digest is computed over complete bytes
-    # and written at the recorded placeholder position.
-    writer.flush_bits()
+    # and written at the recorded placeholder position -- but only
+    # when there is something to patch (see the offset patch above).
+    if checksum_placeholders:
+        writer.flush_bits()
     data = writer.data
     for spec, pos, size in checksum_placeholders:
         assert spec.checksum is not None

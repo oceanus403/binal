@@ -36,6 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enums: an `IntegerCodec` representation on an enum field
   (e.g. `Annotated[Color, UInt16]`) is now its underlying type
   instead of being ignored in favour of the default `UInt8`.
+- Nested-order precedence: a nested model's own class-level
+  `byte_order`/`bit_order` now win over its parent's, and a
+  field-level `ByteOrder` marker on the field that holds the nested
+  model wins over both; an explicit `storage` byte order wins for
+  that storage. Standalone and nested encodings are now identical
+  under equivalent configuration. A nested `BitModel` with a fixed
+  storage width is byte-aligned on exit; one without storage ends
+  at its bit position and the parent continues packing (when the
+  bit orders agree). See "Changed" below for the breaking change.
 - Static typing for model constructors: `BinaryModel` is decorated
   with `typing.dataclass_transform`, so type checkers synthesize the
   constructor from the field declarations -- accurate parameter names,
@@ -53,6 +62,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Consumer-facing static typing tests (`tests/test_typing.py`) run
   Pyright over fixture files using only the public API and assert the
   expected errors and inferred types.
+
+### Changed
+
+- **Breaking:** nested-model order precedence is reversed. A nested
+  model's own class-level `byte_order`/`bit_order` now win over its
+  parent's (previously the parent's orders were applied to the
+  nested model and its own orders were silently discarded, so a
+  nested bit model could encode differently from the same model
+  standalone). A field-level `ByteOrder` marker still wins over
+  both. Models whose nested models declared different orders from
+  their parents will now produce different bytes -- the bytes the
+  nested model produces standalone.
 
 ### Removed
 

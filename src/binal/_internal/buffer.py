@@ -33,6 +33,20 @@ class Writer:
         """Total bits written so far, including a partial byte."""
         return len(self.data) * 8 + self._nbits
 
+    def set_bit_order(self, order: str) -> None:
+        """Switch the bit order, flushing any pending bits first.
+
+        A change of bit order aligns to the next byte boundary: the
+        pending byte is completed with zeros (the same padding the
+        end of an encoding gets) before the new order takes over.
+        Switching to the order already in effect is a no-op, so
+        same-order nesting packs contiguously across the boundary.
+        """
+        if order == self.bit_order:
+            return
+        self.flush_bits()
+        self.bit_order = order
+
     def flush_bits(self) -> None:
         if self._nbits == 0:
             return
@@ -245,6 +259,20 @@ class Reader:
                 available=self.remaining(),
                 reason="Unexpected end of input",
             )
+
+    def set_bit_order(self, order: str) -> None:
+        """Switch the bit order, skipping past a partial byte first.
+
+        A change of bit order aligns to the next byte boundary: any
+        unread bits in the current partial byte are discarded (the
+        mirror of the writer's flush). Switching to the order already
+        in effect is a no-op, so same-order nesting reads contiguously
+        across the boundary.
+        """
+        if order == self.bit_order:
+            return
+        self.align_byte()
+        self.bit_order = order
 
     def align_byte(self) -> None:
         if self._bit_pos:
