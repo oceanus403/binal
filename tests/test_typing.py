@@ -62,6 +62,17 @@ VALID_FIXTURES: dict[str, dict[str, str]] = {
         "decoded_mapped": "Record",
         "encoded": "bytes",
     },
+    "valid_sudoku.py": {
+        "step": "TraceStep",
+        "step.op": "TraceOp",
+        "puzzle": "Puzzle",
+        "puzzle.flags": "RecordFlags",
+        "puzzle.mask": "list[bool]",
+        "puzzle.clues": "list[int]",
+        "decoded": "Puzzle",
+        "entry": "IndexEntry",
+        "entry.flags": "RecordFlags",
+    },
 }
 
 # Fixture -> substring expected in the Pyright error message.
