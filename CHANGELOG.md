@@ -9,6 +9,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Random-access I/O: `BinaryReader.open(path)` returns a reader
+  that owns its file (closed by the context manager or `close()`)
+  and reads through `os.pread` without loading the file, and
+  `BinaryReader.read_at(model, offset, size=None, context=None)`
+  decodes one record at an absolute offset -- reading exactly
+  `size` bytes, or, for `size=None`, a self-delimiting record
+  bounded by `Limits.max_model_size` and EOF -- with the
+  supplied context, with offset/size bounds validated before
+  reading as a structured `DecodeError`, and with the reader's
+  position restored afterwards on success and on failure. A
+  record in a sized window must consume exactly `size` bytes
+  (trailing bytes are an error; needing more is a truncation
+  error). `BinaryWriter.open(path, "wb" / "r+b")` and
+  `write_at(instance | bytes, offset)` are the symmetric write
+  side (buffered sequential writes, flushed before an
+  out-of-order write, position restored). `Reader.checkpoint()`
+  / `restore()` is the single save/restore mechanism, shared
+  with `Offset` decoding -- an `Offset` target that fails
+  mid-decode now restores the reader position. Indexed records
+  need no framework: read an index model, then `read_at` per
+  entry (see `examples/indexed_file.py`).
+- Typed incomplete-input signal: `DecodeError.is_incomplete`
+  (plus `claimed`, the byte count the failing read needed) marks
+  an error that means "the input ended mid-field". Streaming
+  code branches on the flag, never on the `reason` string, so a
+  malformed input that happens to raise "Unexpected end of
+  input" is no longer buffered until EOF, and a truncated varint
+  is no longer treated as malformed. `reason` text is unchanged.
+- Uniform resource limits: `_internal/limits_check.py` is the
+  one choke point (`check_input_size`, `check_output_size`,
+  `check_field_length`, `check_collection_size`,
+  `check_buffered_input`). `decode_partial` and `read` /
+  `iter_read` now enforce `max_model_size` per record,
+  `encode()` enforces it on the output (the same bound, both
+  directions), and `IncrementalParser.feed` / `close` and
+  `AsyncRecordReader` fail a single record larger than
+  `max_model_size` even when the buffer is under
+  `max_buffered_input`. A claimed field length above
+  `max_field_length` fails fast without waiting for EOF.
+- Offset-based streaming buffers: `IncrementalParser` and
+  `AsyncRecordReader` keep the buffer as a `bytearray` with a
+  start offset and decode from a `memoryview` over the
+  unconsumed bytes (the `Reader` keeps a `memoryview` without
+  copying), instead of copying the whole buffer and memmoving
+  it on every attempt; `StreamReader.compact` advances a start
+  offset and only memmoves past 64 KiB. A 1 MiB record fed 1
+  byte at a time went from 26.17s to 10.04s, scaling linearly
+  (256 KiB: 2.47s). The decoder is still not resumable -- each
+  attempt re-decodes from the buffer start, failing fast at the
+  first missing byte -- by design for 0.4.0.
+- One zero-progress guard (`ensure_progress`) for `read`,
+  `iter_read`, `read_async`, `iter_read_async`,
+  `IncrementalParser.feed` / `close`: a zero-size record raises
+  `DecodeError` in a streaming context. `decode_partial`
+  returning `consumed == 0` stays legitimate for a single call;
+  looping on it is the caller's bug.
+- `BinaryModel.write` loops on short writes (a `write` returning
+  0 raises `OSError`; one returning `None` is assumed to have
+  taken the whole buffer). `write_async` documents that
+  cancellation may leave a partial record on the wire (no
+  atomicity guarantee); `AsyncRecordReader` stays usable after
+  `CancelledError` -- a cancelled fill appends nothing, so the
+  next read resumes from the buffered bytes.
 - External context: `Annotated[RecordFlags, Context()]` declares a
   field that takes a constructor argument, occupies zero bytes on the
   wire, and is not derived. Its value is supplied to every entry
@@ -156,6 +219,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `When`'s predicate parameter is typed
   `str | Callable[[EvalScope], bool]`, so a lambda predicate's
   parameter type is inferred instead of reported unknown.
+- An `Offset` target that failed mid-decode left the reader
+  positioned wherever the failure happened; the position is now
+  restored to where it was before the seek, on failure as on
+  success.
+- Best-effort `ValidationError` offsets after bit fields were
+  wrong: a byte field after a bit field was reported a byte
+  early, and a sub-byte integer (e.g. a 12-bit `int`) was treated
+  as byte-aligned although the writer packs it with the preceding
+  bits. Offsets now match the writer's rounding.
+- `read()` (single record) had no zero-progress guard, so a
+  zero-size model left the stream positioned after 0 bytes and a
+  caller looping on it would loop forever; it now raises
+  `DecodeError` like `iter_read`.
 
 ## [0.3.0] - 2026-11-26
 

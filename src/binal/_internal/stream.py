@@ -62,6 +62,21 @@ def has_greedy_bytes(cls: type[BinaryModel]) -> bool:
     )
 
 
+def _detach_traceback(exc: DecodeError) -> None:
+    """Detach an exception's traceback.
+
+    A decode traceback references the Reader, which holds a
+    memoryview over the streaming buffer; the buffer cannot be
+    extended or compacted while that view is exported. Call this
+    before mutating the buffer. The traceback is dropped, not
+    saved: keeping any reference to it would keep the view alive
+    across the next fill. An error re-raised after the detach
+    keeps its path/offset/reason/``is_incomplete`` attributes;
+    only the deep decoder frames are missing from its traceback.
+    """
+    exc.__traceback__ = None
+
+
 def ensure_progress(consumed: int, path: str) -> None:
     """One zero-progress guard for every streaming entry point.
 
@@ -342,6 +357,9 @@ class AsyncRecordReader:
                     # record: a record larger than max_model_size
                     # fails now, even under max_buffered_input.
                     check_input_size(self._remaining(), self.limits, path=cls.__name__)
+                    # Detach the traceback before filling more: it
+                    # holds the Reader's memoryview over the buffer.
+                    _detach_traceback(exc)
                     if not await self._fill_more():
                         raise
                     continue
@@ -460,6 +478,9 @@ class IncrementalParser[ModelT: "BinaryModel"]:
                         and exc.claimed > self.limits.max_field_length
                     ):
                         raise
+                    # Detach the traceback before reclaiming: it
+                    # holds the Reader's memoryview over the buffer.
+                    _detach_traceback(exc)
                     break
                 raise
             check_input_size(consumed, self.limits, path=self.cls.__name__)
