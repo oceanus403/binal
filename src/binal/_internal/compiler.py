@@ -17,6 +17,7 @@ not part of the wire type, and attaches them to the ``FieldSpec``.
 from __future__ import annotations
 
 import enum
+import inspect
 import sys
 import typing
 from dataclasses import Field as DataclassField
@@ -28,6 +29,7 @@ from typing import Annotated, Any, cast, get_args, get_origin
 from ..checksum import Checksum
 from ..codecs import Codec
 from ..constraints import Custom, MaxLength, MinLength, Pattern, Range
+from ..context import Context
 from ..errors import SchemaError
 from ..fields import (
     Align,
@@ -58,6 +60,7 @@ from .btype import (
     BytesType,
     CodecType,
     ConstrainedType,
+    ContextType,
     CountComputed,
     CountFixed,
     CountGreedy,
@@ -162,6 +165,7 @@ class _Markers:
     checksum: Checksum | None = None
     align: Align | None = None
     tagged_union: TaggedUnion | None = None
+    context: Context | None = None
     codec: Codec[Any, Any] | type[Codec[Any, Any]] | None = None
     constraints: list[Range | MaxLength | MinLength | Pattern | Custom] = (
         dataclass_field(
@@ -211,6 +215,8 @@ def _collect_markers(metadata: tuple[Any, ...]) -> _Markers:
             markers.align = meta
         elif isinstance(meta, TaggedUnion):
             markers.tagged_union = meta
+        elif isinstance(meta, Context):
+            markers.context = meta
         elif isinstance(meta, Codec) or (
             isinstance(meta, type) and issubclass(meta, Codec)
         ):
@@ -309,6 +315,7 @@ def _validate_markers(markers: _Markers, name: str) -> None:
             ("Checksum", markers.checksum),
             ("LengthOf", markers.length_of),
             ("CountOf", markers.count_of),
+            ("Context", markers.context),
         )
         if marker is not None
     ]
@@ -319,6 +326,37 @@ def _validate_markers(markers: _Markers, name: str) -> None:
             f"Field '{name}': conflicting markers {', '.join(roles)}; "
             "a field can have only one role"
         )
+    if markers.context is not None:
+        # A context field takes no bytes: no wire representation,
+        # no framing, no condition, no byte order.
+        wire_markers = [
+            label
+            for label, marker in (
+                ("Prefixed", markers.prefixed),
+                ("Exact", markers.exact),
+                ("Padded", markers.padded),
+                ("NullTerminated", markers.null_terminated),
+                ("Sized", markers.sized),
+                ("Array", markers.array),
+                ("Terminated", markers.terminated),
+                ("Greedy", markers.greedy),
+                ("EnumField", markers.enum_field),
+                ("TaggedUnion", markers.tagged_union),
+                ("Align", markers.align),
+                ("When", markers.when),
+            )
+            if marker is not None
+        ]
+        if wire_markers:
+            raise SchemaError(
+                f"Field '{name}': a Context field takes no bytes, so "
+                f"it cannot also have {', '.join(wire_markers)}"
+            )
+        if markers.byte_order is not None:
+            raise SchemaError(
+                f"Field '{name}': a Context field takes no bytes, so "
+                "it cannot have a ByteOrder"
+            )
     # A list has one count mechanism: Array, Terminated, or Greedy.
     mechanisms = [
         label
@@ -1011,6 +1049,74 @@ def _validate_offsets(cls: Any, specs: list[FieldSpec]) -> None:
             )
 
 
+def _contains_forward_ref(value: Any) -> bool:
+    """True if a forward reference is nested anywhere in ``value``.
+
+    A reference may be a ``ForwardRef`` (``typing`` generics) or a
+    plain string (builtin generics keep ``list["Node"]`` as a string).
+    A string inside a ``Literal`` is a value, not a reference.
+    """
+    if isinstance(value, (typing.ForwardRef, str)):
+        return True
+    if typing.get_origin(value) is typing.Literal:
+        return False
+    return any(_contains_forward_ref(arg) for arg in typing.get_args(value))
+
+
+def _resolve_nested_forward_refs(
+    value: Any, globalns: dict[str, Any], localns: dict[str, Any]
+) -> Any:
+    """Resolve ``ForwardRef``s nested inside an evaluated annotation.
+
+    ``inspect.get_annotations(..., eval_str=True)`` only evaluates
+    top-level strings, so ``list["Node"]`` still holds a ForwardRef.
+    Resolving it through ``get_type_hints`` on a function -- which
+    has no namespace swap -- finishes the job with the same
+    namespaces. A callable embedded in the annotation is already a
+    real object (not a string), so it is left untouched.
+    """
+    if not _contains_forward_ref(value):
+        return value
+
+    def holder() -> None: ...
+
+    holder.__annotations__ = {"x": value}
+    return typing.get_type_hints(
+        holder, globalns=globalns, localns=localns, include_extras=True
+    )["x"]
+
+
+def resolve_type_hints(cls: Any) -> dict[str, Any]:
+    """Resolve a model's annotations, one base class at a time.
+
+    ``typing.get_type_hints`` on a class swaps the eval namespaces
+    (the class namespace becomes the globals), so a callable embedded
+    in an annotation -- a ``When`` predicate, a computed expression --
+    is created with the class namespace as its globals and cannot see
+    module-level names (an enum member in a predicate, say) when the
+    file uses ``from __future__ import annotations``. Resolving each
+    base's own annotations with that base's module globals as the
+    eval globals gives the callable the module globals it was written
+    against. Each base resolves against its own module, so a model
+    inheriting from a model in another module keeps working.
+    """
+    hints: dict[str, Any] = {}
+    bases: tuple[type, ...] = cls.__mro__
+    for base in reversed(bases):
+        if base is object:
+            continue
+        module = sys.modules.get(getattr(base, "__module__", "") or "")
+        globalns: dict[str, Any] = module.__dict__ if module is not None else {}
+        localns: dict[str, Any] = dict(vars(base))
+        for name, value in inspect.get_annotations(
+            base, globals=globalns, locals=localns, eval_str=True
+        ).items():
+            if value is None:
+                value = type(None)
+            hints[name] = _resolve_nested_forward_refs(value, globalns, localns)
+    return hints
+
+
 def compile_fields(cls: Any, hints: dict[str, Any] | None = None) -> list[FieldSpec]:
     """Compile a model class's annotations into field specs.
 
@@ -1019,7 +1125,7 @@ def compile_fields(cls: Any, hints: dict[str, Any] | None = None) -> list[FieldS
     """
     if hints is None:
         try:
-            hints = typing.get_type_hints(cls, include_extras=True)
+            hints = resolve_type_hints(cls)
         except Exception as exc:
             raise SchemaError(
                 f"Cannot resolve annotations for {cls.__name__}: {exc}"
@@ -1135,6 +1241,7 @@ def _make_spec(
     has_default: bool,
     markers: _Markers,
     is_derived: bool = False,
+    is_context: bool = False,
 ) -> FieldSpec:
     return FieldSpec(
         name=name,
@@ -1155,6 +1262,7 @@ def _make_spec(
         constraints=tuple(markers.constraints),
         fixed_size=_spec_fixed_size(btype),
         is_derived=is_derived,
+        is_context=is_context,
     )
 
 
@@ -1223,6 +1331,69 @@ def _apply_const_btype(
     else:
         raise SchemaError(f"Field '{name}': Const is not supported for type {base!r}")
     return btype
+
+
+def _compile_context_field(
+    name: str,
+    ann: Any,
+    base: Any,
+    metadata: tuple[Any, ...],
+    default: Any,
+    has_default: bool,
+    markers: _Markers,
+) -> FieldSpec:
+    """Compile a ``Context()``-marked field.
+
+    No wire representation may be attached (no codec, no bit width,
+    no integer/float/varint/bool codec -- those read or write bytes).
+    The field is required unless the annotation is ``Optional``, a
+    class-level default exists, or ``Context(default=...)`` gives
+    one; a class-level default and a marker default that disagree
+    are a schema error. ``None`` is a valid value only for an
+    ``Optional`` annotation or a ``None`` default.
+    """
+    for meta in metadata:
+        if isinstance(meta, (IntegerCodec, FloatCodec, VarIntCodec, BoolCodec, Bits)):
+            raise SchemaError(
+                f"Field '{name}': a Context field takes no bytes, so "
+                f"it cannot have {meta!r}"
+            )
+    marker = markers.context
+    assert marker is not None
+    allows_none = False
+    origin = get_origin(base)
+    if (origin is TypesUnionType or origin is typing.Union) and type(None) in get_args(
+        base
+    ):
+        allows_none = True
+    if marker.has_default:
+        if has_default:
+            try:
+                conflict = bool(default != marker.default)
+            except Exception:  # noqa: BLE001 - an exotic __eq__ may raise
+                conflict = True
+            if conflict:
+                raise SchemaError(
+                    f"Field '{name}': class-level default {default!r} "
+                    f"disagrees with Context(default={marker.default!r})"
+                )
+        else:
+            default, has_default = marker.default, True
+    if marker.default is None:
+        allows_none = True
+    if allows_none and not has_default:
+        default, has_default = None, True
+    return _make_spec(
+        name,
+        ContextType(py_type=base, allows_none=allows_none),
+        ann,
+        base,
+        metadata,
+        default,
+        has_default,
+        markers,
+        is_context=True,
+    )
 
 
 def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
@@ -1316,6 +1487,15 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             is_derived=True,
         )
 
+    # Context fields: declared with the Context() marker, they take a
+    # constructor argument, occupy zero bytes on the wire, and are not
+    # derived. Their value comes from the caller-supplied context
+    # (or a default), never from the wire.
+    if markers.context is not None:
+        return _compile_context_field(
+            name, ann, base, metadata, default, has_default, markers
+        )
+
     # A codec wins over union handling, as before: the codec branch
     # ran before the union branches.
     origin = get_origin(base)
@@ -1353,7 +1533,37 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
                     f"Field '{name}': TaggedUnion requires a union-typed "
                     "field, not Optional"
                 )
-            inner = _compile_one(cls, name, non_none[0])
+            # Framing markers on the outer annotation (Sized, Prefixed,
+            # Exact, Padded, Array, ...) govern the inner type's wire
+            # representation, so they are re-attached when the inner
+            # type is compiled; without this they were silently dropped
+            # and the field read greedily (a Sized payload became an
+            # unbounded read). When and constraints stay with the outer
+            # spec (merged below).
+            framing = tuple(
+                meta
+                for meta in metadata
+                if isinstance(
+                    meta,
+                    (
+                        Prefixed,
+                        Exact,
+                        Padded,
+                        NullTerminated,
+                        Sized,
+                        Array,
+                        Terminated,
+                        Greedy,
+                        EnumField,
+                        Align,
+                        ByteOrder,
+                    ),
+                )
+            )
+            inner_ann: Any = (
+                Annotated[non_none[0], *framing] if framing else non_none[0]
+            )
+            inner = _compile_one(cls, name, inner_ann)
             # Preserve outer markers.
             merged_default = default
             merged_has_default = has_default
@@ -1363,6 +1573,7 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             return replace(
                 inner,
                 annotation=ann,
+                metadata=metadata,
                 when=markers.when or inner.when,
                 constraints=tuple(markers.constraints) + inner.constraints,
                 default=merged_default,
@@ -1619,6 +1830,11 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                 raise SchemaError(
                     f"Field '{spec.name}': Checksum cannot cover another "
                     f"checksum field '{ref}'"
+                )
+            if target.is_context:
+                raise SchemaError(
+                    f"Field '{spec.name}': Checksum cannot cover context "
+                    f"field '{ref}' (it takes no bytes)"
                 )
             if target.when is not None:
                 same_condition = _same_when(spec.when, target.when)

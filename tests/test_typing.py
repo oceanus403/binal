@@ -54,6 +54,14 @@ VALID_FIXTURES: dict[str, dict[str, str]] = {
         "absent.timestamp": "int | None",
         "present": "Conditional",
     },
+    "valid_context.py": {
+        "record": "Record",
+        "record.flags": "RecordFlags",
+        "record.mode": "int",
+        "decoded": "Record",
+        "decoded_mapped": "Record",
+        "encoded": "bytes",
+    },
 }
 
 # Fixture -> substring expected in the Pyright error message.
@@ -62,6 +70,8 @@ INVALID_FIXTURES: dict[str, str] = {
     "invalid_unknown_kwarg.py": 'No parameter named "unknown"',
     "invalid_missing_required.py": 'Arguments missing for parameters "version", "payload"',
     "invalid_derived_kwarg.py": 'No parameter named "length"',
+    "invalid_context_wrong_type.py": 'cannot be assigned to parameter "flags"',
+    "invalid_context_missing.py": 'Arguments missing for parameters "flags", "kind"',
 }
 
 

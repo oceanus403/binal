@@ -5,6 +5,7 @@ from typing import Annotated
 import pytest
 
 from binal import (
+    Array,
     BinaryModel,
     TaggedUnion,
     UInt8,
@@ -133,3 +134,20 @@ def test_recursive_union_depth_limit():
         deep.encode()
     shallow = nest(5)
     assert Node.decode(shallow.encode()) == shallow
+
+
+# A recursive list: the element type is a nested forward reference
+# (list["Tree"]), resolved when the class is first used -- Tree is
+# not bound yet at class definition, so compilation defers.
+class Tree(BinaryModel):
+    value: UInt8
+    children: Annotated[list["Tree"], Array(count_prefix=UInt8)]
+
+
+def test_recursive_list_of_models() -> None:
+    tree = Tree(
+        value=1, children=[Tree(value=2, children=[]), Tree(value=3, children=[])]
+    )
+    encoded = tree.encode()
+    assert encoded == b"\x01\x02\x02\x00\x03\x00"
+    assert Tree.decode(encoded) == tree

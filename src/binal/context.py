@@ -80,6 +80,11 @@ class Context:
     derived. It defaults to ``None`` only if the annotation is
     ``Optional`` or a default is given -- ``Context(default=...)``
     or a class-level default value -- otherwise it is required.
+    A class-level default (``mode: ... = 0``) is what makes the field
+    optional in the statically-checked constructor;
+    ``Context(default=...)`` is a runtime-only default, so a field
+    that carries only a marker default is still a required
+    constructor argument to the type checker.
     """
 
     def __init__(self, default: Any = MISSING) -> None:

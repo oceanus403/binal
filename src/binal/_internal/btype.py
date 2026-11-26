@@ -99,7 +99,7 @@ class SizedFrame:
     """Length taken from an earlier field named ``field``, or computed
     by a callable receiving the evaluation scope."""
 
-    field: str | Callable[[EvalScope], int]
+    field: int | str | Callable[[EvalScope], int]
 
 
 @dataclass(frozen=True)

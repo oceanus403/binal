@@ -9,6 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- External context: `Annotated[RecordFlags, Context()]` declares a
+  field that takes a constructor argument, occupies zero bytes on the
+  wire, and is not derived. Its value is supplied to every entry
+  point (`decode`, `decode_partial`, `read`, `iter_read`,
+  `read_async`, `iter_read_async`, `incremental_parser`, `read_file`,
+  `encode`, `write`, `write_file`, `write_async`) as
+  `context={...}` or as keyword arguments named after the fields
+  (keyword arguments win on a duplicate name). Context is passed down
+  the nesting tree by default; a nested model may declare its own
+  context fields, satisfied from the same context by name, with an
+  explicitly supplied value beating an inherited one from the
+  enclosing model's values, which beats the field's default. A missing
+  required context field raises `ValidationError` before any byte is
+  read or written. Context is visible to `When` predicates, computed
+  expressions, `LengthOf`/`CountOf` targets, validators, and codecs
+  (`Codec.encode`/`decode` gain an optional `context` parameter;
+  codecs written without it keep working). A context field is
+  required unless the annotation is `Optional` or a default is given
+  (`Context(default=...)` or a class-level default); a class-level
+  default is what makes it optional in the statically-checked
+  constructor. Context fields are init fields, so they appear in the
+  synthesized constructor signature and are statically checked.
+- Computed field dependencies: a size, count, offset, bit width, or
+  alignment may be a literal, a field name, or a plain Python callable
+  over the evaluation scope -- `Sized`, `Array(count=...)`, `Offset`,
+  `Align`, `Exact`/`Padded` length, and `Bits` width all accept
+  `int | str | Callable[[EvalScope], int]`, and `When` predicates are
+  unified onto the same scope (decoded values so far plus context).
+  Evaluation order is declaration order; an expression may only read
+  fields declared before the field that uses it, plus context fields
+  (available from the start). The computed value is validated before
+  anything acts on it: it must be a non-negative `int` (rejecting
+  `bool`, `float`, `str`, `None`) and satisfy `Limits`
+  (`max_collection_size` for counts, `max_field_length` for lengths)
+  before allocation or looping; a computed offset is verified
+  against the wire on decode and the target's actual position on
+  encode. A computed count that disagrees with the list length on
+  encode raises `ValidationError`. A callable may declare
+  `depends_on=(...)` so the compiler checks its references at class
+  definition; cycles among derived/computed values are rejected with
+  the cycle path. A callable reading a missing key raises a structured
+  error naming the field, never a bare `KeyError`. A computed size is
+  dynamic: `fixed_size()` is `None` when any expression is present.
 - Exact-length binary data: `Exact(length)` for values that are
   always exactly `length` bytes (decode returns them as-is, with no
   stripping; encode requires `len(value) == length`) and
@@ -94,6 +137,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   split is a removal instead: `Fixed(n)` on a field that relied on
   padding/stripping becomes `Padded(n)` with identical bytes, and
   `Fixed(n)` on a nested-model frame becomes `Exact(n)`.
+
+### Fixed
+
+- Annotation resolution: in a file using
+  `from __future__ import annotations`, a callable embedded in an
+  annotation (a `When` predicate, a computed expression) could not
+  see module-level names -- `typing.get_type_hints` evaluates class
+  annotations with the class namespace as the globals, so a predicate
+  referencing an enum member failed at runtime with `NameError`.
+  Annotations are now resolved per base class with that base's module
+  globals as the eval globals.
+- Framing markers on an `Optional` field (`Sized`, `Prefixed`,
+  `Exact`, `Padded`, `Array`, ...) were silently dropped, so the
+  field read greedily instead of to its frame. They are now
+  re-attached to the inner type when the `Optional` is compiled.
+- `Sized` now accepts an `int` size statically (`Sized(4)`), and
+  `When`'s predicate parameter is typed
+  `str | Callable[[EvalScope], bool]`, so a lambda predicate's
+  parameter type is inferred instead of reported unknown.
 
 ## [0.3.0] - 2026-11-26
 

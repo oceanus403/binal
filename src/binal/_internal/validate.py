@@ -133,7 +133,7 @@ from .btype import (
     fixed_bits,
     unwrap,
 )
-from .expr import EvalScope
+from .expr import EvalScope, Phase
 from .ranges import (
     check_bit_range,
     check_float_range,
@@ -563,6 +563,7 @@ def _field_offsets(
     values: dict[str, Any],
     base_offset: int | None,
     context: Mapping[str, Any] | None = None,
+    phase: Phase = "decode",
 ) -> list[int | None]:
     """Best-effort byte offset of each field from a base offset.
 
@@ -588,7 +589,7 @@ def _field_offsets(
             offsets.append(base_offset + pos_bits // 8)
         if pos_bits is None:
             continue
-        if spec.when is not None and not spec.when.matches(scope):
+        if spec.when is not None and not spec.when.matches(scope, phase=phase):
             continue
         size_bits = fixed_bits(spec.btype)
         if size_bits is None:
@@ -702,12 +703,30 @@ def _make_frame(
         spec.name: getattr(instance, spec.name, None) for spec in specs
     }
     scope = EvalScope(values, context if context is not None else {})
+    # A wrong-typed context value must fail here, with the type error,
+    # before any When predicate that reads it is evaluated: offset
+    # computation below evaluates those predicates.
+    for spec in specs:
+        if not spec.is_context:
+            continue
+        value = values.get(spec.name)
+        if value is None:
+            continue
+        field_path = f"{path}.{spec.name}" if path else spec.name
+        unwrapped = unwrap(spec.btype)
+        check_context_value(
+            unwrapped.py_type
+            if isinstance(unwrapped, ContextType)
+            else spec.annotation,
+            value,
+            field_path,
+        )
     if field_offsets is not None:
         offsets: list[int | None] = [
             field_offsets.get(spec.name, (None, None))[0] for spec in specs
         ]
     else:
-        offsets = _field_offsets(specs, values, offset, context)
+        offsets = _field_offsets(specs, values, offset, context, phase)
     starts = [o for o in offsets if o is not None]
     base_offset = min(starts) if starts else offset
     return _Frame(instance, specs, values, scope, path, phase, offsets, base_offset)

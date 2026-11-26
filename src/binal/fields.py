@@ -214,7 +214,9 @@ class When:
     class-definition time.
     """
 
-    def __init__(self, field: str | Any, equals: Any = None) -> None:
+    def __init__(
+        self, field: str | Callable[[EvalScope], bool], equals: Any = None
+    ) -> None:
         if callable(field):
             self.predicate: Any = field
             self.field: str | None = None
@@ -298,7 +300,7 @@ class Sized:
     size is validated before any byte is read or written.
     """
 
-    def __init__(self, field: str | Callable[[EvalScope], int]) -> None:
+    def __init__(self, field: int | str | Callable[[EvalScope], int]) -> None:
         self.field = field
 
     def __repr__(self) -> str:

@@ -10,6 +10,7 @@ from .checksum import CRC16, CRC32, Adler32, Checksum, ChecksumAlgorithm
 from .codecs import Codec
 from .collections import Array
 from .constraints import Custom, MaxLength, MinLength, Pattern, Range
+from .context import Context
 from .errors import BinalError, DecodeError, EncodeError, SchemaError, ValidationError
 from .fields import (
     Align,
@@ -99,6 +100,7 @@ __all__ = [
     "ChecksumAlgorithm",
     "Codec",
     "Const",
+    "Context",
     "CountOf",
     "Custom",
     "DecodeError",

@@ -19,6 +19,7 @@ such a record.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from ..errors import DecodeError
@@ -216,13 +217,18 @@ class AsyncRecordReader:
             pass
 
     async def read_record[ModelT: "BinaryModel"](
-        self, cls: type[ModelT], byte_order: str
+        self,
+        cls: type[ModelT],
+        byte_order: str,
+        *,
+        context: Mapping[str, Any] | None = None,
     ) -> ModelT | None:
         """Decode one record, or None at a clean end of stream.
 
         Raises DecodeError for truncated or invalid input, and for a
         record that makes no progress (a zero-size record with more
-        data after it).
+        data after it). ``context`` supplies values for the model's
+        context fields.
         """
         if has_greedy_bytes(cls):
             # A greedy field only ends at EOF.
@@ -239,7 +245,9 @@ class AsyncRecordReader:
                 limits=self.limits,
             )
             try:
-                instance = decode_into(cls, reader, byte_order, cls.__name__)
+                instance = decode_into(
+                    cls, reader, byte_order, cls.__name__, context=context
+                )
             except DecodeError as exc:
                 # Truncation means "needs more data" while the stream
                 # is still open; any other error is invalid input.
@@ -279,6 +287,8 @@ class IncrementalParser[ModelT: "BinaryModel"]:
         byte_order: str,
         bit_order: str = "msb",
         limits: Limits | None = None,
+        *,
+        context: Mapping[str, Any] | None = None,
     ) -> None:
         self.cls = cls
         self.byte_order = byte_order
@@ -287,6 +297,10 @@ class IncrementalParser[ModelT: "BinaryModel"]:
         self.buffer = bytearray()
         self.closed = False
         self._greedy = has_greedy_bytes(cls)
+        # Parser-level context: every record this parser produces is
+        # decoded with the same context. The mapping is copied, so
+        # the caller's dict cannot mutate a running parser.
+        self.context: dict[str, Any] = dict(context) if context is not None else {}
 
     def feed(self, data: bytes | bytearray | memoryview) -> list[ModelT]:
         """Feed a chunk; return the records completed by it."""
@@ -313,7 +327,11 @@ class IncrementalParser[ModelT: "BinaryModel"]:
             )
             try:
                 instance = decode_into(
-                    self.cls, reader, self.byte_order, self.cls.__name__
+                    self.cls,
+                    reader,
+                    self.byte_order,
+                    self.cls.__name__,
+                    context=self.context,
                 )
             except DecodeError as exc:
                 if exc.reason == "Unexpected end of input":
@@ -347,7 +365,13 @@ class IncrementalParser[ModelT: "BinaryModel"]:
             limits=self.limits,
         )
         try:
-            instance = decode_into(self.cls, reader, self.byte_order, self.cls.__name__)
+            instance = decode_into(
+                self.cls,
+                reader,
+                self.byte_order,
+                self.cls.__name__,
+                context=self.context,
+            )
         except RecursionError as exc:
             raise DecodeError(
                 "Maximum nesting depth exceeded (recursion limit reached)",

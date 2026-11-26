@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import copy
 import typing
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, BinaryIO, Self, cast, dataclass_transform
 
 from ._internal.btype import UnionType, kind_name
 from ._internal.buffer import Reader, Writer
-from ._internal.compiler import compile_fields
+from ._internal.compiler import compile_fields, resolve_type_hints
 from ._internal.decoder import decode_into
 from ._internal.encoder import encode_into
 from ._internal.sizes import (
@@ -22,6 +22,7 @@ from ._internal.sizes import (
 from ._internal.spec import FieldSpec
 from ._internal.stream import AsyncRecordReader, IncrementalParser, StreamReader
 from ._internal.validate import validate_model
+from .context import merge_context
 from .errors import DecodeError, EncodeError, SchemaError, ValidationError
 from .layout import ModelLayout
 from .limits import Limits
@@ -135,7 +136,7 @@ class BinaryModel:
         # compilation to first use. Resolution can fail with several
         # exception types, so any failure defers.
         try:
-            hints = typing.get_type_hints(cls, include_extras=True)
+            hints = resolve_type_hints(cls)
         except Exception:  # noqa: BLE001 - any resolution failure defers
             return
         cls._binal_specs_cache = compile_fields(cls, hints=hints)
@@ -249,14 +250,26 @@ class BinaryModel:
 
     # -- Encoding / decoding -------------------------------------------------
 
-    def encode(self) -> bytes:
+    def encode(
+        self, *, context: Mapping[str, Any] | None = None, **kwargs: Any
+    ) -> bytes:
+        """Encode this instance.
+
+        ``context`` supplies values for the model's context fields
+        (and for nested models' context fields), as a mapping or as
+        keyword arguments named after the fields.
+        """
         writer = Writer(
             bit_order=self.__class__._binal_bit_order,
             limits=self.__class__._binal_limits,
         )
         try:
             encode_into(
-                self, writer, self.__class__._binal_byte_order, type(self).__name__
+                self,
+                writer,
+                self.__class__._binal_byte_order,
+                type(self).__name__,
+                context=merge_context(context, kwargs),
             )
         except RecursionError as exc:
             raise EncodeError(
@@ -266,7 +279,21 @@ class BinaryModel:
         return writer.bytes()
 
     @classmethod
-    def decode(cls, data: bytes | bytearray | memoryview) -> Self:
+    def decode(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Self:
+        """Decode one record from ``data``.
+
+        ``context`` supplies values for the model's context fields
+        (and for nested models' context fields), as a mapping or as
+        keyword arguments named after the fields. A missing required
+        context field raises ``ValidationError`` before any byte is
+        read.
+        """
         raw = bytes(data)
         if len(raw) > cls._binal_limits.max_model_size:
             raise DecodeError(
@@ -279,7 +306,13 @@ class BinaryModel:
             )
         reader = Reader(raw, bit_order=cls._binal_bit_order, limits=cls._binal_limits)
         try:
-            instance = decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+            instance = decode_into(
+                cls,
+                reader,
+                cls._binal_byte_order,
+                cls.__name__,
+                context=merge_context(context, kwargs),
+            )
         except RecursionError as exc:
             raise DecodeError(
                 "Maximum nesting depth exceeded (recursion limit reached)",
@@ -301,7 +334,12 @@ class BinaryModel:
 
     @classmethod
     def decode_partial(
-        cls, data: bytes | bytearray | memoryview, offset: int = 0
+        cls,
+        data: bytes | bytearray | memoryview,
+        offset: int = 0,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
     ) -> tuple[Self, int]:
         """Decode one record starting at ``offset``.
 
@@ -309,6 +347,8 @@ class BinaryModel:
         Bytes after the record are left for the caller (unlike
         ``decode()``, which rejects trailing data). Error offsets are
         relative to the start of ``data``, not to ``offset``.
+        ``context`` supplies values for the model's context fields,
+        as a mapping or as keyword arguments named after them.
         """
         raw = bytes(data)
         if offset < 0 or offset > len(raw):
@@ -326,7 +366,13 @@ class BinaryModel:
             limits=cls._binal_limits,
         )
         try:
-            instance = decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+            instance = decode_into(
+                cls,
+                reader,
+                cls._binal_byte_order,
+                cls.__name__,
+                context=merge_context(context, kwargs),
+            )
         except RecursionError as exc:
             raise DecodeError(
                 "Maximum nesting depth exceeded (recursion limit reached)",
@@ -344,13 +390,20 @@ class BinaryModel:
         return instance, reader.bytes_consumed()
 
     @classmethod
-    def incremental_parser(cls) -> IncrementalParser[Self]:
-        """A parser that decodes records from chunks fed over time."""
+    def incremental_parser(
+        cls, *, context: Mapping[str, Any] | None = None, **kwargs: Any
+    ) -> IncrementalParser[Self]:
+        """A parser that decodes records from chunks fed over time.
+
+        ``context`` is parser-level: every record it produces is
+        decoded with the same context.
+        """
         return IncrementalParser(
             cls,
             cls._binal_byte_order,
             bit_order=cls._binal_bit_order,
             limits=cls._binal_limits,
+            context=merge_context(context, kwargs),
         )
 
     @classmethod
@@ -407,11 +460,25 @@ class BinaryModel:
     # -- File I/O ------------------------------------------------------------
 
     @classmethod
-    def read_file(cls, path: str | Path) -> Self:
-        return cls.decode(Path(path).read_bytes())
+    def read_file(
+        cls,
+        path: str | Path,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Self:
+        return cls.decode(
+            Path(path).read_bytes(), context=merge_context(context, kwargs)
+        )
 
-    def write_file(self, path: str | Path) -> None:
-        Path(path).write_bytes(self.encode())
+    def write_file(
+        self,
+        path: str | Path,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        Path(path).write_bytes(self.encode(context=merge_context(context, kwargs)))
 
     # -- Stream I/O ----------------------------------------------------------
     # Streams are read incrementally: one record at a time, pulling only
@@ -420,7 +487,13 @@ class BinaryModel:
     # the same stream.
 
     @classmethod
-    def read(cls, stream: BinaryIO) -> Self:
+    def read(
+        cls,
+        stream: BinaryIO,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Self:
         reader = StreamReader(
             stream,
             bit_order=cls._binal_bit_order,
@@ -433,7 +506,13 @@ class BinaryModel:
                 reason="Unexpected end of input",
             )
         try:
-            return decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+            return decode_into(
+                cls,
+                reader,
+                cls._binal_byte_order,
+                cls.__name__,
+                context=merge_context(context, kwargs),
+            )
         except RecursionError as exc:
             raise DecodeError(
                 "Maximum nesting depth exceeded (recursion limit reached)",
@@ -441,22 +520,37 @@ class BinaryModel:
                 reason="Maximum nesting depth exceeded",
             ) from exc
 
-    def write(self, stream: BinaryIO) -> None:
-        stream.write(self.encode())
+    def write(
+        self,
+        stream: BinaryIO,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        stream.write(self.encode(context=merge_context(context, kwargs)))
         flush = getattr(stream, "flush", None)
         if callable(flush):
             flush()
 
     @classmethod
-    def iter_read(cls, stream: BinaryIO) -> Iterator[Self]:
+    def iter_read(
+        cls,
+        stream: BinaryIO,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Iterator[Self]:
         reader = StreamReader(
             stream,
             bit_order=cls._binal_bit_order,
             limits=cls._binal_limits,
         )
+        merged = merge_context(context, kwargs)
         while not reader.at_eof():
             try:
-                instance = decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
+                instance = decode_into(
+                    cls, reader, cls._binal_byte_order, cls.__name__, context=merged
+                )
             except RecursionError as exc:
                 raise DecodeError(
                     "Maximum nesting depth exceeded (recursion limit reached)",
@@ -470,13 +564,21 @@ class BinaryModel:
             yield instance
 
     @classmethod
-    async def read_async(cls, reader: AsyncReader) -> Self:
+    async def read_async(
+        cls,
+        reader: AsyncReader,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Self:
         record_reader = AsyncRecordReader(
             reader,
             bit_order=cls._binal_bit_order,
             limits=cls._binal_limits,
         )
-        instance = await record_reader.read_record(cls, cls._binal_byte_order)
+        instance = await record_reader.read_record(
+            cls, cls._binal_byte_order, context=merge_context(context, kwargs)
+        )
         if instance is None:
             raise DecodeError(
                 "Unexpected end of input",
@@ -485,8 +587,14 @@ class BinaryModel:
             )
         return instance
 
-    async def write_async(self, writer: AsyncWriter) -> None:
-        writer.write(self.encode())
+    async def write_async(
+        self,
+        writer: AsyncWriter,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        writer.write(self.encode(context=merge_context(context, kwargs)))
         drain = getattr(writer, "drain", None)
         if callable(drain):
             result: Any = drain()
@@ -494,14 +602,23 @@ class BinaryModel:
                 await result
 
     @classmethod
-    async def iter_read_async(cls, reader: AsyncReader) -> AsyncIterator[Self]:
+    async def iter_read_async(
+        cls,
+        reader: AsyncReader,
+        *,
+        context: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[Self]:
         record_reader = AsyncRecordReader(
             reader,
             bit_order=cls._binal_bit_order,
             limits=cls._binal_limits,
         )
+        merged = merge_context(context, kwargs)
         while True:
-            instance = await record_reader.read_record(cls, cls._binal_byte_order)
+            instance = await record_reader.read_record(
+                cls, cls._binal_byte_order, context=merged
+            )
             if instance is None:
                 return
             yield instance
