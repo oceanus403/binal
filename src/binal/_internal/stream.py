@@ -19,10 +19,11 @@ such a record.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from ..errors import DecodeError
 from ..limits import Limits
+from .btype import BinaryType, is_unbounded_greedy
 from .buffer import Reader
 from .decoder import decode_into
 
@@ -34,20 +35,25 @@ _MAX_CHUNK = 1 << 16
 
 
 def has_greedy_bytes(cls: type[BinaryModel]) -> bool:
-    """True if the model has a bytes field with no length mechanism.
+    """True if a record of the model can run to the end of the input.
 
-    Such a field reads to the end of the input, so the record only ends
-    at EOF.
+    A greedy bytes field (no length mechanism) or a greedy list runs
+    to the end of whatever reader it is decoded from, so the record
+    only ends at EOF. The check walks the model's binary types
+    recursively -- through nested models, lists of models, unions,
+    and codec storages -- but a greedy field inside a
+    ``Prefixed``/``Sized``/``Fixed`` frame ends at the frame, not at
+    EOF, and does not count.
     """
-    for spec in cls._binal_specs():  # type: ignore[reportPrivateUsage]
-        if (
-            spec.kind == "bytes"
-            and spec.fixed is None
-            and spec.prefixed is None
-            and spec.sized is None
-        ):
-            return True
-    return False
+
+    def nested_specs(model_cls: type[Any]) -> list[BinaryType]:
+        typed = cast("type[BinaryModel]", model_cls)
+        return [spec.btype for spec in typed._binal_specs()]  # type: ignore[reportPrivateUsage]
+
+    return any(
+        is_unbounded_greedy(spec.btype, nested_specs)
+        for spec in cls._binal_specs()  # type: ignore[reportPrivateUsage]
+    )
 
 
 class StreamReader(Reader):

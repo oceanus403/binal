@@ -58,13 +58,19 @@ class FixedFrame:
     """Exactly ``length`` bytes (padded with zeros on encode)."""
 
     length: int
+    encoding: str | None = None
 
 
 @dataclass(frozen=True)
 class PrefixedFrame:
-    """A length prefix of the given integer/varint type, then the data."""
+    """A length prefix of the given integer/varint type, then the data.
+
+    ``prefix`` is the resolved codec (``IntegerCodec``/``VarIntCodec``),
+    not the annotation it was resolved from.
+    """
 
     prefix: Any
+    encoding: str | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +83,8 @@ class SizedFrame:
 @dataclass(frozen=True)
 class NullTerminatedFrame:
     """Terminated by a NUL byte (strings only)."""
+
+    encoding: str = "utf-8"
 
 
 Frame = FixedFrame | PrefixedFrame | SizedFrame | NullTerminatedFrame
@@ -365,6 +373,24 @@ def referenced_fields(btype: BinaryType) -> frozenset[str]:
     into; a codec storage and a list element share the enclosing
     model's namespace, so they are.
     """
+    return size_references(btype) | _discriminator_references(btype)
+
+
+def _discriminator_references(btype: BinaryType) -> frozenset[str]:
+    match unwrap(btype):
+        case UnionType(tagged_union=tagged_union):
+            return frozenset({tagged_union.discriminator})
+        case _:
+            return frozenset()
+
+
+def size_references(btype: BinaryType) -> frozenset[str]:
+    """Field names a type's *sizes* refer to (``Sized``/count refs).
+
+    Like :func:`referenced_fields` but without the union
+    discriminator: a discriminator is a value reference, not a size,
+    so the conditional-size rule does not apply to it.
+    """
     match unwrap(btype):
         case BytesType(frame=SizedFrame(field=field)):
             return frozenset({field})
@@ -373,13 +399,11 @@ def referenced_fields(btype: BinaryType) -> frozenset[str]:
         case ModelType(frame=SizedFrame(field=field)):
             return frozenset({field})
         case ListType(element=element, count=CountRef(field=field)):
-            return frozenset({field}) | referenced_fields(element)
+            return frozenset({field}) | size_references(element)
         case ListType(element=element):
-            return referenced_fields(element)
+            return size_references(element)
         case CodecType(storage=storage):
-            return referenced_fields(storage)
-        case UnionType(tagged_union=tagged_union):
-            return frozenset({tagged_union.discriminator})
+            return size_references(storage)
         case _:
             return frozenset()
 
@@ -459,5 +483,6 @@ __all__ = [
     "is_unbounded_greedy",
     "kind_name",
     "referenced_fields",
+    "size_references",
     "unwrap",
 ]

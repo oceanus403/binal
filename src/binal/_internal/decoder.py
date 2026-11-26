@@ -1,14 +1,46 @@
-"""Decoding: binary -> Python objects."""
+"""Decoding: binary -> Python objects.
+
+There is one decoding function, :func:`decode_value`: it dispatches on
+the field's :class:`~binal._internal.btype.BinaryType` (``match btype:``)
+and is used for fields, list elements, and codec storages alike -- the
+old field/element/storage tables were three copies of the same dispatch.
+"""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ..errors import BinalError, DecodeError, ValidationError
 from ..types import IntegerCodec
+from .btype import (
+    BinaryType,
+    BitType,
+    BoolType,
+    BytesType,
+    CodecType,
+    ConstrainedType,
+    CountFixed,
+    CountGreedy,
+    CountPrefix,
+    CountRef,
+    CountTerminated,
+    EnumType,
+    FixedFrame,
+    FloatType,
+    IntType,
+    ListType,
+    ModelType,
+    NullTerminatedFrame,
+    PrefixedFrame,
+    SizedFrame,
+    StrType,
+    UnionType,
+    VarIntType,
+    unwrap,
+)
 from .buffer import Reader
-from .compiler import effective_byte_order, prefix_spec
-from .encoder import check_constraints, derived_length
+from .compiler import prefix_spec
+from .encoder import check_constraints, check_int_range, derived_length
 from .spec import FieldSpec
 
 if TYPE_CHECKING:
@@ -57,75 +89,83 @@ def _decode_str(raw: bytes, encoding: str, path: str) -> str:
         ) from exc
 
 
-def _min_element_bytes(elem_spec: FieldSpec) -> int:
+def _min_element_bytes(btype: BinaryType) -> int:
     """Minimum bytes one list element can occupy (0 if unknown)."""
-    if elem_spec.kind == "bit":
-        return 0
-    if elem_spec.kind == "varint":
-        return 1
-    if elem_spec.int_spec is not None:
-        return elem_spec.int_spec.bits // 8
-    if elem_spec.float_spec is not None:
-        return elem_spec.float_spec.bits // 8
-    if elem_spec.kind == "bool":
-        return 1
-    if elem_spec.kind == "enum":
-        if elem_spec.int_spec is not None:
-            return elem_spec.int_spec.bits // 8
-        return 1
-    if elem_spec.kind == "model" and elem_spec.nested is not None:
-        size = elem_spec.nested.fixed_size()
-        return size if size is not None else 0
-    if elem_spec.kind in ("bytes", "str"):
-        if elem_spec.fixed is not None:
-            return elem_spec.fixed.length
-        if elem_spec.prefixed is not None:
-            codec = prefix_spec(elem_spec.prefixed.prefix_type)
-            if isinstance(codec, IntegerCodec):
-                return codec.bits // 8
+    match unwrap(btype):
+        case BitType():
+            return 0
+        case VarIntType():
             return 1
-        if elem_spec.null_terminated is not None:
+        case IntType(bits=bits):
+            return bits // 8
+        case FloatType(bits=bits):
+            return bits // 8
+        case BoolType():
             return 1
-        return 0
-    if elem_spec.kind == "codec" and elem_spec.codec_storage_spec is not None:
-        return _min_element_bytes(elem_spec.codec_storage_spec)
-    return 0
+        case EnumType(underlying=underlying):
+            return underlying.bits // 8
+        case ModelType(cls=cls):
+            size = cls.fixed_size()
+            return size if size is not None else 0
+        case BytesType(frame=frame) | StrType(frame=frame):
+            match frame:
+                case FixedFrame(length=length):
+                    return length
+                case PrefixedFrame(prefix=prefix):
+                    codec = prefix_spec(prefix)
+                    if isinstance(codec, IntegerCodec):
+                        return codec.bits // 8
+                    return 1
+                case NullTerminatedFrame():
+                    return 1
+                case _:
+                    return 0
+        case CodecType(storage=storage):
+            return _min_element_bytes(storage)
+        case _:
+            return 0
 
 
-def _min_element_bits(elem_spec: FieldSpec) -> int | None:
+def _min_element_bits(btype: BinaryType) -> int | None:
     """Minimum bits one list element occupies, or None if unknown.
 
     Used to stop a greedy (count-less) array cleanly at padding bits:
     when fewer bits remain than a fixed-size element needs, the input
     has ended between elements rather than mid-element.
     """
-    if elem_spec.kind == "bit" and elem_spec.bits is not None:
-        return elem_spec.bits.width
-    if elem_spec.kind == "varint":
-        return None
-    if elem_spec.int_spec is not None:
-        return elem_spec.int_spec.bits
-    if elem_spec.float_spec is not None:
-        return elem_spec.float_spec.bits
-    if elem_spec.kind == "bool":
-        return 8
-    if elem_spec.kind == "enum" and elem_spec.int_spec is not None:
-        return elem_spec.int_spec.bits
-    if elem_spec.kind == "model" and elem_spec.nested is not None:
-        size = elem_spec.nested.fixed_size()
-        return size * 8 if size is not None else None
-    if elem_spec.kind in ("bytes", "str") and elem_spec.fixed is not None:
-        return elem_spec.fixed.length * 8
-    if elem_spec.kind == "codec" and elem_spec.codec_storage_spec is not None:
-        return _min_element_bits(elem_spec.codec_storage_spec)
-    return None
+    match unwrap(btype):
+        case BitType(width=width):
+            return width
+        case VarIntType():
+            return None
+        case IntType(bits=bits):
+            return bits
+        case FloatType(bits=bits):
+            return bits
+        case BoolType():
+            return 8
+        case EnumType(underlying=underlying):
+            return underlying.bits
+        case ModelType(cls=cls):
+            size = cls.fixed_size()
+            return size * 8 if size is not None else None
+        case (
+            BytesType(frame=FixedFrame(length=length))
+            | StrType(frame=FixedFrame(length=length))
+        ):
+            return length * 8
+        case CodecType(storage=storage):
+            return _min_element_bits(storage)
+        case _:
+            return None
 
 
 def _decode_greedy_array(
-    spec: FieldSpec,
+    btype: ListType,
     reader: Reader,
     byte_order: str,
     path: str,
+    values: dict[str, Any],
 ) -> list[Any]:
     """Decode an array with no count, reading elements to end of input.
 
@@ -134,10 +174,7 @@ def _decode_greedy_array(
     until the stream ends; in memory, a fixed-size element stops
     cleanly at padding bits that cannot form another element.
     """
-    elem_spec = spec.element_spec
-    if elem_spec is None:
-        raise DecodeError(f"No element spec for {path}", path=path)
-    min_bits = _min_element_bits(elem_spec)
+    min_bits = _min_element_bits(btype.element)
     known_total = reader.remaining_total() is not None
     items: list[Any] = []
     while not reader.at_eof():
@@ -152,7 +189,9 @@ def _decode_greedy_array(
             )
         before = reader.bits_consumed()
         items.append(
-            _decode_element(elem_spec, reader, byte_order, f"{path}[{len(items)}]")
+            decode_value(
+                btype.element, reader, byte_order, f"{path}[{len(items)}]", values
+            )
         )
         if reader.bits_consumed() == before:
             raise DecodeError(
@@ -164,10 +203,11 @@ def _decode_greedy_array(
 
 
 def _decode_terminated_array(
-    spec: FieldSpec,
+    btype: ListType,
     reader: Reader,
     byte_order: str,
     path: str,
+    values: dict[str, Any],
 ) -> list[Any]:
     """Decode a sentinel-terminated array.
 
@@ -177,12 +217,9 @@ def _decode_terminated_array(
     end of the input without the terminator is a decode error, as is
     an element that consumes no bytes without terminating.
     """
-    assert spec.terminated is not None
-    elem_spec = spec.element_spec
-    if elem_spec is None:
-        raise DecodeError(f"No element spec for {path}", path=path)
-    sentinel = spec.terminated.sentinel
-    include = spec.terminated.include
+    assert isinstance(btype.count, CountTerminated)
+    sentinel = btype.count.sentinel
+    include = btype.count.include
     items: list[Any] = []
     while True:
         if reader.at_eof():
@@ -200,8 +237,8 @@ def _decode_terminated_array(
             )
         before = reader.bits_consumed()
         try:
-            item = _decode_element(
-                elem_spec, reader, byte_order, f"{path}[{len(items)}]"
+            item = decode_value(
+                btype.element, reader, byte_order, f"{path}[{len(items)}]", values
             )
         except DecodeError as exc:
             if exc.reason == "Unexpected end of input":
@@ -223,6 +260,319 @@ def _decode_terminated_array(
                 items.append(item)
             return items
         items.append(item)
+
+
+def _decode_list(
+    btype: ListType,
+    reader: Reader,
+    byte_order: str,
+    path: str,
+    values: dict[str, Any],
+) -> list[Any]:
+    match btype.count:
+        case CountTerminated():
+            return _decode_terminated_array(btype, reader, byte_order, path, values)
+        case CountGreedy():
+            return _decode_greedy_array(btype, reader, byte_order, path, values)
+        case CountPrefix(prefix=prefix):
+            count = _read_prefix(reader, prefix, byte_order, path)
+        case CountFixed(n=n):
+            count = n
+        case CountRef(field=field_name):
+            count_val = values.get(field_name)
+            if count_val is None:
+                # The count field was skipped by its When condition,
+                # so there is no count to read: the array takes the
+                # rest of the input, element by element (it is the
+                # last field; the compiler enforces that).
+                return _decode_greedy_array(btype, reader, byte_order, path, values)
+            count = int(count_val)
+    if count < 0:
+        raise DecodeError(
+            f"Negative count {count}",
+            path=path,
+            offset=reader.pos,
+            expected="a non-negative count",
+            received=count,
+            reason="Negative count",
+        )
+    if count > reader.limits.max_collection_size:
+        raise DecodeError(
+            f"Collection size {count} exceeds limit "
+            f"{reader.limits.max_collection_size}",
+            path=path,
+            expected=f"at most {reader.limits.max_collection_size}",
+            received=count,
+            reason="Collection too large",
+        )
+    # A claimed count that cannot possibly fit in the remaining
+    # input fails fast instead of looping (this also bounds
+    # zero-size elements, which consume no input at all). A
+    # streaming reader does not know its total remaining input, so
+    # the check is skipped there; the per-element reads fail at EOF
+    # and max_collection_size still bounds zero-size elements.
+    min_size = _min_element_bytes(btype.element)
+    total = reader.remaining_total()
+    if total is not None and min_size and count * min_size > total:
+        raise DecodeError(
+            f"Collection {path} of {count} elements does not fit in "
+            f"the remaining input",
+            path=path,
+            expected=f"at least {count * min_size} bytes",
+            available=total,
+            reason="Collection too large for input",
+        )
+    items: list[Any] = []
+    for i in range(count):
+        items.append(
+            decode_value(btype.element, reader, byte_order, f"{path}[{i}]", values)
+        )
+    return items
+
+
+def _decode_model_value(
+    btype: ModelType,
+    reader: Reader,
+    byte_order: str,
+    path: str,
+    values: dict[str, Any],
+) -> Any:
+    """Decode a nested model value, honoring a Prefixed/Sized/Fixed frame.
+
+    A bounded model is read as exactly the framed bytes and must
+    consume all of them; an unframed model decodes directly from the
+    reader.
+    """
+    order = btype.byte_order or byte_order
+    # The compiler only builds ModelType for BinaryModel subclasses;
+    # the Protocol type exists to keep btype free of the model import.
+    cls = cast("type[BinaryModel]", btype.cls)
+    if btype.frame is None:
+        return decode_into(cls, reader, order, path)
+    match btype.frame:
+        case PrefixedFrame(prefix=prefix):
+            length = _read_prefix(reader, prefix, byte_order, path)
+        case FixedFrame(length=length):
+            pass
+        case SizedFrame(field=field_name):
+            sized_len = values.get(field_name)
+            if sized_len is None:
+                # The length field was skipped by its When condition.
+                remaining = reader.remaining()
+                _check_field_length(reader, remaining, path)
+                sub = Reader(
+                    reader.read_to_end(path),
+                    bit_order=reader.bit_order,
+                    limits=reader.limits,
+                )
+                sub.depth = reader.depth
+                return decode_into(cls, sub, order, path)
+            length = int(sized_len)
+        case NullTerminatedFrame():
+            # Unreachable: the compiler rejects NullTerminated on models.
+            raise DecodeError(f"Unsupported model frame for {path}", path=path)
+    _check_field_length(reader, length, path)
+    raw = reader.read_bytes(length, path)
+    sub_reader = Reader(raw, bit_order=reader.bit_order, limits=reader.limits)
+    sub_reader.depth = reader.depth
+    inst = decode_into(cls, sub_reader, order, path)
+    if sub_reader.bytes_consumed() != len(raw):
+        raise DecodeError(
+            "Bounded model did not consume its full frame",
+            path=path,
+            expected=f"{len(raw)} bytes",
+            received=sub_reader.bytes_consumed(),
+            reason="Bounded model did not consume its full frame",
+        )
+    return inst
+
+
+def decode_value(
+    btype: BinaryType,
+    reader: Reader,
+    byte_order: str,
+    path: str,
+    values: dict[str, Any],
+) -> Any:
+    """Decode one value of the given binary type.
+
+    The single decoding dispatch, used for fields, list elements, and
+    codec storages alike. ``values`` is the enclosing model's values
+    decoded so far, which ``Sized`` frames, list counts, and union
+    discriminators resolve against -- elements and storages receive
+    the same map as fields, so a ``Sized`` element resolves exactly
+    like a ``Sized`` field (an element is a field in a different
+    position).
+    """
+    if isinstance(btype, ConstrainedType):
+        # Element/storage constraints are not checked on decode (as
+        # before; validating them on all three paths is a later
+        # phase's work, D3).
+        return decode_value(btype.inner, reader, byte_order, path, values)
+    match btype:
+        case CodecType(codec=codec, storage=storage):
+            storage_value = decode_value(storage, reader, byte_order, path, values)
+            codec_obj = codec if not isinstance(codec, type) else codec()
+            try:
+                return codec_obj.decode(storage_value)
+            except BinalError:
+                raise
+            except Exception as exc:
+                raise DecodeError(
+                    f"Codec for {path} failed to decode {storage_value!r}: {exc}",
+                    path=path,
+                ) from exc
+        case IntType() as t:
+            value = reader.read_int(t.bits, t.signed, t.byte_order or byte_order, path)
+            check_int_range(t, value, path)
+            return value
+        case VarIntType() as t:
+            return reader.read_varint(t.kind, t.zigzag, bits=t.bits, path=path)
+        case FloatType() as t:
+            return reader.read_float(t.bits, t.byte_order or byte_order, path)
+        case BoolType():
+            raw = reader.read_bytes(1, path)
+            if raw[0] not in (0, 1):
+                raise DecodeError(
+                    "Invalid boolean byte",
+                    path=path,
+                    expected="0 or 1",
+                    received=raw[0],
+                    reason="Invalid boolean byte",
+                )
+            return bool(raw[0])
+        case BitType() as t:
+            raw = reader.read_bits(t.width, path)
+            # bool bit fields decode to bool.
+            if t.is_bool:
+                return bool(raw)
+            if t.signed and raw & (1 << (t.width - 1)):
+                return raw - (1 << t.width)
+            return raw
+        case BytesType(frame=frame):
+            match frame:
+                case PrefixedFrame(prefix=prefix):
+                    length = _read_prefix(reader, prefix, byte_order, path)
+                    _check_field_length(reader, length, path)
+                    return reader.read_bytes(length, path)
+                case FixedFrame(length=length):
+                    raw = reader.read_bytes(length, path)
+                    # Fixed bytes are zero-padded on encode; strip the
+                    # padding so decode(encode(x)) == x. Values with
+                    # meaningful trailing zero bytes need Prefixed or
+                    # Sized instead. (Splitting Fixed into exact/padded
+                    # representations is a later phase, §7.)
+                    return raw.rstrip(b"\x00")
+                case SizedFrame(field=field_name):
+                    length = values.get(field_name)
+                    if length is None:
+                        # The length field was skipped by its When
+                        # condition, so there is no size to read: the
+                        # field takes the rest of the input (it is the
+                        # last field; the compiler enforces that).
+                        remaining = reader.remaining()
+                        _check_field_length(reader, remaining, path)
+                        return reader.read_to_end(path)
+                    _check_field_length(reader, int(length), path)
+                    return reader.read_bytes(int(length), path)
+                case None:
+                    # Greedy: read remaining bytes.
+                    remaining = reader.remaining()
+                    _check_field_length(reader, remaining, path)
+                    return reader.read_to_end(path)
+                case NullTerminatedFrame():
+                    # Unreachable: the compiler rejects NullTerminated
+                    # on bytes.
+                    raise DecodeError(f"Unsupported bytes frame for {path}", path=path)
+        case StrType(frame=frame, encoding=encoding):
+            match frame:
+                case PrefixedFrame(prefix=prefix):
+                    length = _read_prefix(reader, prefix, byte_order, path)
+                    _check_field_length(reader, length, path)
+                    raw = reader.read_bytes(length, path)
+                    return _decode_str(raw, encoding, path)
+                case FixedFrame(length=length):
+                    raw = reader.read_bytes(length, path)
+                    if encoding in (
+                        "utf-16",
+                        "utf-16-le",
+                        "utf-16-be",
+                        "utf-32",
+                        "utf-32-le",
+                        "utf-32-be",
+                    ):
+                        # Multi-byte encodings contain NUL bytes inside
+                        # ordinary characters; strip trailing NUL
+                        # characters instead.
+                        return _decode_str(raw, encoding, path).rstrip("\x00")
+                    head, sep, tail = raw.partition(b"\x00")
+                    if sep and any(tail):
+                        raise DecodeError(
+                            "Non-zero bytes after NUL in fixed string",
+                            path=path,
+                            expected="zero padding after the terminating NUL",
+                            received=raw,
+                            reason="Non-zero bytes after NUL in fixed string",
+                        )
+                    return _decode_str(head, encoding, path)
+                case NullTerminatedFrame():
+                    buf = bytearray()
+                    while True:
+                        byte = reader.read_bytes(1, path)
+                        if byte == b"\x00":
+                            break
+                        buf.extend(byte)
+                    return _decode_str(bytes(buf), encoding, path)
+                case SizedFrame(field=field_name):
+                    length = values.get(field_name)
+                    if length is None:
+                        # The length field was skipped by its When
+                        # condition: the field takes the rest of the
+                        # input.
+                        raw = reader.read_to_end(path)
+                        return _decode_str(raw, encoding, path)
+                    _check_field_length(reader, int(length), path)
+                    raw = reader.read_bytes(int(length), path)
+                    return _decode_str(raw, encoding, path)
+                case None:
+                    raise DecodeError(
+                        f"String field {path} needs a length mechanism",
+                        path=path,
+                    )
+        case ListType() as t:
+            return _decode_list(t, reader, byte_order, path, values)
+        case ModelType() as t:
+            return _decode_model_value(t, reader, byte_order, path, values)
+        case EnumType() as t:
+            raw = reader.read_int(
+                t.underlying.bits,
+                t.underlying.signed,
+                t.underlying.byte_order or byte_order,
+                path,
+            )
+            try:
+                return t.enum_cls(raw)
+            except ValueError:
+                if t.on_unknown == "keep":
+                    return raw
+                raise DecodeError(
+                    f"Unknown enum value {raw} for {t.enum_cls.__name__}",
+                    path=path,
+                    expected=f"a value of {t.enum_cls.__name__}",
+                    received=raw,
+                    reason="Unknown enum value",
+                ) from None
+        case UnionType() as t:
+            discriminator = values.get(t.tagged_union.discriminator)
+            variant = t.tagged_union.variants.get(discriminator)
+            if variant is None:
+                raise DecodeError(
+                    f"No union variant for discriminator {discriminator!r}",
+                    path=path,
+                    reason="Unknown discriminator",
+                )
+            return decode_into(variant, reader, byte_order, path)
+    raise DecodeError(f"Unsupported binary type for {path}", path=path)
 
 
 def decode_into[ModelT: "BinaryModel"](
@@ -298,14 +648,15 @@ def _decode_into_inner[ModelT: "BinaryModel"](
             offsets[spec.name] = (start, reader.bytes_consumed())
             continue
         if spec.checksum is not None:
-            if spec.int_spec is None:
+            btype = unwrap(spec.btype)
+            if not isinstance(btype, IntType):
                 raise DecodeError(
                     "Checksum field needs an integer type", path=field_path
                 )
             raw_val = reader.read_int(
-                spec.int_spec.bits,
-                spec.int_spec.signed,
-                effective_byte_order(spec, byte_order),
+                btype.bits,
+                btype.signed,
+                btype.byte_order or byte_order,
                 field_path,
             )
             values[spec.name] = raw_val
@@ -313,26 +664,28 @@ def _decode_into_inner[ModelT: "BinaryModel"](
             checksum_specs.append(spec)
             continue
         if spec.length_of is not None or spec.count_of is not None:
-            if spec.int_spec is None:
+            btype = unwrap(spec.btype)
+            if not isinstance(btype, IntType):
                 raise DecodeError(
                     "Derived length field needs an integer type", path=field_path
                 )
             raw_val = reader.read_int(
-                spec.int_spec.bits,
-                spec.int_spec.signed,
-                effective_byte_order(spec, byte_order),
+                btype.bits,
+                btype.signed,
+                btype.byte_order or byte_order,
                 field_path,
             )
             values[spec.name] = raw_val
             offsets[spec.name] = (start, reader.bytes_consumed())
             continue
         if spec.offset is not None:
-            if spec.int_spec is None:
+            btype = unwrap(spec.btype)
+            if not isinstance(btype, IntType):
                 raise DecodeError("Offset field needs an integer type", path=field_path)
             raw_val = reader.read_int(
-                spec.int_spec.bits,
-                spec.int_spec.signed,
-                effective_byte_order(spec, byte_order),
+                btype.bits,
+                btype.signed,
+                btype.byte_order or byte_order,
                 field_path,
             )
             values[spec.name] = raw_val
@@ -362,15 +715,11 @@ def _decode_into_inner[ModelT: "BinaryModel"](
             )
             target_pos = base_pos + off_value
             reader.seek(target_pos, field_path)
-            value = _decode_field(
-                spec, reader, byte_order, field_path, values, specs_by_name
-            )
+            value = decode_value(spec.btype, reader, byte_order, field_path, values)
             target_size = reader.bytes_consumed() - target_pos
             reader.seek(max(start + target_size, target_pos + target_size), field_path)
         else:
-            value = _decode_field(
-                spec, reader, byte_order, field_path, values, specs_by_name
-            )
+            value = decode_value(spec.btype, reader, byte_order, field_path, values)
         if spec.const is not None and value != spec.const.value:
             raise DecodeError(
                 f"Constant field {field_path} mismatch",
@@ -392,7 +741,9 @@ def _decode_into_inner[ModelT: "BinaryModel"](
         if spec.length_of is not None:
             target = values.get(spec.length_of.field)
             target_spec = specs_by_name.get(spec.length_of.field)
-            expected = derived_length(target, target_spec)
+            expected = derived_length(
+                target, target_spec.btype if target_spec is not None else None
+            )
             if values.get(spec.name) != expected:
                 raise DecodeError(
                     "Derived length mismatch",
@@ -467,512 +818,4 @@ def run_model_validators(instance: Any, path: str) -> None:
         ) from exc
 
 
-def _decode_model(
-    spec: FieldSpec,
-    reader: Reader,
-    byte_order: str,
-    path: str,
-    values: dict[str, Any],
-) -> Any:
-    """Decode a nested model field, honoring a Prefixed/Sized/Fixed frame.
-
-    A bounded model is read as exactly the framed bytes and must
-    consume all of them; an unframed model decodes directly from the
-    reader.
-    """
-    assert spec.nested is not None
-    if spec.prefixed is None and spec.sized is None and spec.fixed is None:
-        return decode_into(
-            spec.nested, reader, effective_byte_order(spec, byte_order), path
-        )
-    if spec.prefixed is not None:
-        length = _read_prefix(reader, spec.prefixed.prefix_type, byte_order, path)
-    elif spec.fixed is not None:
-        length = spec.fixed.length
-    else:  # Sized
-        sized_len = values.get(spec.sized.field)  # type: ignore[union-attr]
-        if sized_len is None:
-            # The length field was skipped by its When condition.
-            remaining = reader.remaining()
-            _check_field_length(reader, remaining, path)
-            sub = Reader(
-                reader.read_to_end(path),
-                bit_order=reader.bit_order,
-                limits=reader.limits,
-            )
-            sub.depth = reader.depth
-            return decode_into(
-                spec.nested,
-                sub,
-                effective_byte_order(spec, byte_order),
-                path,
-            )
-        length = int(sized_len)
-    _check_field_length(reader, length, path)
-    raw = reader.read_bytes(length, path)
-    sub_reader = Reader(raw, bit_order=reader.bit_order, limits=reader.limits)
-    sub_reader.depth = reader.depth
-    inst = decode_into(
-        spec.nested,
-        sub_reader,
-        effective_byte_order(spec, byte_order),
-        path,
-    )
-    if sub_reader.bytes_consumed() != len(raw):
-        raise DecodeError(
-            "Bounded model did not consume its full frame",
-            path=path,
-            expected=f"{len(raw)} bytes",
-            received=sub_reader.bytes_consumed(),
-            reason="Bounded model did not consume its full frame",
-        )
-    return inst
-
-
-def _decode_field(
-    spec: FieldSpec,
-    reader: Reader,
-    byte_order: str,
-    path: str,
-    values: dict[str, Any],
-    specs_by_name: dict[str, FieldSpec],
-) -> Any:
-    # Custom codec.
-    if spec.codec is not None:
-        codec = spec.codec if not isinstance(spec.codec, type) else spec.codec()
-        storage_spec = spec.codec_storage_spec
-        if storage_spec is None:
-            raise DecodeError(f"Codec for {path} has no storage type", path=path)
-        storage_value = _decode_storage(
-            storage_spec, reader, byte_order, path, values, specs_by_name
-        )
-        try:
-            return codec.decode(storage_value)
-        except BinalError:
-            raise
-        except Exception as exc:
-            raise DecodeError(
-                f"Codec for {path} failed to decode {storage_value!r}: {exc}",
-                path=path,
-            ) from exc
-
-    if spec.kind == "int" and spec.int_spec is not None:
-        value = reader.read_int(
-            spec.int_spec.bits,
-            spec.int_spec.signed,
-            effective_byte_order(spec, byte_order),
-            path,
-        )
-        _check_int_range(spec, value, path)
-        return value
-    if spec.kind == "varint" and spec.varint_spec is not None:
-        return reader.read_varint(
-            spec.varint_spec.kind,
-            spec.varint_spec.zigzag,
-            bits=spec.varint_spec.bits,
-            path=path,
-        )
-    if spec.kind == "float" and spec.float_spec is not None:
-        return reader.read_float(
-            spec.float_spec.bits, effective_byte_order(spec, byte_order), path
-        )
-    if spec.kind == "bool":
-        raw = reader.read_bytes(1, path)
-        if raw[0] not in (0, 1):
-            raise DecodeError(
-                "Invalid boolean byte",
-                path=path,
-                expected="0 or 1",
-                received=raw[0],
-                reason="Invalid boolean byte",
-            )
-        return bool(raw[0])
-    if spec.kind == "bit":
-        width = spec.bits.width if spec.bits else 1
-        raw = reader.read_bits(width, path)
-        # bool bit fields decode to bool.
-        if spec.origin is bool:
-            return bool(raw)
-        if spec.bits is not None and spec.bits.signed and raw & (1 << (width - 1)):
-            return raw - (1 << width)
-        return raw
-    if spec.kind == "bytes":
-        if spec.prefixed is not None:
-            length = _read_prefix(reader, spec.prefixed.prefix_type, byte_order, path)
-            _check_field_length(reader, length, path)
-            return reader.read_bytes(length, path)
-        if spec.fixed is not None:
-            raw = reader.read_bytes(spec.fixed.length, path)
-            # Fixed bytes are zero-padded on encode; strip the padding
-            # so decode(encode(x)) == x. Values with meaningful trailing
-            # zero bytes need Prefixed or Sized instead.
-            return raw.rstrip(b"\x00")
-        if spec.sized is not None:
-            length = values.get(spec.sized.field)
-            if length is None:
-                # The length field was skipped by its When condition,
-                # so there is no size to read: the field takes the
-                # rest of the input (it is the last field; the
-                # compiler enforces that).
-                remaining = reader.remaining()
-                _check_field_length(reader, remaining, path)
-                return reader.read_to_end(path)
-            _check_field_length(reader, int(length), path)
-            return reader.read_bytes(int(length), path)
-        # Greedy: read remaining bytes.
-        remaining = reader.remaining()
-        _check_field_length(reader, remaining, path)
-        return reader.read_to_end(path)
-    if spec.kind == "str":
-        encoding = (
-            (spec.fixed.encoding if spec.fixed else None)
-            or (spec.prefixed.encoding if spec.prefixed else None)
-            or (spec.null_terminated.encoding if spec.null_terminated else None)
-            or "utf-8"
-        )
-        if spec.prefixed is not None:
-            length = _read_prefix(reader, spec.prefixed.prefix_type, byte_order, path)
-            _check_field_length(reader, length, path)
-            raw = reader.read_bytes(length, path)
-            return _decode_str(raw, encoding, path)
-        if spec.fixed is not None:
-            raw = reader.read_bytes(spec.fixed.length, path)
-            if encoding in (
-                "utf-16",
-                "utf-16-le",
-                "utf-16-be",
-                "utf-32",
-                "utf-32-le",
-                "utf-32-be",
-            ):
-                # Multi-byte encodings contain NUL bytes inside ordinary
-                # characters; strip trailing NUL characters instead.
-                return _decode_str(raw, encoding, path).rstrip("\x00")
-            head, sep, tail = raw.partition(b"\x00")
-            if sep and any(tail):
-                raise DecodeError(
-                    "Non-zero bytes after NUL in fixed string",
-                    path=path,
-                    expected="zero padding after the terminating NUL",
-                    received=raw,
-                    reason="Non-zero bytes after NUL in fixed string",
-                )
-            return _decode_str(head, encoding, path)
-        if spec.null_terminated is not None:
-            buf = bytearray()
-            while True:
-                byte = reader.read_bytes(1, path)
-                if byte == b"\x00":
-                    break
-                buf.extend(byte)
-            return _decode_str(bytes(buf), encoding, path)
-        if spec.sized is not None:
-            length = values.get(spec.sized.field)
-            if length is None:
-                # The length field was skipped by its When condition:
-                # the field takes the rest of the input.
-                raw = reader.read_to_end(path)
-                return _decode_str(raw, encoding, path)
-            _check_field_length(reader, int(length), path)
-            raw = reader.read_bytes(int(length), path)
-            return _decode_str(raw, encoding, path)
-        raise DecodeError(f"String field {path} needs a length mechanism", path=path)
-    if spec.kind == "list":
-        if spec.terminated is not None:
-            return _decode_terminated_array(spec, reader, byte_order, path)
-        if spec.greedy is not None:
-            return _decode_greedy_array(spec, reader, byte_order, path)
-        if spec.array is not None and spec.array.count_prefix is not None:
-            count = _read_prefix(reader, spec.array.count_prefix, byte_order, path)
-        elif spec.array is not None and isinstance(spec.array.count, int):
-            count = spec.array.count
-        elif spec.array is not None and isinstance(spec.array.count, str):
-            count_val = values.get(spec.array.count)
-            if count_val is None:
-                # The count field was skipped by its When condition,
-                # so there is no count to read: the array takes the
-                # rest of the input, element by element (it is the
-                # last field; the compiler enforces that).
-                return _decode_greedy_array(spec, reader, byte_order, path)
-            count = int(count_val)
-        else:
-            raise DecodeError(f"Array {path} has no count mechanism", path=path)
-        if count < 0:
-            raise DecodeError(
-                f"Negative count {count}",
-                path=path,
-                offset=reader.pos,
-                expected="a non-negative count",
-                received=count,
-                reason="Negative count",
-            )
-        if count > reader.limits.max_collection_size:
-            raise DecodeError(
-                f"Collection size {count} exceeds limit "
-                f"{reader.limits.max_collection_size}",
-                path=path,
-                expected=f"at most {reader.limits.max_collection_size}",
-                received=count,
-                reason="Collection too large",
-            )
-        elem_spec = spec.element_spec
-        if elem_spec is None:
-            raise DecodeError(f"No element spec for {path}", path=path)
-        # A claimed count that cannot possibly fit in the remaining
-        # input fails fast instead of looping (this also bounds
-        # zero-size elements, which consume no input at all). A
-        # streaming reader does not know its total remaining input, so
-        # the check is skipped there; the per-element reads fail at EOF
-        # and max_collection_size still bounds zero-size elements.
-        min_size = _min_element_bytes(elem_spec)
-        total = reader.remaining_total()
-        if total is not None and min_size and count * min_size > total:
-            raise DecodeError(
-                f"Collection {path} of {count} elements does not fit in "
-                f"the remaining input",
-                path=path,
-                expected=f"at least {count * min_size} bytes",
-                available=total,
-                reason="Collection too large for input",
-            )
-        items: list[Any] = []
-        for i in range(count):
-            items.append(_decode_element(elem_spec, reader, byte_order, f"{path}[{i}]"))
-        return items
-    if spec.kind == "model" and spec.nested is not None:
-        return _decode_model(spec, reader, byte_order, path, values)
-    if spec.kind == "enum" and spec.enum_type is not None:
-        underlying = spec.int_spec or IntegerCodec(bits=8, signed=False)
-        raw = reader.read_int(
-            underlying.bits,
-            underlying.signed,
-            effective_byte_order(spec, byte_order),
-            path,
-        )
-        try:
-            return spec.enum_type(raw)
-        except ValueError:
-            on_unknown = spec.enum_field.on_unknown if spec.enum_field else "raise"
-            if on_unknown == "keep":
-                return raw
-            raise DecodeError(
-                f"Unknown enum value {raw} for {spec.enum_type.__name__}",
-                path=path,
-                expected=f"a value of {spec.enum_type.__name__}",
-                received=raw,
-                reason="Unknown enum value",
-            ) from None
-    if spec.kind == "union":
-        if spec.tagged_union is not None:
-            discriminator = values.get(spec.tagged_union.discriminator)
-            variant = spec.tagged_union.variants.get(discriminator)
-            if variant is None:
-                raise DecodeError(
-                    f"No union variant for discriminator {discriminator!r}",
-                    path=path,
-                    reason="Unknown discriminator",
-                )
-            return decode_into(
-                variant, reader, effective_byte_order(spec, byte_order), path
-            )
-        raise DecodeError(
-            f"Unsupported union field {path} (needs TaggedUnion)", path=path
-        )
-    raise DecodeError(f"Unsupported field kind {spec.kind!r} for {path}", path=path)
-
-
-def _decode_storage(
-    storage_spec: FieldSpec,
-    reader: Reader,
-    byte_order: str,
-    path: str,
-    values: dict[str, Any],
-    specs_by_name: dict[str, FieldSpec],
-) -> Any:
-    try:
-        if storage_spec.kind in ("bytes", "str"):
-            return _decode_field(
-                storage_spec, reader, byte_order, path, values, specs_by_name
-            )
-        if storage_spec.kind == "model" and storage_spec.nested is not None:
-            return _decode_model(storage_spec, reader, byte_order, path, values)
-        if storage_spec.int_spec is not None:
-            return reader.read_int(
-                storage_spec.int_spec.bits,
-                storage_spec.int_spec.signed,
-                effective_byte_order(storage_spec, byte_order),
-                path,
-            )
-        if storage_spec.float_spec is not None:
-            return reader.read_float(
-                storage_spec.float_spec.bits,
-                effective_byte_order(storage_spec, byte_order),
-                path,
-            )
-    except BinalError:
-        raise
-    except Exception as exc:
-        raise DecodeError(
-            f"Cannot decode storage value for {path}: {exc}", path=path
-        ) from exc
-    raise DecodeError(f"Unsupported codec storage type for {path}", path=path)
-
-
-def _decode_element(
-    elem_spec: FieldSpec, reader: Reader, byte_order: str, path: str
-) -> Any:
-    if elem_spec.kind == "codec" and elem_spec.codec is not None:
-        codec = (
-            elem_spec.codec
-            if not isinstance(elem_spec.codec, type)
-            else elem_spec.codec()
-        )
-        storage_spec = elem_spec.codec_storage_spec
-        if storage_spec is None:
-            raise DecodeError(f"Codec for {path} has no storage type", path=path)
-        storage_value = _decode_storage(storage_spec, reader, byte_order, path, {}, {})
-        try:
-            return codec.decode(storage_value)
-        except BinalError:
-            raise
-        except Exception as exc:
-            raise DecodeError(
-                f"Codec for {path} failed to decode {storage_value!r}: {exc}",
-                path=path,
-            ) from exc
-    if elem_spec.kind == "model" and elem_spec.nested is not None:
-        return _decode_model(elem_spec, reader, byte_order, path, {})
-    if elem_spec.kind == "enum" and elem_spec.enum_type is not None:
-        underlying = elem_spec.int_spec or IntegerCodec(bits=8, signed=False)
-        raw = reader.read_int(
-            underlying.bits,
-            underlying.signed,
-            effective_byte_order(elem_spec, byte_order),
-            path,
-        )
-        try:
-            return elem_spec.enum_type(raw)
-        except ValueError:
-            on_unknown = (
-                elem_spec.enum_field.on_unknown if elem_spec.enum_field else "raise"
-            )
-            if on_unknown == "keep":
-                return raw
-            raise DecodeError(
-                f"Unknown enum value {raw} for {elem_spec.enum_type.__name__}",
-                path=path,
-                expected=f"a value of {elem_spec.enum_type.__name__}",
-                received=raw,
-                reason="Unknown enum value",
-            ) from None
-    if elem_spec.kind == "varint" and elem_spec.varint_spec is not None:
-        return reader.read_varint(
-            elem_spec.varint_spec.kind,
-            elem_spec.varint_spec.zigzag,
-            bits=elem_spec.varint_spec.bits,
-            path=path,
-        )
-    if elem_spec.int_spec is not None:
-        value = reader.read_int(
-            elem_spec.int_spec.bits,
-            elem_spec.int_spec.signed,
-            effective_byte_order(elem_spec, byte_order),
-            path,
-        )
-        _check_int_range(elem_spec, value, path)
-        return value
-    if elem_spec.float_spec is not None:
-        return reader.read_float(
-            elem_spec.float_spec.bits, effective_byte_order(elem_spec, byte_order), path
-        )
-    if elem_spec.kind == "bool":
-        raw = reader.read_bytes(1, path)
-        if raw[0] not in (0, 1):
-            raise DecodeError(
-                "Invalid boolean byte",
-                path=path,
-                expected="0 or 1",
-                received=raw[0],
-                reason="Invalid boolean byte",
-            )
-        return bool(raw[0])
-    if elem_spec.kind == "bit":
-        width = elem_spec.bits.width if elem_spec.bits else 1
-        raw = reader.read_bits(width, path)
-        if elem_spec.origin is bool:
-            return bool(raw)
-        if (
-            elem_spec.bits is not None
-            and elem_spec.bits.signed
-            and raw & (1 << (width - 1))
-        ):
-            return raw - (1 << width)
-        return raw
-    if elem_spec.kind == "bytes":
-        if elem_spec.prefixed is not None:
-            length = _read_prefix(
-                reader, elem_spec.prefixed.prefix_type, byte_order, path
-            )
-            _check_field_length(reader, length, path)
-            return reader.read_bytes(length, path)
-        if elem_spec.fixed is not None:
-            raw = reader.read_bytes(elem_spec.fixed.length, path)
-            return raw.rstrip(b"\x00")
-        raise DecodeError(f"Unsupported bytes array element for {path}", path=path)
-    if elem_spec.kind == "str":
-        encoding = (
-            (elem_spec.fixed.encoding if elem_spec.fixed else None)
-            or (elem_spec.prefixed.encoding if elem_spec.prefixed else None)
-            or (
-                elem_spec.null_terminated.encoding
-                if elem_spec.null_terminated
-                else None
-            )
-            or "utf-8"
-        )
-        if elem_spec.prefixed is not None:
-            length = _read_prefix(
-                reader, elem_spec.prefixed.prefix_type, byte_order, path
-            )
-            _check_field_length(reader, length, path)
-            raw = reader.read_bytes(length, path)
-            return _decode_str(raw, encoding, path)
-        if elem_spec.fixed is not None:
-            raw = reader.read_bytes(elem_spec.fixed.length, path)
-            head, sep, tail = raw.partition(b"\x00")
-            if sep and any(tail):
-                raise DecodeError(
-                    "Non-zero bytes after NUL in fixed string",
-                    path=path,
-                    expected="zero padding after the terminating NUL",
-                    received=raw,
-                    reason="Non-zero bytes after NUL in fixed string",
-                )
-            return _decode_str(head, encoding, path)
-        if elem_spec.null_terminated is not None:
-            buf = bytearray()
-            while True:
-                byte = reader.read_bytes(1, path)
-                if byte == b"\x00":
-                    break
-                buf.extend(byte)
-            return _decode_str(bytes(buf), encoding, path)
-        raise DecodeError(f"Unsupported str array element for {path}", path=path)
-    raise DecodeError(f"Unsupported array element type for {path}", path=path)
-
-
-def _check_int_range(spec: FieldSpec, value: Any, path: str) -> None:
-    if spec.int_spec is None:
-        return
-    bits = spec.int_spec.bits
-    signed = spec.int_spec.signed
-    lo, hi = (
-        (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
-    )
-    if not (lo <= int(value) <= hi):
-        raise ValidationError(
-            "", path=path, expected=f"integer between {lo} and {hi}", received=value
-        )
-
-
-__all__ = ["decode_into"]
+__all__ = ["decode_into", "decode_value"]

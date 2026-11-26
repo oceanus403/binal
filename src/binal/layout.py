@@ -6,6 +6,15 @@ its path, byte and bit offsets, byte and bit sizes, and -- for nested
 models and lists of models -- the nested layout. Dynamic fields report
 their actual size for this instance, and gaps left by alignment show
 up as the distance between consecutive fields' offsets.
+
+A layout is computed from one real encoding pass (``encode_into``),
+not by simulating the encoder from the schema: the offsets of dynamic
+fields depend on the instance's values (a ``Sized`` length, a list
+count, a conditional field's presence), and re-deriving them would
+duplicate the encoder's framing and length logic in a second place
+that could drift from it. The field *kinds* and the nested structure,
+though, come from the fields' ``BinaryType`` values, not from
+re-reading the bytes.
 """
 
 from __future__ import annotations
@@ -13,6 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+from ._internal.btype import ListType, ModelType, kind_name, unwrap
 from ._internal.buffer import Writer
 from ._internal.spec import FieldSpec
 
@@ -111,17 +121,18 @@ def layout_of(instance: Any) -> ModelLayout:
         path = spec.name
         children: tuple[FieldLayout, ...] = ()
         value = getattr(instance, spec.name, None)
-        if spec.kind == "model" and value is not None:
+        btype = unwrap(spec.btype)
+        if isinstance(btype, ModelType) and value is not None:
             nested = layout_of(value)
             shifted = _shift(nested, byte_start, bit_start, path)
             children = shifted.fields
-        elif spec.kind == "list" and spec.element_spec is not None:
-            children = _list_children(spec, value, byte_start, bit_start, path)
+        elif isinstance(btype, ListType):
+            children = _list_children(btype, value, byte_start, bit_start, path)
         fields.append(
             FieldLayout(
                 name=spec.name,
                 path=path,
-                kind=spec.kind,
+                kind=_layout_kind(spec),
                 byte_offset=byte_start,
                 bit_offset=bit_start,
                 byte_size=byte_end - byte_start,
@@ -134,8 +145,26 @@ def layout_of(instance: Any) -> ModelLayout:
     )
 
 
+def _layout_kind(spec: FieldSpec) -> str:
+    """The kind name a layout reports for a field.
+
+    Role fields keep their old role names (a padding field is
+    ``"padding"``, not ``"bytes"``); every other field reports its
+    binary type's kind.
+    """
+    if spec.padding is not None:
+        return "padding"
+    if spec.checksum is not None:
+        return "checksum"
+    if spec.length_of is not None or spec.count_of is not None:
+        return "derived"
+    if spec.offset is not None:
+        return "offset"
+    return kind_name(spec.btype)
+
+
 def _list_children(
-    spec: FieldSpec,
+    btype: ListType,
     value: Any,
     byte_start: int,
     bit_start: int,
@@ -147,8 +176,8 @@ def _list_children(
     in the list, accumulating sizes. Non-model elements have no
     nested layout, so the list reports no children for them.
     """
-    elem_spec = spec.element_spec
-    if elem_spec is None or elem_spec.kind != "model":
+    elem_btype = unwrap(btype.element)
+    if not isinstance(elem_btype, ModelType):
         return ()
     if not isinstance(value, (list, tuple)):
         return ()

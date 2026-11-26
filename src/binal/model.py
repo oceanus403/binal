@@ -9,6 +9,23 @@ from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, BinaryIO, Self, cast, dataclass_transform
 
+from ._internal.btype import (
+    BinaryType,
+    BitType,
+    BoolType,
+    BytesType,
+    CodecType,
+    ConstrainedType,
+    EnumType,
+    FloatType,
+    IntType,
+    ListType,
+    ModelType,
+    StrType,
+    UnionType,
+    VarIntType,
+    kind_name,
+)
 from ._internal.buffer import Reader, Writer
 from ._internal.compiler import compile_fields
 from ._internal.decoder import decode_into, run_model_validators
@@ -52,71 +69,77 @@ def _validate_value(spec: FieldSpec, value: Any, path: str) -> None:
     ranges are checked for every numeric kind, including bit fields and
     varints.
     """
-    kind = spec.kind
-    if kind == "int" and spec.int_spec is not None:
-        if type(value) is not int:
-            raise ValidationError("", path=path, expected="an integer", received=value)
-        lo, hi = int_range(spec)
-        if not (lo <= value <= hi):
-            raise ValidationError(
-                "", path=path, expected=f"integer between {lo} and {hi}", received=value
-            )
+    _validate_btype_value(spec.btype, value, path)
+
+
+def _validate_btype_value(btype: BinaryType, value: Any, path: str) -> None:
+    """Strictly validate one constructed value against its binary type."""
+    if isinstance(btype, ConstrainedType):
+        _validate_btype_value(btype.inner, value, path)
         return
-    if kind == "varint" and spec.varint_spec is not None:
-        if type(value) is not int:
-            raise ValidationError("", path=path, expected="an integer", received=value)
-        check_varint_range(spec, value, path)
-        return
-    if kind == "float" and spec.float_spec is not None:
-        if type(value) is bool or not isinstance(value, (int, float)):
-            raise ValidationError("", path=path, expected="a float", received=value)
-        check_float_range(spec, value, path)
-        return
-    if kind == "bool":
-        if type(value) is not bool:
-            raise ValidationError("", path=path, expected="a bool", received=value)
-        return
-    if kind == "bit":
-        if spec.origin is bool:
-            if type(value) is not bool:
-                raise ValidationError("", path=path, expected="a bool", received=value)
-        else:
+    match btype:
+        case IntType() as t:
             if type(value) is not int:
                 raise ValidationError(
                     "", path=path, expected="an integer", received=value
                 )
-            check_bit_range(spec, value, path)
-        return
-    if kind == "bytes":
-        if not isinstance(value, (bytes, bytearray)):
-            raise ValidationError("", path=path, expected="bytes", received=value)
-        return
-    if kind == "str":
-        if type(value) is not str:
-            raise ValidationError("", path=path, expected="a str", received=value)
-        return
-    if kind == "list":
-        if not isinstance(value, (list, tuple)):
-            raise ValidationError("", path=path, expected="a list", received=value)
-        if spec.element_spec is not None:
+            lo, hi = int_range(t)
+            if not (lo <= value <= hi):
+                raise ValidationError(
+                    "",
+                    path=path,
+                    expected=f"integer between {lo} and {hi}",
+                    received=value,
+                )
+        case VarIntType() as t:
+            if type(value) is not int:
+                raise ValidationError(
+                    "", path=path, expected="an integer", received=value
+                )
+            check_varint_range(t, value, path)
+        case FloatType() as t:
+            if type(value) is bool or not isinstance(value, (int, float)):
+                raise ValidationError("", path=path, expected="a float", received=value)
+            check_float_range(t, value, path)
+        case BoolType():
+            if type(value) is not bool:
+                raise ValidationError("", path=path, expected="a bool", received=value)
+        case BitType() as t:
+            if t.is_bool:
+                if type(value) is not bool:
+                    raise ValidationError(
+                        "", path=path, expected="a bool", received=value
+                    )
+            else:
+                if type(value) is not int:
+                    raise ValidationError(
+                        "", path=path, expected="an integer", received=value
+                    )
+                check_bit_range(t, value, path)
+        case BytesType():
+            if not isinstance(value, (bytes, bytearray)):
+                raise ValidationError("", path=path, expected="bytes", received=value)
+        case StrType():
+            if type(value) is not str:
+                raise ValidationError("", path=path, expected="a str", received=value)
+        case ListType(element=element):
+            if not isinstance(value, (list, tuple)):
+                raise ValidationError("", path=path, expected="a list", received=value)
             for i, item in enumerate(cast(list[Any], value)):
-                _validate_value(spec.element_spec, item, f"{path}[{i}]")
-        return
-    if kind == "model" and spec.nested is not None:
-        if not isinstance(value, spec.nested):
-            raise ValidationError(
-                "",
-                path=path,
-                expected=f"a {spec.nested.__name__}",
-                received=value,
-            )
-        return
-    if kind == "enum" and spec.enum_type is not None:
-        if isinstance(value, spec.enum_type):
-            return
-        if type(value) is int:
-            if spec.int_spec is not None:
-                lo, hi = int_range(spec)
+                _validate_btype_value(element, item, f"{path}[{i}]")
+        case ModelType(cls=cls):
+            if not isinstance(value, cls):
+                raise ValidationError(
+                    "",
+                    path=path,
+                    expected=f"a {cls.__name__}",
+                    received=value,
+                )
+        case EnumType() as t:
+            if isinstance(value, t.enum_cls):
+                return
+            if type(value) is int:
+                lo, hi = int_range(t.underlying)
                 if not (lo <= value <= hi):
                     raise ValidationError(
                         "",
@@ -124,16 +147,20 @@ def _validate_value(spec: FieldSpec, value: Any, path: str) -> None:
                         expected=f"integer between {lo} and {hi}",
                         received=value,
                     )
+                return
+            raise ValidationError(
+                "",
+                path=path,
+                expected=f"a {t.enum_cls.__name__} member or integer",
+                received=value,
+            )
+        case CodecType():
+            # The codec defines its own value domain; its encode()
+            # validates.
             return
-        raise ValidationError(
-            "",
-            path=path,
-            expected=f"a {spec.enum_type.__name__} member or integer",
-            received=value,
-        )
-    if kind == "codec":
-        # The codec defines its own value domain; its encode() validates.
-        return
+        case UnionType():
+            # A union value is validated by the variant's own checks.
+            return
 
 
 @dataclass_transform(
@@ -229,7 +256,7 @@ class BinaryModel:
                 values[spec.name] = None
             else:
                 # Optional (union with None) defaults to None.
-                if spec.kind == "union":
+                if isinstance(spec.btype, UnionType):
                     values[spec.name] = None
                 else:
                     raise TypeError(f"Missing required field: {spec.name!r}")
@@ -250,7 +277,10 @@ class BinaryModel:
             elif spec.length_of is not None:
                 target = values.get(spec.length_of.field)
                 target_spec = specs_by_name.get(spec.length_of.field)
-                object.__setattr__(self, spec.name, derived_length(target, target_spec))
+                target_btype = target_spec.btype if target_spec is not None else None
+                object.__setattr__(
+                    self, spec.name, derived_length(target, target_btype)
+                )
             elif spec.count_of is not None:
                 target = values.get(spec.count_of.field)
                 object.__setattr__(
@@ -558,9 +588,7 @@ def _type_name(spec: FieldSpec) -> str:
     origin = spec.origin
     if origin is not None and hasattr(origin, "__name__"):
         return str(origin.__name__)
-    if spec.kind:
-        return spec.kind
-    return str(spec.annotation)
+    return kind_name(spec.btype)
 
 
 class BitModel(BinaryModel):

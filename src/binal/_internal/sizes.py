@@ -2,54 +2,18 @@
 
 Pure functions: given a list of :class:`~binal._internal.spec.FieldSpec`
 objects, compute the model's fixed size in bytes (or ``None`` when any
-field is dynamic) and each field's static byte offset and size. The
-compiler uses them while compiling (array counts, nested-model sizes);
+field is dynamic) and each field's static byte offset and size. Sizes
+come from the one size function, :func:`btype.fixed_bits`, over the
+field's :class:`~binal._internal.btype.BinaryType`. The compiler uses
+them while compiling (array counts, nested-model sizes);
 :meth:`BinaryModel.fixed_size` and :meth:`BinaryModel.schema` expose
 them to users.
 """
 
 from __future__ import annotations
 
+from .btype import BitType, fixed_bits, unwrap
 from .spec import FieldSpec
-
-
-def field_fixed_bits(spec: FieldSpec) -> int | None:
-    """Fixed size of a field in bits, or None if it is dynamic."""
-    if spec.kind == "bit":
-        return spec.bits.width if spec.bits else 1
-    if spec.kind == "int" and spec.int_spec is not None:
-        return spec.int_spec.bits
-    if spec.kind == "varint":
-        return None
-    if spec.kind == "float" and spec.float_spec is not None:
-        return spec.float_spec.bits
-    if spec.kind == "bool":
-        return 8
-    if spec.kind in ("bytes", "str"):
-        if spec.fixed is not None:
-            return spec.fixed.length * 8
-        return None
-    if spec.kind == "list":
-        if spec.array is not None and isinstance(spec.array.count, int):
-            if spec.element_spec is None:
-                return None
-            elem_bits = field_fixed_bits(spec.element_spec)
-            if elem_bits is None:
-                return None
-            return spec.array.count * elem_bits
-        return None
-    if spec.kind == "model" and spec.nested is not None:
-        nested_size = spec.nested.fixed_size()
-        return None if nested_size is None else nested_size * 8
-    if spec.kind == "enum" and spec.int_spec is not None:
-        return spec.int_spec.bits
-    if spec.kind == "codec" and spec.codec_storage_spec is not None:
-        return field_fixed_bits(spec.codec_storage_spec)
-    if spec.kind == "padding" and spec.padding is not None:
-        return spec.padding.length * 8
-    if spec.fixed_size is not None:
-        return spec.fixed_size * 8
-    return None
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -69,10 +33,10 @@ def compute_fixed_size(specs: list[FieldSpec]) -> int | None:
         if spec.align is not None:
             pos_bits = _round_up(pos_bits, 8)
             pos_bits = _round_up(pos_bits, spec.align.alignment * 8)
-        size_bits = field_fixed_bits(spec)
+        size_bits = fixed_bits(spec.btype)
         if size_bits is None:
             return None
-        if spec.kind != "bit":
+        if not isinstance(unwrap(spec.btype), BitType):
             pos_bits = _round_up(pos_bits, 8)
         pos_bits += size_bits
     return (pos_bits + 7) // 8
@@ -98,16 +62,16 @@ def compute_field_layout(
         if spec.align is not None:
             pos_bits = _round_up(pos_bits, 8)
             pos_bits = _round_up(pos_bits, spec.align.alignment * 8)
-        if spec.kind == "bit":
+        if isinstance(unwrap(spec.btype), BitType):
             offset = pos_bits // 8
         else:
             offset = (pos_bits + 7) // 8
         layout.append((offset, _field_size_bytes(spec)))
-        size_bits = field_fixed_bits(spec)
+        size_bits = fixed_bits(spec.btype)
         if size_bits is None:
             dynamic = True
             continue
-        if spec.kind != "bit":
+        if not isinstance(unwrap(spec.btype), BitType):
             pos_bits = _round_up(pos_bits, 8)
         pos_bits += size_bits
     return layout
@@ -115,12 +79,12 @@ def compute_field_layout(
 
 def _field_size_bytes(spec: FieldSpec) -> int | None:
     """Fixed size of a field in whole bytes, or None if not byte-sized."""
-    if spec.kind == "bit":
+    if isinstance(unwrap(spec.btype), BitType):
         return None
-    bits = field_fixed_bits(spec)
+    bits = fixed_bits(spec.btype)
     if bits is None or bits % 8 != 0:
         return None
     return bits // 8
 
 
-__all__ = ["compute_field_layout", "compute_fixed_size", "field_fixed_bits"]
+__all__ = ["compute_field_layout", "compute_fixed_size"]

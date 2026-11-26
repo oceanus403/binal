@@ -3,6 +3,11 @@
 Encoding is pure: it never mutates the instance. Derived values (lengths,
 counts, checksums) are computed into a local map, so an instance compares
 equal before and after encoding and a failed encode leaves it untouched.
+
+There is one encoding function, :func:`encode_value`: it dispatches on
+the field's :class:`~binal._internal.btype.BinaryType` (``match btype:``)
+and is used for fields, list elements, and codec storages alike -- the
+old field/element/storage tables were three copies of the same dispatch.
 """
 
 from __future__ import annotations
@@ -10,44 +15,72 @@ from __future__ import annotations
 import math
 from typing import Any, Literal, cast
 
-from ..errors import BinalError, EncodeError, ValidationError
+from ..errors import EncodeError, ValidationError
 from ..types import IntegerCodec
+from .btype import (
+    BinaryType,
+    BitType,
+    BoolType,
+    BytesType,
+    CodecType,
+    ConstrainedType,
+    CountFixed,
+    CountGreedy,
+    CountPrefix,
+    CountRef,
+    CountTerminated,
+    EnumType,
+    FixedFrame,
+    FloatType,
+    IntType,
+    ListType,
+    ModelType,
+    NullTerminatedFrame,
+    PrefixedFrame,
+    SizedFrame,
+    StrType,
+    UnionType,
+    VarIntType,
+    unwrap,
+)
 from .buffer import Writer
-from .compiler import effective_byte_order, prefix_spec
+from .compiler import prefix_spec
 from .spec import FieldSpec
+
+
+def _check_one_constraint(constraint: Any, value: Any, path: str) -> None:
+    try:
+        ok = constraint.check(value)
+    except Exception as exc:
+        # A buggy validator is a validation failure, with the original
+        # error chained so the bug is not hidden.
+        raise ValidationError(
+            "",
+            path=path,
+            expected=constraint.describe(),
+            received=value,
+        ) from exc
+    if not ok:
+        raise ValidationError(
+            "",
+            path=path,
+            expected=constraint.describe(),
+            received=value,
+        )
 
 
 def check_constraints(spec: FieldSpec, value: Any, path: str) -> None:
     for constraint in spec.constraints:
-        try:
-            ok = constraint.check(value)
-        except Exception as exc:
-            # A buggy validator is a validation failure, with the original
-            # error chained so the bug is not hidden.
-            raise ValidationError(
-                "",
-                path=path,
-                expected=constraint.describe(),
-                received=value,
-            ) from exc
-        if not ok:
-            raise ValidationError(
-                "",
-                path=path,
-                expected=constraint.describe(),
-                received=value,
-            )
+        _check_one_constraint(constraint, value, path)
 
 
-def int_range(spec: FieldSpec) -> tuple[int, int]:
-    bits = spec.int_spec.bits if spec.int_spec else 8  # type: ignore[union-attr]
-    signed = spec.int_spec.signed if spec.int_spec else False  # type: ignore[union-attr]
-    if signed:
-        return -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-    return 0, (1 << bits) - 1
+def int_range(btype: IntType) -> tuple[int, int]:
+    if btype.signed:
+        return -(1 << (btype.bits - 1)), (1 << (btype.bits - 1)) - 1
+    return 0, (1 << btype.bits) - 1
 
 
-def _range_error(spec: FieldSpec, value: Any, path: str, lo: int, hi: int) -> None:
+def _range_error(value: Any, path: str, lo: int, hi: int) -> None:
     raise ValidationError(
         "",
         path=path,
@@ -56,36 +89,27 @@ def _range_error(spec: FieldSpec, value: Any, path: str, lo: int, hi: int) -> No
     )
 
 
-def check_int_range(spec: FieldSpec, value: Any, path: str) -> None:
-    if spec.int_spec is None:
-        return
-    lo, hi = int_range(spec)
+def check_int_range(btype: IntType, value: Any, path: str) -> None:
+    lo, hi = int_range(btype)
     if not (lo <= value <= hi):
-        _range_error(spec, value, path, lo, hi)
+        _range_error(value, path, lo, hi)
 
 
-def check_bit_range(spec: FieldSpec, value: Any, path: str) -> None:
-    width = spec.bits.width if spec.bits else 1
-    signed = spec.bits.signed if spec.bits else False
-    if signed:
-        lo, hi = -(1 << (width - 1)), (1 << (width - 1)) - 1
+def check_bit_range(btype: BitType, value: Any, path: str) -> None:
+    if btype.signed:
+        lo, hi = -(1 << (btype.width - 1)), (1 << (btype.width - 1)) - 1
     else:
-        lo, hi = 0, (1 << width) - 1
+        lo, hi = 0, (1 << btype.width) - 1
     if not (lo <= value <= hi):
-        _range_error(spec, value, path, lo, hi)
+        _range_error(value, path, lo, hi)
 
 
-def check_varint_range(spec: FieldSpec, value: Any, path: str) -> None:
-    if spec.varint_spec is None:
-        return
-    bits = spec.varint_spec.bits
-    if spec.varint_spec.zigzag and bits is not None:
-        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+def check_varint_range(btype: VarIntType, value: Any, path: str) -> None:
+    if btype.zigzag and btype.bits is not None:
+        lo, hi = -(1 << (btype.bits - 1)), (1 << (btype.bits - 1)) - 1
         if not (lo <= value <= hi):
-            _range_error(spec, value, path, lo, hi)
-    elif (
-        spec.varint_spec.kind == "uleb128" and not spec.varint_spec.zigzag and value < 0
-    ):
+            _range_error(value, path, lo, hi)
+    elif btype.kind == "uleb128" and not btype.zigzag and value < 0:
         # Plain ULEB128 is unsigned and arbitrary precision: any
         # non-negative integer is valid, negatives are not.
         raise ValidationError(
@@ -100,10 +124,8 @@ def check_varint_range(spec: FieldSpec, value: Any, path: str) -> None:
 _FLOAT_MAX = {16: 65504.0, 32: 3.4028234663852886e38}
 
 
-def check_float_range(spec: FieldSpec, value: Any, path: str) -> None:
-    if spec.float_spec is None:
-        return
-    bits = spec.float_spec.bits
+def check_float_range(btype: FloatType, value: Any, path: str) -> None:
+    bits = btype.bits
     if bits == 64:
         return
     try:
@@ -128,18 +150,15 @@ def _wrong_type(path: str, expected: str, value: Any) -> ValidationError:
     return ValidationError("", path=path, expected=expected, received=value)
 
 
-def derived_length(target_value: Any, target_spec: FieldSpec | None) -> int:
+def derived_length(target_value: Any, target_btype: BinaryType | None) -> int:
     if isinstance(target_value, (bytes, bytearray)):
         return len(target_value)
     if isinstance(target_value, str):
         encoding = "utf-8"
-        if target_spec is not None:
-            if target_spec.fixed is not None and target_spec.fixed.encoding:
-                encoding = target_spec.fixed.encoding
-            elif target_spec.prefixed is not None and target_spec.prefixed.encoding:
-                encoding = target_spec.prefixed.encoding
-            elif target_spec.null_terminated is not None:
-                encoding = target_spec.null_terminated.encoding
+        if target_btype is not None:
+            unwrapped = unwrap(target_btype)
+            if isinstance(unwrapped, StrType):
+                encoding = unwrapped.encoding
         return len(target_value.encode(encoding))
     if isinstance(target_value, (list, tuple)):
         return len(cast(Any, target_value))
@@ -180,242 +199,291 @@ def _write_prefix(
     writer.write_varint(length, codec.kind, codec.zigzag, bits=codec.bits)
 
 
-def _encode_storage(
-    value: Any,
-    storage_spec: FieldSpec,
-    writer: Writer,
-    byte_order: str,
-    path: str,
-    offsets: dict[str, tuple[int, int]],
-    specs_by_name: dict[str, FieldSpec],
-    values: dict[str, Any],
-) -> None:
-    """Encode a storage value (for codecs) using a storage spec."""
-    try:
-        if storage_spec.kind in ("bytes", "str"):
-            _encode_field(
-                storage_spec,
-                value,
-                writer,
-                byte_order,
-                path,
-                offsets,
-                specs_by_name,
-                values,
-            )
-            return
-        if storage_spec.kind == "model" and storage_spec.nested is not None:
-            if not isinstance(value, storage_spec.nested):
-                raise _wrong_type(path, storage_spec.nested.__name__, value)
-            _encode_model(storage_spec, value, writer, byte_order, path, {})
-            return
-        if storage_spec.int_spec is not None:
-            if type(value) is not int:
-                raise _wrong_type(path, "an integer", value)
-            check_int_range(storage_spec, value, path)
-            writer.write_int(
-                value,
-                storage_spec.int_spec.bits,
-                storage_spec.int_spec.signed,
-                effective_byte_order(storage_spec, byte_order),
-            )
-            return
-        if storage_spec.float_spec is not None:
-            if type(value) is bool or not isinstance(value, (int, float)):
-                raise _wrong_type(path, "a float", value)
-            check_float_range(storage_spec, value, path)
-            writer.write_float(
-                float(value),
-                storage_spec.float_spec.bits,
-                effective_byte_order(storage_spec, byte_order),
-            )
-            return
-    except BinalError:
-        raise
-    except Exception as exc:
-        raise EncodeError(
-            f"Cannot encode storage value for {path}: {exc}", path=path
-        ) from exc
-    raise EncodeError(f"Unsupported codec storage type for {path}", path=path)
-
-
-def _encode_element(
-    value: Any,
-    elem_spec: FieldSpec,
-    writer: Writer,
-    byte_order: str,
-    path: str,
-) -> None:
-    if value is None:
-        raise EncodeError(f"List element {path} is None", path=path)
-    check_constraints(elem_spec, value, path)
-    if elem_spec.kind == "codec" and elem_spec.codec is not None:
-        codec = (
-            elem_spec.codec
-            if not isinstance(elem_spec.codec, type)
-            else elem_spec.codec()
-        )
-        try:
-            storage_value = codec.encode(value)
-        except Exception as exc:
-            raise EncodeError(
-                f"Codec for {path} failed to encode {value!r}: {exc}", path=path
-            ) from exc
-        storage_spec = elem_spec.codec_storage_spec
-        if storage_spec is None:
-            raise EncodeError(f"Codec for {path} has no storage type", path=path)
-        _encode_storage(
-            storage_value, storage_spec, writer, byte_order, path, {}, {}, {}
-        )
-        return
-    if elem_spec.kind == "model" and elem_spec.nested is not None:
-        if not isinstance(value, elem_spec.nested):
-            raise _wrong_type(path, elem_spec.nested.__name__, value)
-        _encode_model(elem_spec, value, writer, byte_order, path, {})
-        return
-    if elem_spec.kind == "enum" and elem_spec.enum_type is not None:
-        raw = _enum_raw(elem_spec, value, path)
-        underlying = elem_spec.int_spec or IntegerCodec(bits=8, signed=False)
-        check_int_range(elem_spec, raw, path)
-        writer.write_int(
-            raw,
-            underlying.bits,
-            underlying.signed,
-            effective_byte_order(elem_spec, byte_order),
-        )
-        return
-    if elem_spec.kind == "varint" and elem_spec.varint_spec is not None:
-        if type(value) is not int:
-            raise _wrong_type(path, "an integer", value)
-        check_varint_range(elem_spec, value, path)
-        writer.write_varint(
-            value,
-            elem_spec.varint_spec.kind,
-            elem_spec.varint_spec.zigzag,
-            bits=elem_spec.varint_spec.bits,
-        )
-        return
-    if elem_spec.int_spec is not None:
-        if type(value) is not int:
-            raise _wrong_type(path, "an integer", value)
-        check_int_range(elem_spec, value, path)
-        writer.write_int(
-            value,
-            elem_spec.int_spec.bits,
-            elem_spec.int_spec.signed,
-            effective_byte_order(elem_spec, byte_order),
-        )
-        return
-    if elem_spec.float_spec is not None:
-        if type(value) is bool or not isinstance(value, (int, float)):
-            raise _wrong_type(path, "a float", value)
-        check_float_range(elem_spec, value, path)
-        writer.write_float(
-            float(value),
-            elem_spec.float_spec.bits,
-            effective_byte_order(elem_spec, byte_order),
-        )
-        return
-    if elem_spec.kind == "bool":
-        if type(value) is not bool:
-            raise _wrong_type(path, "a bool", value)
-        writer.write_bytes(b"\x01" if value else b"\x00")
-        return
-    if elem_spec.kind == "bit":
-        width = elem_spec.bits.width if elem_spec.bits else 1
-        if elem_spec.origin is bool:
-            if type(value) is not bool:
-                raise _wrong_type(path, "a bool", value)
-            writer.write_bits(1 if value else 0, width)
-        else:
-            if type(value) is not int:
-                raise _wrong_type(path, "an integer", value)
-            check_bit_range(elem_spec, value, path)
-            writer.write_bits(value, width)
-        return
-    if elem_spec.kind == "bytes":
-        if not isinstance(value, (bytes, bytearray)):
-            raise _wrong_type(path, "bytes", value)
-        raw = bytes(value)
-        if elem_spec.prefixed is not None:
-            _write_prefix(
-                writer, elem_spec.prefixed.prefix_type, len(raw), byte_order, path
-            )
-            writer.write_bytes(raw)
-        elif elem_spec.fixed is not None:
-            if len(raw) > elem_spec.fixed.length:
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected=f"length at most {elem_spec.fixed.length}",
-                    received=len(raw),
-                )
-            writer.write_bytes(raw + b"\x00" * (elem_spec.fixed.length - len(raw)))
-        else:
-            raise EncodeError(f"Unsupported bytes array element for {path}", path=path)
-        return
-    if elem_spec.kind == "str":
-        if type(value) is not str:
-            raise _wrong_type(path, "a str", value)
-        encoding = (
-            (elem_spec.fixed.encoding if elem_spec.fixed else None)
-            or (elem_spec.prefixed.encoding if elem_spec.prefixed else None)
-            or (
-                elem_spec.null_terminated.encoding
-                if elem_spec.null_terminated
-                else None
-            )
-            or "utf-8"
-        )
-        try:
-            raw = value.encode(encoding)
-        except (UnicodeError, LookupError) as exc:
-            raise EncodeError(
-                f"Cannot encode string for {path} with {encoding}: {exc}", path=path
-            ) from exc
-        if elem_spec.prefixed is not None:
-            _write_prefix(
-                writer, elem_spec.prefixed.prefix_type, len(raw), byte_order, path
-            )
-            writer.write_bytes(raw)
-        elif elem_spec.fixed is not None:
-            if len(raw) > elem_spec.fixed.length:
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected=f"length at most {elem_spec.fixed.length}",
-                    received=len(raw),
-                )
-            writer.write_bytes(raw + b"\x00" * (elem_spec.fixed.length - len(raw)))
-        elif elem_spec.null_terminated is not None:
-            if b"\x00" in raw:
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected="a string without NUL bytes",
-                    received=value,
-                )
-            writer.write_bytes(raw + b"\x00")
-        else:
-            raise EncodeError(f"Unsupported str array element for {path}", path=path)
-        return
-    raise EncodeError(f"Unsupported array element type for {path}", path=path)
-
-
-def _enum_raw(spec: FieldSpec, value: Any, path: str) -> int:
+def _enum_raw(btype: EnumType, value: Any, path: str) -> int:
     """Resolve an enum field value to its underlying integer.
 
     Members of the declared enum are accepted, as are raw integers in
     range -- decode with ``on_unknown="keep"`` produces raw ints, and
     those must round-trip. Members of a different enum are rejected.
     """
-    enum_type = spec.enum_type
-    assert enum_type is not None
-    if isinstance(value, enum_type):
+    if isinstance(value, btype.enum_cls):
         return int(value.value)
     if type(value) is int:
         return value
-    raise _wrong_type(path, f"a {enum_type.__name__} member or integer", value)
+    raise _wrong_type(path, f"a {btype.enum_cls.__name__} member or integer", value)
+
+
+def _encode_model_value(
+    btype: ModelType,
+    value: Any,
+    writer: Writer,
+    byte_order: str,
+    path: str,
+    values: dict[str, Any],
+) -> None:
+    """Encode a nested model value, honoring a Prefixed/Sized/Fixed frame.
+
+    A bounded model is encoded to a temporary writer first, so its
+    length is known before the frame is written; an unframed model
+    encodes directly into the writer.
+    """
+    if not isinstance(value, btype.cls):
+        raise _wrong_type(path, btype.cls.__name__, value)
+    order = btype.byte_order or byte_order
+    if btype.frame is None:
+        encode_into(value, writer, order, path, {})
+        return
+    sub_writer = Writer(bit_order=writer.bit_order, limits=writer.limits)
+    sub_writer.depth = writer.depth
+    encode_into(value, sub_writer, order, path, {})
+    raw = bytes(sub_writer.data)
+    match btype.frame:
+        case PrefixedFrame(prefix=prefix):
+            _write_prefix(writer, prefix, len(raw), byte_order, path)
+            writer.write_bytes(raw)
+        case FixedFrame(length=length):
+            if len(raw) != length:
+                raise ValidationError(
+                    "",
+                    path=path,
+                    expected=f"length {length}",
+                    received=len(raw),
+                )
+            writer.write_bytes(raw)
+        case SizedFrame(field=field_name):
+            expected_len = values.get(field_name)
+            if expected_len is not None and len(raw) != expected_len:
+                raise ValidationError(
+                    "",
+                    path=path,
+                    expected=f"length {expected_len}",
+                    received=len(raw),
+                )
+            writer.write_bytes(raw)
+        case NullTerminatedFrame():
+            # Unreachable: the compiler rejects NullTerminated on models.
+            raise EncodeError(f"Unsupported model frame for {path}", path=path)
+
+
+def encode_value(
+    btype: BinaryType,
+    value: Any,
+    writer: Writer,
+    byte_order: str,
+    path: str,
+    values: dict[str, Any],
+) -> None:
+    """Encode one value of the given binary type.
+
+    The single encoding dispatch, used for fields, list elements, and
+    codec storages alike. ``values`` is the enclosing model's decoded
+    (or constructed) field values, which ``Sized`` frames, list counts,
+    and union discriminators resolve against -- elements and storages
+    receive the same map as fields, so a ``Sized`` storage inside a
+    list element resolves exactly like a ``Sized`` field.
+    """
+    if value is None:
+        # A present field with no value is an error, not an omission.
+        # (Conditional-absent fields never reach this function: the
+        # encoder skips them before encode_value is called.)
+        raise EncodeError(f"Field {path} is None", path=path)
+    if isinstance(btype, ConstrainedType):
+        for constraint in btype.constraints:
+            _check_one_constraint(constraint, value, path)
+        encode_value(btype.inner, value, writer, byte_order, path, values)
+        return
+    match btype:
+        case CodecType(codec=codec, storage=storage):
+            codec_obj = codec if not isinstance(codec, type) else codec()
+            try:
+                storage_value = codec_obj.encode(value)
+            except Exception as exc:
+                raise EncodeError(
+                    f"Codec for {path} failed to encode {value!r}: {exc}",
+                    path=path,
+                ) from exc
+            encode_value(storage, storage_value, writer, byte_order, path, values)
+        case IntType() as t:
+            if type(value) is not int:
+                raise _wrong_type(path, "an integer", value)
+            check_int_range(t, value, path)
+            writer.write_int(value, t.bits, t.signed, t.byte_order or byte_order)
+        case VarIntType() as t:
+            if type(value) is not int:
+                raise _wrong_type(path, "an integer", value)
+            check_varint_range(t, value, path)
+            try:
+                writer.write_varint(value, t.kind, t.zigzag, bits=t.bits)
+            except ValueError as exc:
+                raise EncodeError(str(exc), path=path) from exc
+        case FloatType() as t:
+            if type(value) is bool or not isinstance(value, (int, float)):
+                raise _wrong_type(path, "a float", value)
+            check_float_range(t, value, path)
+            try:
+                writer.write_float(float(value), t.bits, t.byte_order or byte_order)
+            except ValueError as exc:
+                raise EncodeError(str(exc), path=path) from exc
+        case BoolType():
+            if type(value) is not bool:
+                raise _wrong_type(path, "a bool", value)
+            writer.write_bytes(b"\x01" if value else b"\x00")
+        case BitType() as t:
+            if t.is_bool:
+                if type(value) is not bool:
+                    raise _wrong_type(path, "a bool", value)
+                writer.write_bits(1 if value else 0, t.width)
+            else:
+                if type(value) is not int:
+                    raise _wrong_type(path, "an integer", value)
+                check_bit_range(t, value, path)
+                writer.write_bits(value, t.width)
+        case BytesType(frame=frame):
+            if not isinstance(value, (bytes, bytearray)):
+                raise _wrong_type(path, "bytes", value)
+            raw = bytes(value)
+            match frame:
+                case PrefixedFrame(prefix=prefix):
+                    _write_prefix(writer, prefix, len(raw), byte_order, path)
+                    writer.write_bytes(raw)
+                case FixedFrame(length=length):
+                    if len(raw) > length:
+                        raise ValidationError(
+                            "",
+                            path=path,
+                            expected=f"length at most {length}",
+                            received=len(raw),
+                        )
+                    writer.write_bytes(raw + b"\x00" * (length - len(raw)))
+                case SizedFrame(field=field_name):
+                    expected_len = values.get(field_name)
+                    if expected_len is not None and len(raw) != expected_len:
+                        raise ValidationError(
+                            "",
+                            path=path,
+                            expected=f"length {expected_len}",
+                            received=len(raw),
+                        )
+                    writer.write_bytes(raw)
+                case None:
+                    writer.write_bytes(raw)
+                case NullTerminatedFrame():
+                    # Unreachable: the compiler rejects NullTerminated
+                    # on bytes.
+                    raise EncodeError(f"Unsupported bytes frame for {path}", path=path)
+        case StrType(frame=frame, encoding=encoding):
+            if type(value) is not str:
+                raise _wrong_type(path, "a str", value)
+            try:
+                raw = value.encode(encoding)
+            except (UnicodeError, LookupError) as exc:
+                raise EncodeError(
+                    f"Cannot encode string for {path} with {encoding}: {exc}",
+                    path=path,
+                ) from exc
+            match frame:
+                case PrefixedFrame(prefix=prefix):
+                    _write_prefix(writer, prefix, len(raw), byte_order, path)
+                    writer.write_bytes(raw)
+                case FixedFrame(length=length):
+                    if len(raw) > length:
+                        raise ValidationError(
+                            "",
+                            path=path,
+                            expected=f"length at most {length}",
+                            received=len(raw),
+                        )
+                    writer.write_bytes(raw + b"\x00" * (length - len(raw)))
+                case NullTerminatedFrame():
+                    if b"\x00" in raw:
+                        raise ValidationError(
+                            "",
+                            path=path,
+                            expected="a string without NUL bytes",
+                            received=value,
+                        )
+                    writer.write_bytes(raw + b"\x00")
+                case SizedFrame(field=field_name):
+                    expected_len = values.get(field_name)
+                    if expected_len is not None and len(raw) != expected_len:
+                        raise ValidationError(
+                            "",
+                            path=path,
+                            expected=f"length {expected_len}",
+                            received=len(raw),
+                        )
+                    writer.write_bytes(raw)
+                case None:
+                    raise EncodeError(
+                        f"String field {path} needs a length mechanism",
+                        path=path,
+                    )
+        case ListType(element=element, count=count):
+            if not isinstance(value, (list, tuple)):
+                raise _wrong_type(path, "a list", value)
+            items: list[Any] = list(cast(Any, value))
+            match count:
+                case CountTerminated(sentinel=sentinel):
+                    # A value sentinel is appended when the list does not
+                    # already end with it; a predicate sentinel cannot be
+                    # synthesized, so the list must already end with one.
+                    if not callable(sentinel) and (not items or items[-1] != sentinel):
+                        items.append(sentinel)
+                case CountPrefix(prefix=prefix):
+                    _write_prefix(writer, prefix, len(items), byte_order, path)
+                case CountFixed(n=n):
+                    if len(items) != n:
+                        raise ValidationError(
+                            "",
+                            path=path,
+                            expected=f"length {n}",
+                            received=len(items),
+                        )
+                case CountRef(field=field_name):
+                    expected = values.get(field_name)
+                    if expected is not None and len(items) != expected:
+                        raise ValidationError(
+                            "",
+                            path=path,
+                            expected=f"length {expected}",
+                            received=len(items),
+                        )
+                case CountGreedy():
+                    pass
+            for i, item in enumerate(items):
+                if item is None:
+                    raise EncodeError(
+                        f"List element {path}[{i}] is None",
+                        path=f"{path}[{i}]",
+                    )
+                encode_value(element, item, writer, byte_order, f"{path}[{i}]", values)
+        case ModelType() as t:
+            _encode_model_value(t, value, writer, byte_order, path, values)
+        case EnumType() as t:
+            raw = _enum_raw(t, value, path)
+            check_int_range(t.underlying, raw, path)
+            writer.write_int(
+                raw,
+                t.underlying.bits,
+                t.underlying.signed,
+                t.underlying.byte_order or byte_order,
+            )
+        case UnionType() as t:
+            discriminator = values.get(t.tagged_union.discriminator)
+            variant = t.tagged_union.variants.get(discriminator)
+            if variant is None:
+                raise EncodeError(
+                    f"No union variant for discriminator {discriminator!r}",
+                    path=path,
+                )
+            if not isinstance(value, variant):
+                raise EncodeError(
+                    f"Union value for {path} is a {type(value).__name__}, "
+                    f"not the {variant.__name__} selected by discriminator "
+                    f"{discriminator!r}",
+                    path=path,
+                )
+            encode_into(value, writer, byte_order, path, {})
 
 
 def encode_into(
@@ -491,8 +559,9 @@ def _encode_into_inner(
         if spec.offset is not None:
             # The target's position is not known until it is encoded,
             # so write a placeholder and patch it after the loop.
-            assert spec.int_spec is not None
-            size = spec.fixed_size or (spec.int_spec.bits // 8)
+            btype = unwrap(spec.btype)
+            assert isinstance(btype, IntType)
+            size = spec.fixed_size or (btype.bits // 8)
             placeholder_pos = writer.tell()
             writer.write_bytes(b"\x00" * size)
             _record(spec.name, start, bit_start)
@@ -504,17 +573,20 @@ def _encode_into_inner(
             )  # type: ignore[union-attr]
             target_spec = specs_by_name.get(target_name)
             target_value = values.get(target_name)
-            derived = derived_length(target_value, target_spec)
+            derived = derived_length(
+                target_value, target_spec.btype if target_spec is not None else None
+            )
             # Derived values live in the local map only; the instance is
             # never mutated by encoding.
             values[spec.name] = derived
-            if spec.int_spec is not None:
-                check_int_range(spec, derived, field_path)
+            btype = unwrap(spec.btype)
+            if isinstance(btype, IntType):
+                check_int_range(btype, derived, field_path)
                 writer.write_int(
                     derived,
-                    spec.int_spec.bits,
-                    spec.int_spec.signed,
-                    effective_byte_order(spec, byte_order),
+                    btype.bits,
+                    btype.signed,
+                    btype.byte_order or byte_order,
                 )
             else:
                 raise EncodeError(
@@ -529,16 +601,10 @@ def _encode_into_inner(
             # A constant field always writes its constant, whatever the
             # instance holds.
             value = spec.const.value
-        _encode_field(
-            spec,
-            value,
-            writer,
-            byte_order,
-            field_path,
-            offsets,
-            specs_by_name,
-            values,
-        )
+        if value is None:
+            raise EncodeError(f"Field {field_path} is None", path=field_path)
+        check_constraints(spec, value, field_path)
+        encode_value(spec.btype, value, writer, byte_order, field_path, values)
         _record(spec.name, start, bit_start)
 
     # Patch offsets now that every target field is encoded. Offsets are
@@ -549,15 +615,16 @@ def _encode_into_inner(
     data = writer.data
     for spec, pos, size in offset_placeholders:
         assert spec.offset is not None
-        assert spec.int_spec is not None
+        btype = unwrap(spec.btype)
+        assert isinstance(btype, IntType)
         target_start, _ = offsets[spec.offset.target]
         if spec.offset.base == "self":
             own_start, _ = offsets[spec.name]
             value = target_start - own_start
         else:
             value = target_start
-        check_int_range(spec, value, spec.name)
-        order = effective_byte_order(spec, byte_order)
+        check_int_range(btype, value, spec.name)
+        order = btype.byte_order or byte_order
         data[pos : pos + size] = int(value).to_bytes(
             size, cast(Literal["big", "little"], order), signed=False
         )
@@ -574,7 +641,9 @@ def _encode_into_inner(
             data[s:e] for name in spec.checksum.fields for (s, e) in [offsets[name]]
         )
         digest = spec.checksum.algorithm(parts)
-        order = effective_byte_order(spec, byte_order)
+        btype = unwrap(spec.btype)
+        assert isinstance(btype, IntType)
+        order = btype.byte_order or byte_order
         digest_bytes = int(digest).to_bytes(
             size, cast(Literal["big", "little"], order), signed=False
         )
@@ -583,296 +652,4 @@ def _encode_into_inner(
     return offsets
 
 
-def _encode_model(
-    spec: FieldSpec,
-    value: Any,
-    writer: Writer,
-    byte_order: str,
-    path: str,
-    values: dict[str, Any],
-) -> None:
-    """Encode a nested model field, honoring a Prefixed/Sized/Fixed frame.
-
-    A bounded model is encoded to a temporary writer first, so its
-    length is known before the frame is written; an unframed model
-    encodes directly into the writer.
-    """
-    if spec.prefixed is None and spec.sized is None and spec.fixed is None:
-        encode_into(value, writer, effective_byte_order(spec, byte_order), path, {})
-        return
-    sub_writer = Writer(bit_order=writer.bit_order, limits=writer.limits)
-    sub_writer.depth = writer.depth
-    encode_into(value, sub_writer, effective_byte_order(spec, byte_order), path, {})
-    raw = bytes(sub_writer.data)
-    if spec.prefixed is not None:
-        _write_prefix(writer, spec.prefixed.prefix_type, len(raw), byte_order, path)
-        writer.write_bytes(raw)
-    elif spec.fixed is not None:
-        if len(raw) != spec.fixed.length:
-            raise ValidationError(
-                "",
-                path=path,
-                expected=f"length {spec.fixed.length}",
-                received=len(raw),
-            )
-        writer.write_bytes(raw)
-    else:  # Sized
-        expected_len = values.get(spec.sized.field)  # type: ignore[union-attr]
-        if expected_len is not None and len(raw) != expected_len:
-            raise ValidationError(
-                "",
-                path=path,
-                expected=f"length {expected_len}",
-                received=len(raw),
-            )
-        writer.write_bytes(raw)
-
-
-def _encode_field(
-    spec: FieldSpec,
-    value: Any,
-    writer: Writer,
-    byte_order: str,
-    path: str,
-    offsets: dict[str, tuple[int, int]],
-    specs_by_name: dict[str, FieldSpec],
-    values: dict[str, Any],
-) -> None:
-    if value is None:
-        # A present field with no value is an error, not an omission.
-        # (Conditional-absent fields never reach this function: the
-        # encoder skips them before _encode_field is called.)
-        raise EncodeError(f"Field {path} is None", path=path)
-    check_constraints(spec, value, path)
-
-    # Custom codec.
-    if spec.codec is not None:
-        codec = spec.codec if not isinstance(spec.codec, type) else spec.codec()
-        try:
-            storage_value = codec.encode(value)
-        except Exception as exc:
-            raise EncodeError(
-                f"Codec for {path} failed to encode {value!r}: {exc}", path=path
-            ) from exc
-        storage_spec = spec.codec_storage_spec
-        if storage_spec is None:
-            raise EncodeError(f"Codec for {path} has no storage type", path=path)
-        _encode_storage(
-            storage_value,
-            storage_spec,
-            writer,
-            byte_order,
-            path,
-            offsets,
-            specs_by_name,
-            values,
-        )
-        return
-
-    if spec.kind == "int" and spec.int_spec is not None:
-        if type(value) is not int:
-            raise _wrong_type(path, "an integer", value)
-        check_int_range(spec, value, path)
-        writer.write_int(
-            value,
-            spec.int_spec.bits,
-            spec.int_spec.signed,
-            effective_byte_order(spec, byte_order),
-        )
-        return
-    if spec.kind == "varint" and spec.varint_spec is not None:
-        if type(value) is not int:
-            raise _wrong_type(path, "an integer", value)
-        check_varint_range(spec, value, path)
-        try:
-            writer.write_varint(
-                value,
-                spec.varint_spec.kind,
-                spec.varint_spec.zigzag,
-                bits=spec.varint_spec.bits,
-            )
-        except ValueError as exc:
-            raise EncodeError(str(exc), path=path) from exc
-        return
-    if spec.kind == "float" and spec.float_spec is not None:
-        if type(value) is bool or not isinstance(value, (int, float)):
-            raise _wrong_type(path, "a float", value)
-        check_float_range(spec, value, path)
-        try:
-            writer.write_float(
-                float(value),
-                spec.float_spec.bits,
-                effective_byte_order(spec, byte_order),
-            )
-        except ValueError as exc:
-            raise EncodeError(str(exc), path=path) from exc
-        return
-    if spec.kind == "bool":
-        if type(value) is not bool:
-            raise _wrong_type(path, "a bool", value)
-        writer.write_bytes(b"\x01" if value else b"\x00")
-        return
-    if spec.kind == "bit":
-        width = spec.bits.width if spec.bits else 1
-        if spec.origin is bool:
-            if type(value) is not bool:
-                raise _wrong_type(path, "a bool", value)
-            bit_value = 1 if value else 0
-        else:
-            if type(value) is not int:
-                raise _wrong_type(path, "an integer", value)
-            check_bit_range(spec, value, path)
-            bit_value = value
-        writer.write_bits(bit_value, width)
-        return
-    if spec.kind == "bytes":
-        if not isinstance(value, (bytes, bytearray)):
-            raise _wrong_type(path, "bytes", value)
-        raw = bytes(value)
-        if spec.prefixed is not None:
-            _write_prefix(writer, spec.prefixed.prefix_type, len(raw), byte_order, path)
-            writer.write_bytes(raw)
-        elif spec.fixed is not None:
-            if len(raw) > spec.fixed.length:
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected=f"length at most {spec.fixed.length}",
-                    received=len(raw),
-                )
-            writer.write_bytes(raw + b"\x00" * (spec.fixed.length - len(raw)))
-        elif spec.sized is not None:
-            expected_len = values.get(spec.sized.field)
-            if expected_len is not None and len(raw) != expected_len:
-                raise ValidationError(
-                    "", path=path, expected=f"length {expected_len}", received=len(raw)
-                )
-            writer.write_bytes(raw)
-        else:
-            writer.write_bytes(raw)
-        return
-    if spec.kind == "str":
-        if type(value) is not str:
-            raise _wrong_type(path, "a str", value)
-        encoding = (
-            (spec.fixed.encoding if spec.fixed else None)
-            or (spec.prefixed.encoding if spec.prefixed else None)
-            or (spec.null_terminated.encoding if spec.null_terminated else None)
-            or "utf-8"
-        )
-        try:
-            raw = value.encode(encoding)
-        except (UnicodeError, LookupError) as exc:
-            raise EncodeError(
-                f"Cannot encode string for {path} with {encoding}: {exc}", path=path
-            ) from exc
-        if spec.prefixed is not None:
-            _write_prefix(writer, spec.prefixed.prefix_type, len(raw), byte_order, path)
-            writer.write_bytes(raw)
-        elif spec.fixed is not None:
-            if len(raw) > spec.fixed.length:
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected=f"length at most {spec.fixed.length}",
-                    received=len(raw),
-                )
-            writer.write_bytes(raw + b"\x00" * (spec.fixed.length - len(raw)))
-        elif spec.null_terminated is not None:
-            if b"\x00" in raw:
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected="a string without NUL bytes",
-                    received=value,
-                )
-            writer.write_bytes(raw + b"\x00")
-        elif spec.sized is not None:
-            expected_len = values.get(spec.sized.field)
-            if expected_len is not None and len(raw) != expected_len:
-                raise ValidationError(
-                    "", path=path, expected=f"length {expected_len}", received=len(raw)
-                )
-            writer.write_bytes(raw)
-        else:
-            writer.write_bytes(raw)
-        return
-    if spec.kind == "list":
-        if not isinstance(value, (list, tuple)):
-            raise _wrong_type(path, "a list", value)
-        items: list[Any] = list(cast(Any, value))
-        if spec.terminated is not None:
-            # A value sentinel is appended when the list does not
-            # already end with it; a predicate sentinel cannot be
-            # synthesized, so the list must already end with one.
-            sentinel = spec.terminated.sentinel
-            if not callable(sentinel) and (not items or items[-1] != sentinel):
-                items.append(sentinel)
-        elif spec.array is not None and spec.array.count_prefix is not None:
-            _write_prefix(
-                writer,
-                spec.array.count_prefix,
-                len(items),
-                byte_order,
-                path,
-            )
-        elif spec.array is not None and isinstance(spec.array.count, int):
-            if len(items) != spec.array.count:
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected=f"length {spec.array.count}",
-                    received=len(items),
-                )
-        elif spec.array is not None and isinstance(spec.array.count, str):
-            expected = values.get(spec.array.count)
-            if expected is not None and len(items) != expected:
-                raise ValidationError(
-                    "", path=path, expected=f"length {expected}", received=len(items)
-                )
-        elem_spec = spec.element_spec
-        if elem_spec is None:
-            raise EncodeError(f"No element spec for {path}", path=path)
-        for i, item in enumerate(items):
-            _encode_element(item, elem_spec, writer, byte_order, f"{path}[{i}]")
-        return
-    if spec.kind == "model" and spec.nested is not None:
-        if not isinstance(value, spec.nested):
-            raise _wrong_type(path, spec.nested.__name__, value)
-        _encode_model(spec, value, writer, byte_order, path, values)
-        return
-    if spec.kind == "enum" and spec.enum_type is not None:
-        raw = _enum_raw(spec, value, path)
-        underlying = spec.int_spec or IntegerCodec(bits=8, signed=False)
-        check_int_range(spec, raw, path)
-        writer.write_int(
-            raw,
-            underlying.bits,
-            underlying.signed,
-            effective_byte_order(spec, byte_order),
-        )
-        return
-    if spec.kind == "union":
-        if spec.tagged_union is not None:
-            discriminator = values.get(spec.tagged_union.discriminator)
-            variant = spec.tagged_union.variants.get(discriminator)
-            if variant is None:
-                raise EncodeError(
-                    f"No union variant for discriminator {discriminator!r}", path=path
-                )
-            if not isinstance(value, variant):
-                raise EncodeError(
-                    f"Union value for {path} is a {type(value).__name__}, "
-                    f"not the {variant.__name__} selected by discriminator "
-                    f"{discriminator!r}",
-                    path=path,
-                )
-            encode_into(value, writer, effective_byte_order(spec, byte_order), path, {})
-            return
-        raise EncodeError(
-            f"Unsupported union field {path} (needs TaggedUnion)", path=path
-        )
-    raise EncodeError(f"Unsupported field kind {spec.kind!r} for {path}", path=path)
-
-
-__all__ = ["encode_into"]
+__all__ = ["encode_into", "encode_value"]

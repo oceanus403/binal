@@ -4,6 +4,14 @@ Compilation turns a model's annotations into :class:`FieldSpec` objects
 and validates the schema up front, so a bad model fails at class
 definition time (or at first use, when a forward reference cannot be
 resolved yet) instead of producing undecodable bytes.
+
+There is one binary-type compiler, :func:`compile_binary_type`: a
+field, a list element, and a codec storage are all compiled by the
+same function, called recursively, so a type that compiles in one
+position compiles in all three. :func:`_compile_one` is the thin
+field-level wrapper around it: it splits ``Annotated``, collects the
+field-role markers (``When``, ``Const``, ``LengthOf``, ...) that are
+not part of the wire type, and attaches them to the ``FieldSpec``.
 """
 
 from __future__ import annotations
@@ -12,7 +20,9 @@ import enum
 import sys
 import typing
 from dataclasses import Field as DataclassField
-from types import UnionType
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
+from types import UnionType as TypesUnionType
 from typing import Annotated, Any, cast, get_args, get_origin
 
 from ..checksum import Checksum
@@ -40,7 +50,37 @@ from ..fields import (
     When,
 )
 from ..types import BoolCodec, FloatCodec, IntegerCodec, VarIntCodec
-from .sizes import field_fixed_bits
+from .btype import (
+    BinaryType,
+    BitType,
+    BoolType,
+    BytesType,
+    CodecType,
+    ConstrainedType,
+    CountFixed,
+    CountGreedy,
+    CountPrefix,
+    CountRef,
+    CountTerminated,
+    EnumType,
+    FixedFrame,
+    FloatType,
+    Frame,
+    IntType,
+    ListType,
+    ModelType,
+    NullTerminatedFrame,
+    PrefixedFrame,
+    SizedFrame,
+    StrType,
+    UnionType,
+    VarIntType,
+    fixed_bits,
+    kind_name,
+    referenced_fields,
+    size_references,
+    unwrap,
+)
 from .spec import MISSING, FieldSpec
 
 
@@ -74,8 +114,12 @@ def prefix_spec(prefix_type: Any) -> IntegerCodec | VarIntCodec:
 
     The prefix type must carry an integer or varint codec; anything else
     (a bare ``int``, a varint used where an integer is expected, ...) is
-    a schema error instead of silently defaulting to UInt16.
+    a schema error instead of silently defaulting to UInt16. An already
+    resolved codec is returned as-is, so compiled frames can be passed
+    back through here.
     """
+    if isinstance(prefix_type, (IntegerCodec, VarIntCodec)):
+        return prefix_type
     _base, meta = split_annotated(prefix_type)
     for m in meta:
         if isinstance(m, (IntegerCodec, VarIntCodec)):
@@ -86,101 +130,157 @@ def prefix_spec(prefix_type: Any) -> IntegerCodec | VarIntCodec:
     )
 
 
-def _parse_primitive_spec(
-    spec: FieldSpec, base: Any, metadata: tuple[Any, ...]
-) -> None:
-    # A field has at most one binary representation; e.g. Integer(8)
-    # and Bits(3) together are contradictory, not a precedence rule.
-    representations: list[str] = []
-    for meta in metadata:
-        if isinstance(meta, IntegerCodec):
-            representations.append("IntegerCodec")
-            if meta.bits < 1:
-                raise SchemaError(
-                    f"Field '{spec.name}': integer width must be at least 1, "
-                    f"got {meta.bits}"
-                )
-            if meta.byte_order is not None and meta.byte_order not in (
-                "big",
-                "little",
-            ):
-                raise SchemaError(
-                    f"Field '{spec.name}': byte_order must be 'big' or 'little', "
-                    f"got {meta.byte_order!r}"
-                )
-            spec.int_spec = meta
-            spec.kind = "int"
-        elif isinstance(meta, FloatCodec):
-            representations.append("FloatCodec")
-            if meta.bits not in (16, 32, 64):
-                raise SchemaError(
-                    f"Field '{spec.name}': float width must be 16, 32, or 64, "
-                    f"got {meta.bits}"
-                )
-            spec.float_spec = meta
-            spec.kind = "float"
-        elif isinstance(meta, BoolCodec):
-            representations.append("BoolCodec")
-            spec.kind = "bool"
-        elif isinstance(meta, VarIntCodec):
-            representations.append("VarIntCodec")
-            if meta.kind not in ("uleb128", "sleb128"):
-                raise SchemaError(
-                    f"Field '{spec.name}': varint kind must be 'uleb128' or "
-                    f"'sleb128', got {meta.kind!r}"
-                )
-            if meta.bits is not None and meta.bits < 1:
-                raise SchemaError(
-                    f"Field '{spec.name}': varint width must be at least 1, "
-                    f"got {meta.bits}"
-                )
-            spec.varint_spec = meta
-            spec.kind = "varint"
-        elif isinstance(meta, Bits):
-            representations.append("Bits")
-            if meta.width < 1:
-                raise SchemaError(
-                    f"Field '{spec.name}': bit width must be at least 1, "
-                    f"got {meta.width}"
-                )
-            spec.bits = meta
-            spec.kind = "bit"
-        elif isinstance(meta, Codec) or type(meta) is type and issubclass(meta, Codec):
-            spec.codec = meta
-        elif isinstance(meta, (Range, MaxLength, MinLength, Pattern, Custom)):
-            spec.constraints.append(meta)
-    if len(representations) > 1:
-        raise SchemaError(
-            f"Field '{spec.name}': conflicting binary representations "
-            f"{', '.join(sorted(set(representations)))}; a field has one"
+@dataclass
+class _Markers:
+    """The markers found in one annotation's metadata.
+
+    Role markers (``When``, ``Const``, ...) belong to the field;
+    representation and framing markers belong to the wire type.
+    ``_collect_markers`` is the single scan both sides use.
+    """
+
+    prefixed: Prefixed | None = None
+    fixed: Fixed | None = None
+    null_terminated: NullTerminated | None = None
+    array: Array | None = None
+    enum_field: EnumField | None = None
+    when: When | None = None
+    length_of: LengthOf | None = None
+    count_of: CountOf | None = None
+    sized: Sized | None = None
+    const: Const | None = None
+    byte_order: str | None = None
+    offset: Offset | None = None
+    terminated: Terminated | None = None
+    greedy: Greedy | None = None
+    padding: Padding | None = None
+    checksum: Checksum | None = None
+    align: Align | None = None
+    tagged_union: TaggedUnion | None = None
+    codec: Codec[Any, Any] | type[Codec[Any, Any]] | None = None
+    constraints: list[Range | MaxLength | MinLength | Pattern | Custom] = (
+        dataclass_field(
+            default_factory=list[Range | MaxLength | MinLength | Pattern | Custom]
         )
+    )
 
 
-def _int_fixed_size(spec: FieldSpec) -> int | None:
-    if spec.int_spec is not None and spec.int_spec.bits % 8 == 0:
-        return spec.int_spec.bits // 8
-    if spec.int_spec is not None:
-        return None  # bit-level
+def _collect_markers(metadata: tuple[Any, ...]) -> _Markers:
+    markers = _Markers()
+    for meta in metadata:
+        if isinstance(meta, Prefixed):
+            markers.prefixed = meta
+        elif isinstance(meta, Fixed):
+            markers.fixed = meta
+        elif isinstance(meta, NullTerminated):
+            markers.null_terminated = meta
+        elif isinstance(meta, Array):
+            markers.array = meta
+        elif isinstance(meta, EnumField):
+            markers.enum_field = meta
+        elif isinstance(meta, When):
+            markers.when = meta
+        elif isinstance(meta, LengthOf):
+            markers.length_of = meta
+        elif isinstance(meta, CountOf):
+            markers.count_of = meta
+        elif isinstance(meta, Sized):
+            markers.sized = meta
+        elif isinstance(meta, Const):
+            markers.const = meta
+        elif isinstance(meta, ByteOrder):
+            markers.byte_order = meta.order
+        elif isinstance(meta, Offset):
+            markers.offset = meta
+        elif isinstance(meta, Terminated):
+            markers.terminated = meta
+        elif isinstance(meta, Greedy):
+            markers.greedy = meta
+        elif isinstance(meta, Padding):
+            markers.padding = meta
+        elif isinstance(meta, Checksum):
+            markers.checksum = meta
+        elif isinstance(meta, Align):
+            markers.align = meta
+        elif isinstance(meta, TaggedUnion):
+            markers.tagged_union = meta
+        elif isinstance(meta, Codec) or (
+            isinstance(meta, type) and issubclass(meta, Codec)
+        ):
+            markers.codec = meta
+        elif isinstance(meta, (Range, MaxLength, MinLength, Pattern, Custom)):
+            markers.constraints.append(meta)
+    return markers
+
+
+def _frame_from_markers(markers: _Markers) -> Frame | None:
+    """The framing a set of markers declares, or None.
+
+    For a nested model several framing markers may be present; the
+    decode/encode precedence is Prefixed, then Fixed, then Sized
+    (the order the old field/element/storage branches checked them).
+    For bytes/str at most one marker may be present (checked by
+    :func:`_validate_framing`), so the precedence never fires there.
+    """
+    if markers.prefixed is not None:
+        return PrefixedFrame(
+            prefix_spec(markers.prefixed.prefix_type),
+            markers.prefixed.encoding,
+        )
+    if markers.fixed is not None:
+        return FixedFrame(markers.fixed.length, markers.fixed.encoding)
+    if markers.sized is not None:
+        return SizedFrame(markers.sized.field)
+    if markers.null_terminated is not None:
+        return NullTerminatedFrame(markers.null_terminated.encoding)
     return None
 
 
-def _validate_markers(spec: FieldSpec, base: Any) -> None:
-    """Reject contradictory or degenerate marker combinations."""
-    name = spec.name
+def _validate_framing(markers: _Markers, base: Any, name: str) -> None:
+    """Reject contradictory or degenerate framing markers."""
+    if markers.fixed is not None and markers.fixed.length < 0:
+        raise SchemaError(
+            f"Field '{name}': Fixed length must be at least 0, "
+            f"got {markers.fixed.length}"
+        )
+    if base is bytes or base is str:
+        mechanisms = [
+            label
+            for label, marker in (
+                ("Fixed", markers.fixed),
+                ("Prefixed", markers.prefixed),
+                ("NullTerminated", markers.null_terminated),
+                ("Sized", markers.sized),
+            )
+            if marker is not None
+        ]
+        if len(mechanisms) > 1:
+            raise SchemaError(
+                f"Field '{name}': conflicting length markers "
+                f"{', '.join(mechanisms)}; a field can have only one"
+            )
+        if base is bytes and markers.null_terminated is not None:
+            raise SchemaError(
+                f"Field '{name}': NullTerminated only applies to str fields"
+            )
+
+
+def _validate_markers(markers: _Markers, name: str) -> None:
+    """Reject contradictory or degenerate role-marker combinations."""
     # Role markers: a field has at most one role.
     roles = [
         label
         for label, marker in (
-            ("Const", spec.const),
-            ("Offset", spec.offset),
-            ("Padding", spec.padding),
-            ("Checksum", spec.checksum),
-            ("LengthOf", spec.length_of),
-            ("CountOf", spec.count_of),
+            ("Const", markers.const),
+            ("Offset", markers.offset),
+            ("Padding", markers.padding),
+            ("Checksum", markers.checksum),
+            ("LengthOf", markers.length_of),
+            ("CountOf", markers.count_of),
         )
         if marker is not None
     ]
-    if spec.codec is not None:
+    if markers.codec is not None:
         roles.append("Codec")
     if len(roles) > 1:
         raise SchemaError(
@@ -191,9 +291,9 @@ def _validate_markers(spec: FieldSpec, base: Any) -> None:
     mechanisms = [
         label
         for label, marker in (
-            ("Array", spec.array),
-            ("Terminated", spec.terminated),
-            ("Greedy", spec.greedy),
+            ("Array", markers.array),
+            ("Terminated", markers.terminated),
+            ("Greedy", markers.greedy),
         )
         if marker is not None
     ]
@@ -202,258 +302,511 @@ def _validate_markers(spec: FieldSpec, base: Any) -> None:
             f"Field '{name}': {', '.join(mechanisms)} conflict; a list has "
             "one count mechanism"
         )
-    # Length mechanisms for bytes/str: at most one.
-    if base is bytes or base is str:
-        mechanisms = [
-            label
-            for label, marker in (
-                ("Fixed", spec.fixed),
-                ("Prefixed", spec.prefixed),
-                ("NullTerminated", spec.null_terminated),
-                ("Sized", spec.sized),
-            )
-            if marker is not None
-        ]
-        if len(mechanisms) > 1:
-            raise SchemaError(
-                f"Field '{name}': conflicting length markers "
-                f"{', '.join(mechanisms)}; a field can have only one"
-            )
-        if base is bytes and spec.null_terminated is not None:
-            raise SchemaError(
-                f"Field '{name}': NullTerminated only applies to str fields"
-            )
-    if spec.fixed is not None and spec.fixed.length < 0:
-        raise SchemaError(
-            f"Field '{name}': Fixed length must be at least 0, got {spec.fixed.length}"
-        )
-    if spec.padding is not None and spec.padding.length < 0:
+    if markers.padding is not None and markers.padding.length < 0:
         raise SchemaError(
             f"Field '{name}': Padding length must be at least 0, "
-            f"got {spec.padding.length}"
+            f"got {markers.padding.length}"
         )
-    if spec.align is not None and spec.align.alignment < 1:
+    if markers.align is not None and markers.align.alignment < 1:
         raise SchemaError(
             f"Field '{name}': Align alignment must be at least 1, "
-            f"got {spec.align.alignment}"
+            f"got {markers.align.alignment}"
         )
-    if spec.prefixed is not None:
-        prefix_spec(spec.prefixed.prefix_type)
-    if spec.array is not None and spec.array.count_prefix is not None:
-        prefix_spec(spec.array.count_prefix)
+    if markers.prefixed is not None:
+        prefix_spec(markers.prefixed.prefix_type)
+    if markers.array is not None and markers.array.count_prefix is not None:
+        prefix_spec(markers.array.count_prefix)
+    if markers.byte_order is not None and markers.byte_order not in ("big", "little"):
+        raise SchemaError(
+            f"Field '{name}': byte_order must be 'big' or 'little', "
+            f"got {markers.byte_order!r}"
+        )
+    # A ByteOrder marker on a role field (padding, checksum, derived,
+    # offset) is rejected, as before: those roles are not int, float,
+    # enum, or nested-model fields.
+    role_kind = (
+        "padding"
+        if markers.padding is not None
+        else "checksum"
+        if markers.checksum is not None
+        else "derived"
+        if markers.length_of is not None or markers.count_of is not None
+        else "offset"
+        if markers.offset is not None
+        else None
+    )
+    if role_kind is not None and markers.byte_order is not None:
+        raise SchemaError(
+            f"Field '{name}': ByteOrder only applies to int, float, "
+            f"enum, and nested-model fields, not {role_kind}"
+        )
 
 
-def _compile_storage(ann: Any, name: str, parent: FieldSpec | None = None) -> FieldSpec:
-    """Compile a codec's ``storage`` annotation into a FieldSpec.
+def _role_int_btype(
+    metadata: tuple[Any, ...], markers: _Markers, name: str, label: str
+) -> IntType:
+    """The integer type of a derived/checksum/offset field.
 
-    Storage must be self-delimiting: an int, float, bool, varint, nested
-    model, or bytes/str with a length mechanism. A codec whose storage
-    is missing or unsupported is a schema error at class definition
-    time, not an encode-time surprise.
+    Only a plain integer codec counts: a varint or bit width is not
+    an integer field of a known byte size.
+    """
+    for meta in metadata:
+        if isinstance(meta, IntegerCodec):
+            return IntType(
+                meta.bits,
+                meta.signed,
+                markers.byte_order or meta.byte_order,
+            )
+    example = "UInt32" if label == "Checksum" else "UInt16"
+    raise SchemaError(
+        f"Field '{name}': {label} field needs an integer type (e.g. {example})"
+    )
 
-    The length mechanism (or integer/float width) usually lives on the
-    field, not on the storage annotation -- e.g.
-    ``Annotated[str, UpperCodec(), Prefixed(UInt8)]`` -- so markers the
-    storage annotation does not carry are inherited from the field
-    (``parent``); the storage annotation's own markers win.
+
+def _codec_storage_type_arg(codec: Codec[Any, Any] | type[Codec[Any, Any]]) -> Any:
+    """The ``StorageT`` of a ``Codec[PyT, StorageT]``, if declared."""
+    cls = codec if isinstance(codec, type) else type(codec)
+    for klass in cls.__mro__:
+        for base in getattr(klass, "__orig_bases__", ()):
+            if get_origin(base) is Codec:
+                args = get_args(base)
+                if len(args) == 2:
+                    return args[1]
+    return None
+
+
+def _check_codec_storage_type(
+    codec: Codec[Any, Any] | type[Codec[Any, Any]], storage_ann: Any, name: str
+) -> None:
+    """Check a codec's storage annotation against its ``StorageT``.
+
+    Only when both sides resolve to concrete types: a codec that
+    leaves ``StorageT`` undeclared (or declares it as ``Any``) is
+    not checked.
+    """
+    expected = _codec_storage_type_arg(codec)
+    if expected is None or expected is Any:
+        return
+    expected_base, _ = split_annotated(expected)
+    storage_base, _ = split_annotated(storage_ann)
+    expected_origin = get_origin(expected_base) or expected_base
+    storage_origin = get_origin(storage_base) or storage_base
+    if (
+        isinstance(storage_origin, type)
+        and isinstance(expected_origin, type)
+        and storage_origin is not expected_origin
+    ):
+        raise SchemaError(
+            f"Field '{name}': codec storage {storage_ann!r} does not "
+            f"match Codec StorageT {expected!r}"
+        )
+
+
+def _no_count_mechanism(name: str, role: str) -> SchemaError:
+    if role == "storage":
+        return SchemaError(
+            f"Field '{name}': list storage needs Array(...), "
+            "Terminated(...), or Greedy() metadata"
+        )
+    return SchemaError(
+        f"Field '{name}': list fields need Array(...), "
+        "Terminated(...), or Greedy() metadata, e.g. "
+        "Annotated[list[Float32], Array(count_prefix=UInt16)]"
+    )
+
+
+def _list_count(markers: _Markers, name: str, role: str) -> Any:
+    """The count mechanism of a list, from its Array/Terminated/Greedy."""
+    if markers.terminated is not None:
+        return CountTerminated(markers.terminated.sentinel, markers.terminated.include)
+    if markers.greedy is not None:
+        return CountGreedy()
+    array = markers.array
+    if array is not None:
+        if array.count is not None and array.count_prefix is not None:
+            raise SchemaError(
+                f"Field '{name}': Array cannot specify both count and "
+                "count_prefix; pick one"
+            )
+        if isinstance(array.count, int):
+            return CountFixed(array.count)
+        if isinstance(array.count, str):
+            return CountRef(array.count)
+        if array.count_prefix is not None:
+            return CountPrefix(prefix_spec(array.count_prefix))
+        if array.count is None:
+            # Array() with neither count nor count_prefix.
+            raise _no_count_mechanism(name, role)
+        # A callable count is a computed expression (a later phase):
+        # reject it at class definition instead of failing at decode
+        # time with "has no count mechanism".
+        raise SchemaError(
+            f"Field '{name}': Array count must be an int, a field name, "
+            f"or None, got {array.count!r}"
+        )
+    raise _no_count_mechanism(name, role)
+
+
+def _finish(
+    btype: BinaryType, markers: _Markers, name: str, wrap_constraints: bool
+) -> BinaryType:
+    """Validate a compiled type's byte order and wrap its constraints."""
+    if markers.byte_order is not None:
+        if markers.byte_order not in ("big", "little"):
+            raise SchemaError(
+                f"Field '{name}': byte_order must be 'big' or 'little', "
+                f"got {markers.byte_order!r}"
+            )
+        if kind_name(btype) not in ("int", "float", "enum", "model"):
+            raise SchemaError(
+                f"Field '{name}': ByteOrder only applies to int, float, "
+                f"enum, and nested-model fields, not {kind_name(btype)}"
+            )
+    if wrap_constraints and markers.constraints:
+        return ConstrainedType(btype, tuple(markers.constraints))
+    return btype
+
+
+def compile_binary_type(
+    ann: Any,
+    name: str,
+    *,
+    role: str = "field",
+    default_frame: Frame | None = None,
+    default_repr: tuple[Any, ...] = (),
+    wrap_constraints: bool = True,
+) -> BinaryType:
+    """Compile one binary type: a field, an element, or a codec storage.
+
+    The same function, called recursively, for all three positions --
+    so a type that compiles in one position compiles in all three,
+    and an unsupported combination is a ``SchemaError`` at class
+    definition time in all three, never an ``EncodeError``/
+    ``DecodeError`` at use time. ``role`` only selects the error
+    wording. ``default_frame``/``default_repr`` are a codec field's
+    framing and representation, inherited by a storage annotation
+    that does not carry its own (e.g. ``storage = bytes`` under a
+    ``Prefixed`` field, or ``storage = int`` under a ``UInt8``
+    field). ``wrap_constraints`` wraps ``Range``/... markers into a
+    ``ConstrainedType``; a field's own constraints live on its
+    ``FieldSpec`` instead.
     """
     base, metadata = split_annotated(ann)
-    sub = FieldSpec(name=name, annotation=ann, origin=base, metadata=metadata)
+    markers = _collect_markers(metadata)
+    _validate_framing(markers, base, name)
+
+    # A field has at most one binary representation; e.g. Integer(8)
+    # and Bits(3) together are contradictory, not a precedence rule.
+    int_spec: IntegerCodec | None = None
+    float_spec: FloatCodec | None = None
+    varint_spec: VarIntCodec | None = None
+    bits: Bits | None = None
+    representations: list[str] = []
     for meta in metadata:
-        if isinstance(meta, Fixed):
-            sub.fixed = meta
-        elif isinstance(meta, Prefixed):
-            sub.prefixed = meta
-        elif isinstance(meta, NullTerminated):
-            sub.null_terminated = meta
-        elif isinstance(meta, Sized):
-            sub.sized = meta
-        elif isinstance(meta, ByteOrder):
-            sub.byte_order = meta.order
-        elif isinstance(meta, (Range, MaxLength, MinLength, Pattern, Custom)):
-            sub.constraints.append(meta)
-    _parse_primitive_spec(sub, base, metadata)
-    _validate_markers(sub, base)
-    if parent is not None:
-        if sub.fixed is None:
-            sub.fixed = parent.fixed
-        if sub.prefixed is None:
-            sub.prefixed = parent.prefixed
-        if sub.null_terminated is None:
-            sub.null_terminated = parent.null_terminated
-        if sub.sized is None:
-            sub.sized = parent.sized
-        if sub.int_spec is None:
-            sub.int_spec = parent.int_spec
-        if sub.varint_spec is None:
-            sub.varint_spec = parent.varint_spec
-        if sub.float_spec is None:
-            sub.float_spec = parent.float_spec
+        if isinstance(meta, IntegerCodec):
+            representations.append("IntegerCodec")
+            if meta.bits < 1:
+                raise SchemaError(
+                    f"Field '{name}': integer width must be at least 1, got {meta.bits}"
+                )
+            if meta.byte_order is not None and meta.byte_order not in (
+                "big",
+                "little",
+            ):
+                raise SchemaError(
+                    f"Field '{name}': byte_order must be 'big' or 'little', "
+                    f"got {meta.byte_order!r}"
+                )
+            int_spec = meta
+        elif isinstance(meta, FloatCodec):
+            representations.append("FloatCodec")
+            if meta.bits not in (16, 32, 64):
+                raise SchemaError(
+                    f"Field '{name}': float width must be 16, 32, or 64, "
+                    f"got {meta.bits}"
+                )
+            float_spec = meta
+        elif isinstance(meta, BoolCodec):
+            representations.append("BoolCodec")
+        elif isinstance(meta, VarIntCodec):
+            representations.append("VarIntCodec")
+            if meta.kind not in ("uleb128", "sleb128"):
+                raise SchemaError(
+                    f"Field '{name}': varint kind must be 'uleb128' or "
+                    f"'sleb128', got {meta.kind!r}"
+                )
+            if meta.bits is not None and meta.bits < 1:
+                raise SchemaError(
+                    f"Field '{name}': varint width must be at least 1, got {meta.bits}"
+                )
+            varint_spec = meta
+        elif isinstance(meta, Bits):
+            representations.append("Bits")
+            if meta.width < 1:
+                raise SchemaError(
+                    f"Field '{name}': bit width must be at least 1, got {meta.width}"
+                )
+            bits = meta
+    if len(representations) > 1:
+        raise SchemaError(
+            f"Field '{name}': conflicting binary representations "
+            f"{', '.join(sorted(set(representations)))}; a field has one"
+        )
+
+    # Custom codec: the codec's storage satisfies the type requirement.
+    # The field's own framing/representation are the storage's
+    # defaults when the storage annotation does not carry its own.
+    if markers.codec is not None:
+        codec = markers.codec
+        storage_ann = getattr(cast(Any, codec), "storage", None)
+        if storage_ann is None:
+            raise SchemaError(f"Field '{name}': codec has no storage type")
+        _check_codec_storage_type(codec, storage_ann, name)
+        own_frame = _frame_from_markers(markers)
+        own_repr = tuple(
+            m
+            for m in metadata
+            if isinstance(m, (IntegerCodec, FloatCodec, VarIntCodec))
+        )
+        storage = _compile_storage(
+            storage_ann,
+            name,
+            default_frame=own_frame if own_frame is not None else default_frame,
+            default_repr=own_repr if own_repr else default_repr,
+        )
+        return _finish(CodecType(codec, storage), markers, name, wrap_constraints)
+
+    # Unions are handled by _compile_one (TaggedUnion/Optional); an
+    # element or a storage cannot be a union.
+    origin = get_origin(base)
+    if origin is TypesUnionType or origin is typing.Union:
+        if role == "element":
+            raise SchemaError(f"Field '{name}': union list elements are not supported")
+        if role == "storage":
+            raise SchemaError(f"Field '{name}': unsupported codec storage type {ann!r}")
+        raise SchemaError(
+            f"Field '{name}': union field needs TaggedUnion metadata, "
+            'e.g. Annotated[A | B, TaggedUnion(discriminator="kind", '
+            "variants={...})]"
+        )
+
+    # List / collections. The element is compiled first, as before,
+    # so an invalid element is reported before a missing count.
+    if origin is list or base is list:
+        args = get_args(base)
+        elem_ann = args[0] if args else Any
+        elem_base, _ = split_annotated(elem_ann)
+        if elem_base is list or get_origin(elem_base) is list:
+            raise SchemaError(f"Field '{name}': nested lists are not supported")
+        if markers.sized is not None:
+            raise SchemaError(
+                f"Field '{name}': Sized does not apply to list fields; "
+                "Array(count=...) or Array(count_prefix=...) sizes the list"
+            )
+        element = _compile_element(elem_ann, name)
+        count = _list_count(markers, name, role)
+        return _finish(ListType(element, count), markers, name, wrap_constraints)
+
+    # Nested model.
     if isinstance(base, type):
         try:
-            from ..model import BinaryModel, BitModel  # local import to avoid cycle
+            from ..model import BinaryModel, BitModel
 
             if issubclass(base, (BinaryModel, BitModel)):
-                sub.nested = base
-                sub.kind = "model"
-                sub.fixed_size = base.fixed_size()
-                return sub
+                frame = _frame_from_markers(markers)
+                if isinstance(frame, NullTerminatedFrame):
+                    raise SchemaError(
+                        f"Field '{name}': NullTerminated only applies to str fields"
+                    )
+                return _finish(
+                    ModelType(base, frame, markers.byte_order),
+                    markers,
+                    name,
+                    wrap_constraints,
+                )
         except (ImportError, TypeError):
             pass
         if issubclass(base, enum.Enum):
-            sub.enum_type = base
-            sub.kind = "enum"
-            if sub.enum_field is None:
-                sub.enum_field = EnumField(_default_int_for_enum())
-            _underlying_base, underlying_meta = split_annotated(
-                sub.enum_field.underlying
+            # An enum is a value type; Bits/IntegerCodec markers on
+            # the field are ignored, as before (the enum+Bits
+            # degradation is a later phase's fix, D1): the underlying
+            # comes from EnumField alone, defaulting to UInt8.
+            underlying_ann = (
+                markers.enum_field.underlying
+                if markers.enum_field is not None
+                else _default_int_for_enum()
             )
+            _underlying_base, underlying_meta = split_annotated(underlying_ann)
+            underlying_codec: IntegerCodec | None = None
             for m in underlying_meta:
                 if isinstance(m, IntegerCodec):
-                    sub.int_spec = m
-                    sub.fixed_size = _int_fixed_size(sub)
-            return sub
+                    underlying_codec = m
+            if underlying_codec is None:
+                underlying_codec = IntegerCodec(bits=8, signed=False)
+            underlying = IntType(
+                underlying_codec.bits,
+                underlying_codec.signed,
+                markers.byte_order or underlying_codec.byte_order,
+            )
+            on_unknown = (
+                markers.enum_field.on_unknown if markers.enum_field else "raise"
+            )
+            return _finish(
+                EnumType(base, underlying, on_unknown),
+                markers,
+                name,
+                wrap_constraints,
+            )
+
+    # Primitive types.
     if base is int:
-        if sub.int_spec is None and sub.varint_spec is None:
-            raise SchemaError(
-                f"Field '{name}': codec storage needs an integer type "
-                "(e.g. UInt64, ULEB128)"
+        if bits is not None:
+            btype: BinaryType = BitType(bits.width, bits.signed)
+        elif varint_spec is not None:
+            btype = VarIntType(varint_spec.kind, varint_spec.zigzag, varint_spec.bits)
+        elif int_spec is not None:
+            btype = IntType(
+                int_spec.bits,
+                int_spec.signed,
+                markers.byte_order or int_spec.byte_order,
             )
-        if sub.int_spec is not None:
-            sub.fixed_size = _int_fixed_size(sub)
-        return sub
+        else:
+            inherited: BinaryType | None = None
+            for rep in default_repr:
+                if isinstance(rep, IntegerCodec):
+                    inherited = IntType(
+                        rep.bits,
+                        rep.signed,
+                        markers.byte_order or rep.byte_order,
+                    )
+                    break
+                if isinstance(rep, VarIntCodec):
+                    inherited = VarIntType(rep.kind, rep.zigzag, rep.bits)
+                    break
+            if inherited is None:
+                if role == "element":
+                    raise SchemaError(
+                        f"Field '{name}': bare int in collection needs a "
+                        "binary type (e.g. UInt8)"
+                    )
+                if role == "storage":
+                    raise SchemaError(
+                        f"Field '{name}': codec storage needs an integer "
+                        "type (e.g. UInt64, ULEB128)"
+                    )
+                raise SchemaError(
+                    f"Field '{name}': bare int needs a binary type "
+                    "(e.g. UInt8, Int32, ULEB128, or Annotated[int, Bits(3)])"
+                )
+            btype = inherited
+        return _finish(btype, markers, name, wrap_constraints)
     if base is float:
-        if sub.float_spec is None:
-            raise SchemaError(
-                f"Field '{name}': codec storage needs a float type (e.g. Float32)"
-            )
-        sub.fixed_size = sub.float_spec.bits // 8
-        return sub
+        if float_spec is not None:
+            btype = FloatType(float_spec.bits, markers.byte_order)
+        else:
+            inherited_float: BinaryType | None = None
+            for rep in default_repr:
+                if isinstance(rep, FloatCodec):
+                    inherited_float = FloatType(rep.bits, markers.byte_order)
+                    break
+            if inherited_float is None:
+                if role == "element":
+                    raise SchemaError(
+                        f"Field '{name}': bare float in collection needs a "
+                        "binary type (e.g. Float32)"
+                    )
+                if role == "storage":
+                    raise SchemaError(
+                        f"Field '{name}': codec storage needs a float "
+                        "type (e.g. Float32)"
+                    )
+                raise SchemaError(
+                    f"Field '{name}': bare float needs a binary type (e.g. Float32)"
+                )
+            btype = inherited_float
+        return _finish(btype, markers, name, wrap_constraints)
     if base is bool:
-        sub.kind = "bool"
-        sub.fixed_size = 1
-        return sub
+        if bits is not None:
+            btype = BitType(bits.width, bits.signed, is_bool=True)
+        else:
+            btype = BoolType()
+        return _finish(btype, markers, name, wrap_constraints)
     if base is bytes:
-        sub.kind = "bytes"
-        if sub.fixed is None and sub.prefixed is None and sub.sized is None:
-            raise SchemaError(
-                f"Field '{name}': codec storage for bytes needs Fixed, "
-                "Prefixed, or Sized metadata"
-            )
-        if sub.fixed is not None:
-            sub.fixed_size = sub.fixed.length
-        return sub
+        frame = _frame_from_markers(markers) or default_frame
+        if frame is None:
+            if role == "element":
+                raise SchemaError(
+                    f"Field '{name}': bytes list elements need Fixed, "
+                    "Prefixed, or Sized framing, e.g. "
+                    "Annotated[bytes, Fixed(4)]"
+                )
+            if role == "storage":
+                raise SchemaError(
+                    f"Field '{name}': codec storage for bytes needs Fixed, "
+                    "Prefixed, or Sized metadata"
+                )
+        return _finish(BytesType(frame), markers, name, wrap_constraints)
     if base is str:
-        sub.kind = "str"
-        if (
-            sub.fixed is None
-            and sub.prefixed is None
-            and sub.null_terminated is None
-            and sub.sized is None
-        ):
+        frame = _frame_from_markers(markers) or default_frame
+        if frame is None:
+            if role == "element":
+                raise SchemaError(
+                    f"Field '{name}': str list elements need Fixed, "
+                    "Prefixed, NullTerminated, or Sized framing"
+                )
+            if role == "storage":
+                raise SchemaError(
+                    f"Field '{name}': codec storage for str needs Fixed, "
+                    "Prefixed, NullTerminated, or Sized metadata"
+                )
             raise SchemaError(
-                f"Field '{name}': codec storage for str needs Fixed, Prefixed, "
+                f"Field '{name}': str needs Fixed, Prefixed, "
                 "NullTerminated, or Sized metadata"
             )
-        if sub.fixed is not None:
-            sub.fixed_size = sub.fixed.length
-        return sub
-    raise SchemaError(f"Field '{name}': unsupported codec storage type {ann!r}")
+        encoding = "utf-8"
+        if isinstance(frame, (FixedFrame, PrefixedFrame, NullTerminatedFrame)):
+            encoding = frame.encoding or "utf-8"
+        return _finish(StrType(frame, encoding), markers, name, wrap_constraints)
 
-
-def _compile_element(ann: Any, name: str) -> FieldSpec:
-    """Compile a list element annotation into a FieldSpec."""
-    base, metadata = split_annotated(ann)
-    sub = FieldSpec(name=name, annotation=ann, origin=base, metadata=metadata)
-    for meta in metadata:
-        if isinstance(meta, Fixed):
-            sub.fixed = meta
-        elif isinstance(meta, Prefixed):
-            sub.prefixed = meta
-        elif isinstance(meta, NullTerminated):
-            sub.null_terminated = meta
-        elif isinstance(meta, EnumField):
-            sub.enum_field = meta
-        elif isinstance(meta, ByteOrder):
-            sub.byte_order = meta.order
-        elif isinstance(meta, (Range, MaxLength, MinLength, Pattern, Custom)):
-            sub.constraints.append(meta)
-    _parse_primitive_spec(sub, base, metadata)
-    _validate_markers(sub, base)
-    # Codec element: the codec's storage satisfies the type requirement.
-    if sub.codec is not None:
-        storage = getattr(sub.codec, "storage", None)
-        if storage is None:
-            raise SchemaError(f"Field '{name}': codec has no storage type")
-        sub.codec_storage_spec = _compile_storage(storage, name, parent=sub)
-        sub.kind = "codec"
-        return sub
-    # Nested model element.
-    if isinstance(base, type):
-        try:
-            from ..model import BinaryModel, BitModel  # local import to avoid cycle
-
-            if issubclass(base, (BinaryModel, BitModel)):
-                sub.nested = base
-                sub.kind = "model"
-                sub.fixed_size = base.fixed_size()
-                return sub
-        except (ImportError, TypeError):
-            pass
-        if issubclass(base, enum.Enum):
-            sub.enum_type = base
-            sub.kind = "enum"
-            if sub.enum_field is None:
-                sub.enum_field = EnumField(_default_int_for_enum())
-            _underlying_base, underlying_meta = split_annotated(
-                sub.enum_field.underlying
-            )
-            for m in underlying_meta:
-                if isinstance(m, IntegerCodec):
-                    sub.int_spec = m
-                    sub.fixed_size = _int_fixed_size(sub)
-            return sub
-        if issubclass(base, list):
-            raise SchemaError(f"Field '{name}': nested lists are not supported")
-    origin = get_origin(base)
-    if origin is UnionType or origin is typing.Union:
-        raise SchemaError(f"Field '{name}': union list elements are not supported")
-    if base is int and sub.kind == "":
-        raise SchemaError(
-            f"Field '{name}': bare int in collection needs a binary type (e.g. UInt8)"
-        )
-    if base is float and sub.kind == "":
-        raise SchemaError(
-            f"Field '{name}': bare float in collection needs a binary type (e.g. Float32)"
-        )
-    if base is bool and sub.kind == "":
-        sub.kind = "bool"
-        sub.fixed_size = 1
-    if base is bytes:
-        sub.kind = "bytes"
-        if sub.fixed is None and sub.prefixed is None:
-            raise SchemaError(
-                f"Field '{name}': bytes list elements need Fixed or Prefixed "
-                "framing, e.g. Annotated[bytes, Fixed(4)]"
-            )
-        if sub.fixed is not None:
-            sub.fixed_size = sub.fixed.length
-    if base is str:
-        sub.kind = "str"
-        if sub.fixed is None and sub.prefixed is None and sub.null_terminated is None:
-            raise SchemaError(
-                f"Field '{name}': str list elements need Fixed, Prefixed, or "
-                "NullTerminated framing"
-            )
-        if sub.fixed is not None:
-            sub.fixed_size = sub.fixed.length
-    if sub.kind == "":
+    if role == "element":
         raise SchemaError(f"Field '{name}': unsupported list element type {ann!r}")
-    if sub.kind == "int" and sub.int_spec is not None:
-        sub.fixed_size = _int_fixed_size(sub)
-    if sub.kind == "float" and sub.float_spec is not None:
-        sub.fixed_size = sub.float_spec.bits // 8
-    return sub
+    if role == "storage":
+        raise SchemaError(f"Field '{name}': unsupported codec storage type {ann!r}")
+    raise SchemaError(f"Field '{name}': unsupported type {ann!r}")
+
+
+def _compile_element(ann: Any, name: str) -> BinaryType:
+    """Compile a list element annotation into a BinaryType.
+
+    A thin wrapper over :func:`compile_binary_type`: an element is a
+    field in a different position, compiled by the same function.
+    """
+    return compile_binary_type(ann, name, role="element")
+
+
+def _compile_storage(
+    ann: Any,
+    name: str,
+    *,
+    default_frame: Frame | None = None,
+    default_repr: tuple[Any, ...] = (),
+) -> BinaryType:
+    """Compile a codec's ``storage`` annotation into a BinaryType.
+
+    A thin wrapper over :func:`compile_binary_type`. Storage must be
+    self-delimiting; a codec whose storage is missing or unsupported
+    is a schema error at class definition time, not an encode-time
+    surprise. Framing/representation the storage annotation does not
+    carry are inherited from the field (``default_frame`` /
+    ``default_repr``).
+    """
+    return compile_binary_type(
+        ann,
+        name,
+        role="storage",
+        default_frame=default_frame,
+        default_repr=default_repr,
+    )
 
 
 def _default_int_for_enum() -> Any:
@@ -514,7 +867,7 @@ def _validate_offsets(cls: Any, specs: list[FieldSpec]) -> None:
                 f"Field '{spec.name}': Offset target {target_name!r} must be "
                 "declared after the offset field"
             )
-        if target.kind == "bit":
+        if isinstance(unwrap(target.btype), BitType):
             raise SchemaError(
                 f"Field '{spec.name}': Offset target {target_name!r} is a bit "
                 "field; offsets are byte positions"
@@ -569,27 +922,79 @@ def _compile_fields_inner(cls: Any, hints: dict[str, Any]) -> list[FieldSpec]:
     _validate_dataclass_field_values(cls, specs)
     _validate_dependencies(cls, specs)
     _validate_offsets(cls, specs)
-    for spec in specs:
-        _validate_byte_order(spec, spec.name)
     return specs
 
 
-def _apply_const(spec: FieldSpec, name: str, base: Any) -> None:
+def _spec_fixed_size(btype: BinaryType) -> int | None:
+    """Whole-byte fixed size of a field's type, or None if dynamic.
+
+    Mirrors the old per-kind assignments: bit and varint fields have
+    no byte fixed size, and a list is byte-sized only when its
+    elements are.
+    """
+    unwrapped = unwrap(btype)
+    if isinstance(unwrapped, (BitType, VarIntType)):
+        return None
+    if isinstance(unwrapped, ListType):
+        elem_bits = fixed_bits(unwrapped.element)
+        if elem_bits is None or elem_bits % 8 != 0:
+            return None
+    bits = fixed_bits(btype)
+    if bits is None or bits % 8 != 0:
+        return None
+    return bits // 8
+
+
+def _make_spec(
+    name: str,
+    btype: BinaryType,
+    ann: Any,
+    base: Any,
+    metadata: tuple[Any, ...],
+    default: Any,
+    has_default: bool,
+    markers: _Markers,
+    is_derived: bool = False,
+) -> FieldSpec:
+    return FieldSpec(
+        name=name,
+        btype=btype,
+        annotation=ann,
+        origin=base,
+        metadata=metadata,
+        default=default,
+        has_default=has_default,
+        when=markers.when,
+        length_of=markers.length_of,
+        count_of=markers.count_of,
+        const=markers.const,
+        offset=markers.offset,
+        padding=markers.padding,
+        checksum=markers.checksum,
+        align=markers.align,
+        constraints=tuple(markers.constraints),
+        fixed_size=_spec_fixed_size(btype),
+        is_derived=is_derived,
+    )
+
+
+def _apply_const_btype(
+    btype: BinaryType, base: Any, const: Const, name: str
+) -> BinaryType:
     """Validate a Const marker against the field's type.
 
     The constant's type must match the field, and an integer constant
     must fit its width. For bytes/str without a length mechanism, the
-    length is inferred from the constant. The field becomes derived:
-    it takes no constructor argument and always holds the constant.
+    length is inferred from the constant.
     """
-    assert spec.const is not None
-    value = spec.const.value
+    value = const.value
+    unwrapped = unwrap(btype)
     if base is int:
         if type(value) is not int:
             raise SchemaError(f"Field '{name}': Const value {value!r} is not an int")
-        if spec.int_spec is not None:
-            bits = spec.int_spec.bits
-            signed = spec.int_spec.signed
+        if isinstance(unwrapped, IntType):
+            bits = unwrapped.bits
+            signed = unwrapped.signed
             lo = -(1 << (bits - 1)) if signed else 0
             hi = (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1
             if not (lo <= value <= hi):
@@ -598,8 +1003,8 @@ def _apply_const(spec: FieldSpec, name: str, base: Any) -> None:
                     f"in {bits}-bit {'signed' if signed else 'unsigned'} int"
                 )
         elif (
-            spec.varint_spec is not None
-            and spec.varint_spec.kind == "uleb128"
+            isinstance(unwrapped, VarIntType)
+            and unwrapped.kind == "uleb128"
             and value < 0
         ):
             raise SchemaError(
@@ -615,326 +1020,198 @@ def _apply_const(spec: FieldSpec, name: str, base: Any) -> None:
     elif base is bytes:
         if not isinstance(value, (bytes, bytearray)):
             raise SchemaError(f"Field '{name}': Const value {value!r} is not bytes")
-        if spec.fixed is None and spec.prefixed is None and spec.sized is None:
-            spec.fixed = Fixed(len(value))
+        if isinstance(unwrapped, BytesType) and unwrapped.frame is None:
+            return BytesType(FixedFrame(len(value)))
     elif base is str:
         if type(value) is not str:
             raise SchemaError(f"Field '{name}': Const value {value!r} is not a str")
-        if (
-            spec.fixed is None
-            and spec.prefixed is None
-            and spec.null_terminated is None
-            and spec.sized is None
-        ):
-            spec.fixed = Fixed(len(value.encode("utf-8")))
+        if isinstance(unwrapped, StrType) and unwrapped.frame is None:
+            return StrType(FixedFrame(len(value.encode("utf-8"))), unwrapped.encoding)
     elif isinstance(base, type) and issubclass(base, enum.Enum):
-        if not isinstance(value, base):
+        if isinstance(unwrapped, EnumType) and not isinstance(value, base):
             raise SchemaError(
                 f"Field '{name}': Const value {value!r} is not a {base.__name__}"
             )
     else:
         raise SchemaError(f"Field '{name}': Const is not supported for type {base!r}")
-    spec.is_derived = True
-
-
-def effective_byte_order(spec: FieldSpec, model_byte_order: str) -> str:
-    """The byte order a field is read/written with.
-
-    A ByteOrder marker wins, then an IntegerCodec(byte_order=...)
-    override, then the model's byte order.
-    """
-    if spec.byte_order is not None:
-        return spec.byte_order
-    if spec.int_spec is not None and spec.int_spec.byte_order:
-        return spec.int_spec.byte_order
-    return model_byte_order
-
-
-def _validate_byte_order(spec: FieldSpec, name: str) -> None:
-    """A ByteOrder marker only applies to int, float, enum, and model fields."""
-    if spec.byte_order is not None:
-        if spec.byte_order not in ("big", "little"):
-            raise SchemaError(
-                f"Field '{name}': byte_order must be 'big' or 'little', "
-                f"got {spec.byte_order!r}"
-            )
-        if spec.kind not in ("int", "float", "enum", "model"):
-            raise SchemaError(
-                f"Field '{name}': ByteOrder only applies to int, float, "
-                f"enum, and nested-model fields, not {spec.kind or 'this type'}"
-            )
-    if spec.element_spec is not None:
-        _validate_byte_order(spec.element_spec, name)
-    if spec.codec_storage_spec is not None:
-        _validate_byte_order(spec.codec_storage_spec, name)
+    return btype
 
 
 def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
     base, metadata = split_annotated(ann)
-    spec = FieldSpec(name=name, annotation=ann, origin=base, metadata=metadata)
+    markers = _collect_markers(metadata)
 
     # Class-level default. A ``dataclasses.field(...)`` value is a
     # static-typing aid, not a default: derived fields are declared
     # ``= field(init=False)`` so the synthesized constructor excludes
     # them, and the marker in the annotation still carries the schema.
+    default: Any = MISSING
+    has_default = False
     if name in getattr(cls, "__dict__", {}):
-        default = cls.__dict__[name]
-        if not isinstance(default, DataclassField):
-            spec.default = default
-            spec.has_default = True
+        class_default = cls.__dict__[name]
+        if not isinstance(class_default, DataclassField):
+            default = class_default
+            has_default = True
 
-    # Collect markers first.
-    for meta in metadata:
-        if isinstance(meta, Prefixed):
-            spec.prefixed = meta
-        elif isinstance(meta, Fixed):
-            spec.fixed = meta
-        elif isinstance(meta, NullTerminated):
-            spec.null_terminated = meta
-        elif isinstance(meta, Array):
-            spec.array = meta
-        elif isinstance(meta, EnumField):
-            spec.enum_field = meta
-        elif isinstance(meta, When):
-            spec.when = meta
-        elif isinstance(meta, LengthOf):
-            spec.length_of = meta
-        elif isinstance(meta, CountOf):
-            spec.count_of = meta
-        elif isinstance(meta, Sized):
-            spec.sized = meta
-        elif isinstance(meta, Const):
-            spec.const = meta
-        elif isinstance(meta, ByteOrder):
-            spec.byte_order = meta.order
-        elif isinstance(meta, Offset):
-            spec.offset = meta
-        elif isinstance(meta, Terminated):
-            spec.terminated = meta
-        elif isinstance(meta, Greedy):
-            spec.greedy = meta
-        elif isinstance(meta, Padding):
-            spec.padding = meta
-        elif isinstance(meta, Checksum):
-            spec.checksum = meta
-        elif isinstance(meta, Align):
-            spec.align = meta
-        elif isinstance(meta, TaggedUnion):
-            spec.tagged_union = meta
-        elif isinstance(meta, (Range, MaxLength, MinLength, Pattern, Custom)):
-            spec.constraints.append(meta)
+    _validate_markers(markers, name)
+    _validate_framing(markers, base, name)
 
-    _parse_primitive_spec(spec, base, metadata)
-    _validate_markers(spec, base)
-
-    # Custom codec: the codec's storage satisfies the type requirement,
-    # so this is checked before the primitive-type branches below. A
-    # codec on an int/str/float field is valid; a codec without storage
-    # is a schema error, not an encode-time surprise.
-    for meta in metadata:
-        if isinstance(meta, Codec) or (
-            isinstance(meta, type) and issubclass(meta, Codec)
-        ):
-            spec.codec = meta
-            storage = getattr(cast(Any, meta), "storage", None)
-            if storage is None:
-                raise SchemaError(f"Field '{name}': codec has no storage type")
-            spec.codec_storage_spec = _compile_storage(storage, name, parent=spec)
-            spec.kind = "codec"
-            return spec
-
-    if spec.padding is not None:
-        spec.kind = "padding"
-        spec.fixed_size = spec.padding.length
-        spec.is_derived = True
-        return spec
-    if spec.checksum is not None:
-        # Checksum field type determines its size (e.g. UInt32 -> 4).
-        spec.kind = "checksum"
-        spec.is_derived = True
-        if spec.int_spec is None:
-            raise SchemaError(
-                f"Field '{name}': Checksum field needs an integer type (e.g. UInt32)"
-            )
-        spec.fixed_size = _int_fixed_size(spec)
-        return spec
-    if spec.length_of is not None or spec.count_of is not None:
-        spec.kind = "derived"
-        spec.is_derived = True
-        if spec.int_spec is None:
-            raise SchemaError(
-                f"Field '{name}': LengthOf/CountOf field needs an integer "
-                "type (e.g. UInt16)"
-            )
-        spec.fixed_size = _int_fixed_size(spec)
-        return spec
-    if spec.offset is not None:
-        # An offset is an integer whose value is the target field's byte
-        # position; it is derived, so it takes no constructor argument.
-        spec.kind = "offset"
-        spec.is_derived = True
-        if spec.offset.base not in ("start", "self"):
+    # Derived role fields: their wire type is the integer they are
+    # written as (padding is zero bytes of its length). They take no
+    # constructor argument.
+    if markers.padding is not None:
+        return _make_spec(
+            name,
+            BytesType(FixedFrame(markers.padding.length)),
+            ann,
+            base,
+            metadata,
+            default,
+            has_default,
+            markers,
+            is_derived=True,
+        )
+    if markers.checksum is not None:
+        return _make_spec(
+            name,
+            _role_int_btype(metadata, markers, name, "Checksum"),
+            ann,
+            base,
+            metadata,
+            default,
+            has_default,
+            markers,
+            is_derived=True,
+        )
+    if markers.length_of is not None or markers.count_of is not None:
+        return _make_spec(
+            name,
+            _role_int_btype(metadata, markers, name, "LengthOf/CountOf"),
+            ann,
+            base,
+            metadata,
+            default,
+            has_default,
+            markers,
+            is_derived=True,
+        )
+    if markers.offset is not None:
+        if markers.offset.base not in ("start", "self"):
             raise SchemaError(
                 f"Field '{name}': Offset base must be 'start' or 'self', "
-                f"got {spec.offset.base!r}"
+                f"got {markers.offset.base!r}"
             )
-        if spec.int_spec is None:
-            raise SchemaError(
-                f"Field '{name}': Offset field needs an integer type (e.g. UInt16)"
-            )
-        spec.fixed_size = _int_fixed_size(spec)
-        return spec
+        return _make_spec(
+            name,
+            _role_int_btype(metadata, markers, name, "Offset"),
+            ann,
+            base,
+            metadata,
+            default,
+            has_default,
+            markers,
+            is_derived=True,
+        )
 
-    if spec.const is not None:
-        _apply_const(spec, name, base)
+    # A codec wins over union handling, as before: the codec branch
+    # ran before the union branches.
+    origin = get_origin(base)
+    if (
+        markers.tagged_union is not None
+        and origin is not TypesUnionType
+        and origin is not typing.Union
+    ):
+        raise SchemaError(f"Field '{name}': TaggedUnion requires a union-typed field")
+    if markers.codec is not None:
+        btype = compile_binary_type(ann, name, role="field", wrap_constraints=False)
+        return _make_spec(
+            name, btype, ann, base, metadata, default, has_default, markers
+        )
 
     # Union / Optional.
-    origin = get_origin(base)
-    if origin is UnionType or origin is typing.Union:
+    if origin is TypesUnionType or origin is typing.Union:
+        if markers.const is not None:
+            raise SchemaError(
+                f"Field '{name}': Const is not supported for type {base!r}"
+            )
         args = get_args(base)
         non_none = tuple(a for a in args if a is not type(None))
         if len(non_none) == 1 and len(args) == 2:
             # Optional[X] -- an absent value has no wire representation,
             # so it is only meaningful behind a When guard. Without one,
             # encode would silently write nothing and decode would fail.
-            if spec.when is None:
+            if markers.when is None:
                 raise SchemaError(
                     f"Field '{name}': Optional field needs a When guard, "
                     'e.g. Annotated[X | None, When("flag", equals=True)]'
                 )
-            if spec.tagged_union is not None:
+            if markers.tagged_union is not None:
                 raise SchemaError(
                     f"Field '{name}': TaggedUnion requires a union-typed "
                     "field, not Optional"
                 )
             inner = _compile_one(cls, name, non_none[0])
             # Preserve outer markers.
-            inner.name = name
-            inner.annotation = ann
-            inner.when = spec.when or inner.when
-            inner.constraints = spec.constraints + inner.constraints
-            inner.default = spec.default
-            inner.has_default = spec.has_default
-            if inner.default is MISSING and not inner.has_default:
-                inner.has_default = True
-                inner.default = None
-            return inner
-        if spec.tagged_union is None:
+            merged_default = default
+            merged_has_default = has_default
+            if merged_default is MISSING and not merged_has_default:
+                merged_has_default = True
+                merged_default = None
+            return replace(
+                inner,
+                annotation=ann,
+                when=markers.when or inner.when,
+                constraints=tuple(markers.constraints) + inner.constraints,
+                default=merged_default,
+                has_default=merged_has_default,
+            )
+        if markers.tagged_union is None:
             raise SchemaError(
                 f"Field '{name}': union field needs TaggedUnion metadata, "
                 'e.g. Annotated[A | B, TaggedUnion(discriminator="kind", '
                 "variants={...})]"
             )
-        spec.kind = "union"
-        spec.union_types = args
-        return spec
+        return _make_spec(
+            name,
+            UnionType(args, markers.tagged_union),
+            ann,
+            base,
+            metadata,
+            default,
+            has_default,
+            markers,
+        )
 
-    # List / collections.
-    if origin is list or base is list:
-        args = get_args(base)
-        elem_ann = args[0] if args else Any
-        spec.kind = "list"
-        spec.element = elem_ann
-        spec.element_spec = _compile_element(elem_ann, name)
-        if spec.array is None and spec.terminated is None and spec.greedy is None:
-            raise SchemaError(
-                f"Field '{name}': list fields need Array(...), "
-                "Terminated(...), or Greedy() metadata, e.g. "
-                "Annotated[list[Float32], Array(count_prefix=UInt16)]"
+    # A bytes/str Const with no length mechanism takes its length from
+    # the constant itself, as before: the frame must exist before the
+    # wire type compiles, since a bare str/bytes has no frame.
+    default_frame: Frame | None = None
+    if markers.const is not None and _frame_from_markers(markers) is None:
+        const_value = markers.const.value
+        if isinstance(const_value, (bytes, bytearray)):
+            default_frame = FixedFrame(len(const_value))
+        elif type(const_value) is str:
+            default_frame = FixedFrame(
+                len(const_value.encode("utf-8")), encoding="utf-8"
             )
-        if spec.sized is not None:
-            raise SchemaError(
-                f"Field '{name}': Sized does not apply to list fields; "
-                "Array(count=...) or Array(count_prefix=...) sizes the list"
-            )
-        if spec.array is not None:
-            if spec.array.count is not None and spec.array.count_prefix is not None:
-                raise SchemaError(
-                    f"Field '{name}': Array cannot specify both count and "
-                    "count_prefix; pick one"
-                )
-            if isinstance(spec.array.count, int):
-                elem_bits = field_fixed_bits(spec.element_spec)
-                if elem_bits is not None and elem_bits % 8 == 0:
-                    spec.fixed_size = spec.array.count * (elem_bits // 8)
-        return spec
-
-    # Nested model.
-    if isinstance(base, type):
-        try:
-            from ..model import BinaryModel, BitModel
-
-            if issubclass(base, (BinaryModel, BitModel)):
-                spec.kind = "model"
-                spec.nested = base
-                spec.fixed_size = base.fixed_size()
-                return spec
-        except (ImportError, TypeError):
-            pass
-        if issubclass(base, enum.Enum):
-            spec.kind = "enum"
-            spec.enum_type = base
-            if spec.enum_field is None:
-                spec.enum_field = EnumField(_default_int_for_enum())
-            # Underlying size.
-            _underlying_base, underlying_meta = split_annotated(
-                spec.enum_field.underlying
-            )
-            for m in underlying_meta:
-                if isinstance(m, IntegerCodec):
-                    spec.int_spec = m
-                    spec.fixed_size = _int_fixed_size(spec)
-            return spec
-
-    # Primitive types.
-    if base is int:
-        if spec.kind == "bit":
-            return spec
-        if spec.int_spec is None and spec.varint_spec is None:
-            raise SchemaError(
-                f"Field '{name}': bare int needs a binary type "
-                "(e.g. UInt8, Int32, ULEB128, or Annotated[int, Bits(3)])"
-            )
-        if spec.kind == "":
-            spec.kind = "int"
-        spec.fixed_size = _int_fixed_size(spec)
-        return spec
-    if base is float:
-        if spec.float_spec is None:
-            raise SchemaError(
-                f"Field '{name}': bare float needs a binary type (e.g. Float32)"
-            )
-        spec.kind = "float"
-        spec.fixed_size = spec.float_spec.bits // 8
-        return spec
-    if base is bool:
-        spec.kind = "bool"
-        if spec.bits is not None:
-            spec.kind = "bit"
-        else:
-            spec.fixed_size = 1
-        return spec
-    if base is bytes:
-        spec.kind = "bytes"
-        if spec.fixed is not None:
-            spec.fixed_size = spec.fixed.length
-        return spec
-    if base is str:
-        if (
-            spec.fixed is None
-            and spec.prefixed is None
-            and spec.null_terminated is None
-            and spec.sized is None
-        ):
-            raise SchemaError(
-                f"Field '{name}': str needs Fixed, Prefixed, NullTerminated, or Sized metadata"
-            )
-        spec.kind = "str"
-        if spec.fixed is not None:
-            spec.fixed_size = spec.fixed.length
-        return spec
-
-    raise SchemaError(f"Field '{name}': unsupported type {ann!r}")
+    btype = compile_binary_type(
+        ann, name, role="field", default_frame=default_frame, wrap_constraints=False
+    )
+    is_derived = False
+    if markers.const is not None:
+        btype = _apply_const_btype(btype, base, markers.const, name)
+        is_derived = True
+    return _make_spec(
+        name,
+        btype,
+        ann,
+        base,
+        metadata,
+        default,
+        has_default,
+        markers,
+        is_derived=is_derived,
+    )
 
 
 def _same_when(a: When | None, b: When | None) -> bool:
@@ -963,12 +1240,8 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     for spec in specs:
         if spec.when is not None and spec.when.field is not None:
             ordered_refs.append((spec.name, spec.when.field))
-        if spec.sized is not None:
-            ordered_refs.append((spec.name, spec.sized.field))
-        if spec.array is not None and isinstance(spec.array.count, str):
-            ordered_refs.append((spec.name, spec.array.count))
-        if spec.tagged_union is not None:
-            ordered_refs.append((spec.name, spec.tagged_union.discriminator))
+        for ref in referenced_fields(spec.btype):
+            ordered_refs.append((spec.name, ref))
         if spec.length_of is not None:
             unordered_refs.append((spec.name, spec.length_of.field))
         if spec.count_of is not None:
@@ -1027,47 +1300,45 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     # A TaggedUnion marker only makes sense on a union-typed field, and
     # its variants must be models.
     for spec in specs:
-        if spec.tagged_union is not None and spec.kind != "union":
-            raise SchemaError(
-                f"Field '{spec.name}': TaggedUnion requires a union-typed field"
-            )
-        if spec.kind == "union" and spec.tagged_union is not None:
-            from ..model import BinaryModel, BitModel  # local import
+        btype = unwrap(spec.btype)
+        if not isinstance(btype, UnionType):
+            continue
+        tagged_union = btype.tagged_union
+        from ..model import BinaryModel, BitModel  # local import
 
-            # Forward references: a variant may be named as a string
-            # ("Branch") so a recursive union can name a class that is
-            # still being defined. Resolve it against the model's module.
-            for key, variant in list(spec.tagged_union.variants.items()):
-                if isinstance(variant, str):
-                    module = sys.modules.get(cls.__module__)
-                    resolved = getattr(module, variant, None) if module else None
-                    if resolved is None:
-                        raise SchemaError(
-                            f"Field '{spec.name}': TaggedUnion variant "
-                            f"{variant!r} is not defined in {cls.__module__}"
-                        )
-                    spec.tagged_union.variants[key] = resolved
-            for variant in spec.tagged_union.variants.values():
-                if not (
-                    isinstance(variant, type)
-                    and issubclass(variant, (BinaryModel, BitModel))
-                ):
+        # Forward references: a variant may be named as a string
+        # ("Branch") so a recursive union can name a class that is
+        # still being defined. Resolve it against the model's module.
+        for key, variant in list(tagged_union.variants.items()):
+            if isinstance(variant, str):
+                module = sys.modules.get(cls.__module__)
+                resolved = getattr(module, variant, None) if module else None
+                if resolved is None:
                     raise SchemaError(
                         f"Field '{spec.name}': TaggedUnion variant "
-                        f"{variant!r} is not a BinaryModel"
+                        f"{variant!r} is not defined in {cls.__module__}"
                     )
-            for arg in spec.union_types:
-                if arg is type(None):
-                    continue
-                arg_base, _ = split_annotated(arg)
-                if not (
-                    isinstance(arg_base, type)
-                    and issubclass(arg_base, (BinaryModel, BitModel))
-                ):
-                    raise SchemaError(
-                        f"Field '{spec.name}': union member {arg!r} is not "
-                        "a BinaryModel"
-                    )
+                tagged_union.variants[key] = resolved
+        for variant in tagged_union.variants.values():
+            if not (
+                isinstance(variant, type)
+                and issubclass(variant, (BinaryModel, BitModel))
+            ):
+                raise SchemaError(
+                    f"Field '{spec.name}': TaggedUnion variant "
+                    f"{variant!r} is not a BinaryModel"
+                )
+        for arg in btype.members:
+            if arg is type(None):
+                continue
+            arg_base, _ = split_annotated(arg)
+            if not (
+                isinstance(arg_base, type)
+                and issubclass(arg_base, (BinaryModel, BitModel))
+            ):
+                raise SchemaError(
+                    f"Field '{spec.name}': union member {arg!r} is not a BinaryModel"
+                )
 
     # Checksum rules: a checksum cannot cover another checksum (the
     # encoder would digest placeholder zeros), and it cannot cover a
@@ -1102,15 +1373,7 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     # both absent) or is the last field (so "to the end" is its own
     # data, not the following fields' bytes).
     for i, spec in enumerate(specs):
-        sized_ref = spec.sized.field if spec.sized is not None else None
-        count_ref = (
-            spec.array.count
-            if spec.array is not None and isinstance(spec.array.count, str)
-            else None
-        )
-        for ref in (sized_ref, count_ref):
-            if ref is None:
-                continue
+        for ref in size_references(spec.btype):
             target = specs_by_name[ref]
             if target.when is not None:
                 same_condition = _same_when(spec.when, target.when)
@@ -1127,11 +1390,10 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     # input, so it must be the last field or every field after it would
     # starve.
     for i, spec in enumerate(specs):
+        unwrapped = unwrap(spec.btype)
         if (
-            spec.kind == "bytes"
-            and spec.fixed is None
-            and spec.prefixed is None
-            and spec.sized is None
+            isinstance(unwrapped, BytesType)
+            and unwrapped.frame is None
             and i != len(specs) - 1
         ):
             raise SchemaError(
@@ -1139,7 +1401,11 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                 "Prefixed, or Sized reads to the end of the input and "
                 "must be the last field"
             )
-        if spec.kind == "list" and spec.greedy is not None and i != len(specs) - 1:
+        if (
+            isinstance(unwrapped, ListType)
+            and isinstance(unwrapped.count, CountGreedy)
+            and i != len(specs) - 1
+        ):
             raise SchemaError(
                 f"Field '{spec.name}': a Greedy list reads to the end of "
                 "the input and must be the last field"
@@ -1147,7 +1413,7 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
 
 
 __all__ = [
+    "compile_binary_type",
     "compile_fields",
-    "effective_byte_order",
     "prefix_spec",
 ]
