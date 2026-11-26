@@ -9,8 +9,8 @@ from binal import (
     BinaryModel,
     Bool8,
     Const,
-    Fixed,
     Float32,
+    Padded,
     UInt8,
     UInt16,
 )
@@ -83,9 +83,9 @@ def test_const_bytes_length_inferred():
     assert M().encode() == b"ABCD"
 
 
-def test_const_with_explicit_fixed():
+def test_const_with_explicit_padded():
     class M(BinaryModel):
-        tag: Annotated[bytes, Const(b"AB"), Fixed(4)]
+        tag: Annotated[bytes, Const(b"AB"), Padded(4)]
 
     assert M().encode() == b"AB\x00\x00"
     assert M.decode(b"AB\x00\x00").tag == b"AB"

@@ -338,7 +338,7 @@ def _decode_model_value(
     path: str,
     values: dict[str, Any],
 ) -> Any:
-    """Decode a nested model value, honoring a Prefixed/Sized/Fixed frame.
+    """Decode a nested model value, honoring a Prefixed/Sized/Exact frame.
 
     A bounded model is read as exactly the framed bytes and must
     consume all of them; an unframed model decodes directly from the
@@ -461,14 +461,13 @@ def decode_value(
                     length = _read_prefix(reader, prefix, byte_order, path)
                     _check_field_length(reader, length, path)
                     return reader.read_bytes(length, path)
-                case FixedFrame(length=length):
+                case FixedFrame(length=length, exact=exact, pad=pad, strip=strip):
                     raw = reader.read_bytes(length, path)
-                    # Fixed bytes are zero-padded on encode; strip the
-                    # padding so decode(encode(x)) == x. Values with
-                    # meaningful trailing zero bytes need Prefixed or
-                    # Sized instead. (Splitting Fixed into exact/padded
-                    # representations is a later phase, §7.)
-                    return raw.rstrip(b"\x00")
+                    if exact:
+                        # Exact bytes are data: no stripping, no
+                        # validation of trailing bytes.
+                        return raw
+                    return raw.rstrip(pad) if strip else raw
                 case SizedFrame(field=field_name):
                     length = values.get(field_name)
                     if length is None:
@@ -497,8 +496,23 @@ def decode_value(
                     _check_field_length(reader, length, path)
                     raw = reader.read_bytes(length, path)
                     return _decode_str(raw, encoding, path)
-                case FixedFrame(length=length):
+                case FixedFrame(length=length, exact=exact, pad=pad, strip=strip):
                     raw = reader.read_bytes(length, path)
+                    if exact:
+                        # Exact strings decode exactly `length` bytes:
+                        # no NUL splitting, no stripping.
+                        return _decode_str(raw, encoding, path)
+                    if not strip:
+                        # Padded with strip=False preserves the field
+                        # as decoded, padding included.
+                        return _decode_str(raw, encoding, path)
+                    if pad != b"\x00":
+                        # A non-NUL pad strips trailing pad characters
+                        # (the compiler guarantees the pad decodes to
+                        # exactly one character).
+                        return _decode_str(raw, encoding, path).rstrip(
+                            pad.decode(encoding)
+                        )
                     if encoding in (
                         "utf-16",
                         "utf-16-le",

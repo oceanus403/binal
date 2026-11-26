@@ -14,9 +14,10 @@ Shape of the hierarchy:
   :class:`VarIntType`, :class:`BitType`, :class:`EnumType`.
 - *Framed* types say how a variable-length value is delimited:
   :class:`BytesType` / :class:`StrType` carry a :class:`Frame`
-  (``Fixed`` | ``Prefixed`` | ``Sized`` | ``NullTerminated``), and
-  :class:`ModelType` carries an optional frame too. A bytes field
-  with no frame reads to the end of the input.
+  (``Exact``/``Padded`` | ``Prefixed`` | ``Sized`` |
+  ``NullTerminated``), and :class:`ModelType` carries an optional
+  frame too. A bytes field with no frame reads to the end of the
+  input.
 - *Composite* types recurse: :class:`ListType` (element +
   :class:`ListCount`), :class:`ModelType`, :class:`CodecType`
   (codec + storage :class:`BinaryType`), :class:`UnionType`.
@@ -55,10 +56,23 @@ class _HasFixedSize(Protocol):
 # -- Frames: how a variable-length value is delimited -----------------------
 @dataclass(frozen=True)
 class FixedFrame:
-    """Exactly ``length`` bytes (padded with zeros on encode)."""
+    """Exactly ``length`` bytes on the wire.
+
+    ``exact`` is the :class:`~binal.fields.Exact` rule: the value is
+    always exactly ``length`` bytes -- decode returns them as-is and
+    encode requires ``len(value) == length``. When ``exact`` is
+    False, this is the :class:`~binal.fields.Padded` rule: encode
+    pads a short value with the ``pad`` pattern, and decode strips
+    trailing pad bytes when ``strip`` is True. Nested-model frames
+    and ``Padding`` fields always consume exactly ``length`` bytes,
+    so ``exact``/``pad``/``strip`` do not change their behaviour.
+    """
 
     length: int
     encoding: str | None = None
+    exact: bool = False
+    pad: bytes = b"\x00"
+    strip: bool = True
 
 
 @dataclass(frozen=True)
@@ -417,7 +431,7 @@ def is_unbounded_greedy(
 
     A greedy bytes field (no frame) or a greedy list runs to the end
     of whatever reader it is decoded from. Inside a bounded frame
-    (``Prefixed``/``Sized``/``Fixed``) it ends at the frame instead,
+    (``Prefixed``/``Sized``/``Exact``/``Padded``) it ends at the frame instead,
     so it is not greedy to EOF. ``nested_specs`` maps a model class to
     its fields' types; recursive models are visited once -- a model
     class already on the recursion stack has its fields walked by the

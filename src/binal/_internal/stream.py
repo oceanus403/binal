@@ -42,7 +42,7 @@ def has_greedy_bytes(cls: type[BinaryModel]) -> bool:
     only ends at EOF. The check walks the model's binary types
     recursively -- through nested models, lists of models, unions,
     and codec storages -- but a greedy field inside a
-    ``Prefixed``/``Sized``/``Fixed`` frame ends at the frame, not at
+    ``Prefixed``/``Sized``/``Exact``/``Padded`` frame ends at the frame, not at
     EOF, and does not count.
     """
 

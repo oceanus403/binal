@@ -22,12 +22,13 @@ from binal import (
     Const,
     CountOf,
     EnumField,
-    Fixed,
+    Exact,
     Float16,
     Float32,
     Int8,
     Int16,
     LengthOf,
+    Padded,
     Padding,
     Prefixed,
     Range,
@@ -125,11 +126,11 @@ def test_f3_negative_count_rejected():
         MArrNeg.decode(b"\xff\xff\x01\x02\x03")
 
 
-def test_f3_negative_fixed_padding_schema_error():
+def test_f3_negative_exact_padding_schema_error():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            data: Annotated[bytes, Fixed(-1)]
+            data: Annotated[bytes, Exact(-1)]
 
     with pytest.raises(SchemaError):
 
@@ -211,9 +212,9 @@ def test_f6_signed_bits_range_checked():
 # -- F7: fixed bytes round-trip ----------------------------------------------
 
 
-def test_f7_fixed_bytes_round_trip():
+def test_f7_padded_bytes_round_trip():
     class FixB(BinaryModel):
-        data: Annotated[bytes, Fixed(4)]
+        data: Annotated[bytes, Padded(4)]
 
     assert FixB.decode(FixB(data=b"ab").encode()).data == b"ab"
     assert FixB.decode(FixB(data=b"abcd").encode()).data == b"abcd"
@@ -238,7 +239,7 @@ def test_m1_encode_rejects_coercions():
             MBool(b=bad)  # type: ignore[arg-type]
 
     class MStr(BinaryModel):
-        s: Annotated[str, Fixed(4)]
+        s: Annotated[str, Padded(4)]
 
     with pytest.raises(ValidationError):
         MStr(s=123)  # type: ignore[arg-type]
@@ -762,7 +763,7 @@ def test_m9_greedy_bytes_not_last_is_schema_error():
 
 def test_m13_fixed_str_nonzero_after_nul_rejected():
     class MS(BinaryModel):
-        s: Annotated[str, Fixed(4)]
+        s: Annotated[str, Padded(4)]
 
     with pytest.raises(DecodeError):
         MS.decode(b"ab\x00c")

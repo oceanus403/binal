@@ -21,15 +21,72 @@ class Prefixed:
         return f"Prefixed({self.prefix_type!r}, encoding={self.encoding!r})"
 
 
-class Fixed:
-    """Fixed-length field, padded with zero bytes."""
+class Exact:
+    """Exact-length field: the value is always exactly ``length`` bytes.
+
+    For ``bytes``: decode returns exactly ``length`` bytes, with no
+    stripping and no validation of trailing bytes; encode requires
+    ``len(value) == length`` (a short value is *not* silently padded
+    -- padding is a different operation, see :class:`Padded`).
+    For ``str``: decode decodes exactly ``length`` bytes, with no
+    NUL splitting or stripping; encode requires the encoded form to
+    be exactly ``length`` bytes. For a nested model: the frame is
+    exactly ``length`` bytes and the model must consume all of them.
+
+    The same marker means the same thing for ``bytes`` and ``str``:
+
+    =================  =================  ==================
+    marker             bytes              str
+    =================  =================  ==================
+    ``Exact(n)``       exactly ``n``      exactly ``n`` bytes,
+                       bytes, no strip    decoded as-is
+    ``Padded(n)``      ``n`` bytes,       ``n`` bytes, NUL
+                       NUL-pad on encode  terminated/padded
+                       (``strip`` decides  (``strip`` decides
+                       decode stripping)   decode stripping)
+    =================  =================  ==================
+    """
 
     def __init__(self, length: int, encoding: str | None = None) -> None:
         self.length = length
         self.encoding = encoding
 
     def __repr__(self) -> str:
-        return f"Fixed({self.length!r}, encoding={self.encoding!r})"
+        return f"Exact({self.length!r}, encoding={self.encoding!r})"
+
+
+class Padded:
+    """Fixed-length field with explicit padding.
+
+    ``Padded(length, pad=b"\\x00", strip=True)`` reproduces the old
+    ``Fixed`` behaviour: encode pads a short value with ``pad`` (the
+    pad pattern repeats to fill the field) and decode strips trailing
+    pad bytes when ``strip`` is True, preserving them when it is
+    False. For ``str`` with the default NUL pad, decode splits at
+    the first NUL and raises if non-zero bytes follow it (multi-byte
+    encodings strip trailing NUL characters instead); with a
+    non-NUL pad the decoded string is stripped of trailing pad
+    characters instead. A ``Padded`` field on a nested model behaves
+    exactly like :class:`Exact` (the frame must be fully consumed).
+    """
+
+    def __init__(
+        self,
+        length: int,
+        pad: bytes = b"\x00",
+        strip: bool = True,
+        encoding: str | None = None,
+    ) -> None:
+        self.length = length
+        self.pad = pad
+        self.strip = strip
+        self.encoding = encoding
+
+    def __repr__(self) -> str:
+        return (
+            f"Padded({self.length!r}, pad={self.pad!r}, "
+            f"strip={self.strip!r}, encoding={self.encoding!r})"
+        )
 
 
 class NullTerminated:
@@ -302,11 +359,12 @@ __all__ = [
     "Const",
     "CountOf",
     "EnumField",
-    "Fixed",
+    "Exact",
     "Greedy",
     "LengthOf",
     "NullTerminated",
     "Offset",
+    "Padded",
     "Padding",
     "Prefixed",
     "Sized",

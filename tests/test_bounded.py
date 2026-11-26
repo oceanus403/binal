@@ -6,7 +6,7 @@ import pytest
 
 from binal import (
     BinaryModel,
-    Fixed,
+    Exact,
     LengthOf,
     Prefixed,
     Sized,
@@ -62,20 +62,20 @@ def test_sized_nested_model_round_trips():
     assert OuterSized.decode(enc) == o
 
 
-class OuterFixed(BinaryModel):
-    inner: Annotated[Inner, Fixed(2)]
+class OuterExact(BinaryModel):
+    inner: Annotated[Inner, Exact(2)]
 
 
-def test_fixed_nested_model_round_trips():
-    o = OuterFixed(inner=Inner(x=5, y=6))
+def test_exact_nested_model_round_trips():
+    o = OuterExact(inner=Inner(x=5, y=6))
     enc = o.encode()
     assert enc == bytes.fromhex("0506")
-    assert OuterFixed.decode(enc) == o
+    assert OuterExact.decode(enc) == o
 
 
-def test_fixed_nested_model_wrong_size_rejected():
+def test_exact_nested_model_wrong_size_rejected():
     class Bad(BinaryModel):
-        inner: Annotated[Inner, Fixed(3)]
+        inner: Annotated[Inner, Exact(3)]
 
     with pytest.raises(ValidationError):
         Bad(inner=Inner(x=1, y=2)).encode()

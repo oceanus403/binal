@@ -6,7 +6,7 @@ import pytest
 
 from binal import (
     BinaryModel,
-    Fixed,
+    Exact,
     Offset,
     Prefixed,
     UInt8,
@@ -45,8 +45,8 @@ def test_offset_relative_to_self():
 
 class Gap(BinaryModel):
     off: Annotated[UInt16, Offset("data")]
-    gap: Annotated[bytes, Fixed(3)]
-    data: Annotated[bytes, Fixed(2)]
+    gap: Annotated[bytes, Exact(3)]
+    data: Annotated[bytes, Exact(2)]
 
 
 def test_offset_round_trip_sequential():
@@ -77,7 +77,7 @@ def test_offset_target_must_be_declared_after():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            data: Annotated[bytes, Fixed(2)]
+            data: Annotated[bytes, Exact(2)]
             off: Annotated[UInt16, Offset("data")]
 
 
@@ -86,7 +86,7 @@ def test_offset_field_needs_an_integer_type():
 
         class Bad(BinaryModel):
             off: Annotated[bytes, Offset("data")]
-            data: Annotated[bytes, Fixed(2)]
+            data: Annotated[bytes, Exact(2)]
 
 
 def test_offset_target_must_exist():
@@ -94,7 +94,7 @@ def test_offset_target_must_exist():
 
         class Bad(BinaryModel):
             off: Annotated[UInt16, Offset("nope")]
-            data: Annotated[bytes, Fixed(2)]
+            data: Annotated[bytes, Exact(2)]
 
 
 def test_offset_is_derived_not_a_constructor_arg():

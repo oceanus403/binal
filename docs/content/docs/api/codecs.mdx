@@ -30,7 +30,7 @@ class Event(BinaryModel, byte_order="big"):
     timestamp: Timestamp
 ```
 
-A codec's storage width and length come from the storage annotation's own markers when it has them, and otherwise are inherited from the field — so `Annotated[str, UpperCodec(), Prefixed(UInt8)]` (bytes storage) and `Annotated[int, RaisingCodec(), UInt8]` (int storage, width from the field) both work. An int-storage codec requires an integer type on the field or on the storage annotation. A codec's storage must be self-delimiting: bytes or str storage needs `Fixed`, `Prefixed`, `NullTerminated`, or `Sized`.
+A codec's storage width and length come from the storage annotation's own markers when it has them, and otherwise are inherited from the field — so `Annotated[str, UpperCodec(), Prefixed(UInt8)]` (bytes storage) and `Annotated[int, RaisingCodec(), UInt8]` (int storage, width from the field) both work. An int-storage codec requires an integer type on the field or on the storage annotation. A codec's storage must be self-delimiting: bytes or str storage needs `Exact`, `Padded`, `Prefixed`, `NullTerminated`, or `Sized`.
 
 ## Codec primitives
 

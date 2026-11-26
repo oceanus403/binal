@@ -37,11 +37,12 @@ from ..fields import (
     Const,
     CountOf,
     EnumField,
-    Fixed,
+    Exact,
     Greedy,
     LengthOf,
     NullTerminated,
     Offset,
+    Padded,
     Padding,
     Prefixed,
     Sized,
@@ -140,7 +141,8 @@ class _Markers:
     """
 
     prefixed: Prefixed | None = None
-    fixed: Fixed | None = None
+    exact: Exact | None = None
+    padded: Padded | None = None
     null_terminated: NullTerminated | None = None
     array: Array | None = None
     enum_field: EnumField | None = None
@@ -170,8 +172,10 @@ def _collect_markers(metadata: tuple[Any, ...]) -> _Markers:
     for meta in metadata:
         if isinstance(meta, Prefixed):
             markers.prefixed = meta
-        elif isinstance(meta, Fixed):
-            markers.fixed = meta
+        elif isinstance(meta, Exact):
+            markers.exact = meta
+        elif isinstance(meta, Padded):
+            markers.padded = meta
         elif isinstance(meta, NullTerminated):
             markers.null_terminated = meta
         elif isinstance(meta, Array):
@@ -217,18 +221,27 @@ def _frame_from_markers(markers: _Markers) -> Frame | None:
     """The framing a set of markers declares, or None.
 
     For a nested model several framing markers may be present; the
-    decode/encode precedence is Prefixed, then Fixed, then Sized
-    (the order the old field/element/storage branches checked them).
-    For bytes/str at most one marker may be present (checked by
-    :func:`_validate_framing`), so the precedence never fires there.
+    decode/encode precedence is Prefixed, then Exact, then Padded,
+    then Sized (the order the old field/element/storage branches
+    checked them). For bytes/str at most one marker may be present
+    (checked by :func:`_validate_framing`), so the precedence never
+    fires there.
     """
     if markers.prefixed is not None:
         return PrefixedFrame(
             prefix_spec(markers.prefixed.prefix_type),
             markers.prefixed.encoding,
         )
-    if markers.fixed is not None:
-        return FixedFrame(markers.fixed.length, markers.fixed.encoding)
+    if markers.exact is not None:
+        return FixedFrame(markers.exact.length, markers.exact.encoding, exact=True)
+    if markers.padded is not None:
+        return FixedFrame(
+            markers.padded.length,
+            markers.padded.encoding,
+            exact=False,
+            pad=markers.padded.pad,
+            strip=markers.padded.strip,
+        )
     if markers.sized is not None:
         return SizedFrame(markers.sized.field)
     if markers.null_terminated is not None:
@@ -238,16 +251,24 @@ def _frame_from_markers(markers: _Markers) -> Frame | None:
 
 def _validate_framing(markers: _Markers, base: Any, name: str) -> None:
     """Reject contradictory or degenerate framing markers."""
-    if markers.fixed is not None and markers.fixed.length < 0:
+    if markers.exact is not None and markers.exact.length < 0:
         raise SchemaError(
-            f"Field '{name}': Fixed length must be at least 0, "
-            f"got {markers.fixed.length}"
+            f"Field '{name}': Exact length must be at least 0, "
+            f"got {markers.exact.length}"
         )
+    if markers.padded is not None and markers.padded.length < 0:
+        raise SchemaError(
+            f"Field '{name}': Padded length must be at least 0, "
+            f"got {markers.padded.length}"
+        )
+    if markers.padded is not None and not markers.padded.pad:
+        raise SchemaError(f"Field '{name}': Padded pad must not be empty")
     if base is bytes or base is str:
         mechanisms = [
             label
             for label, marker in (
-                ("Fixed", markers.fixed),
+                ("Exact", markers.exact),
+                ("Padded", markers.padded),
                 ("Prefixed", markers.prefixed),
                 ("NullTerminated", markers.null_terminated),
                 ("Sized", markers.sized),
@@ -766,14 +787,14 @@ def compile_binary_type(
         if frame is None:
             if role == "element":
                 raise SchemaError(
-                    f"Field '{name}': bytes list elements need Fixed, "
-                    "Prefixed, or Sized framing, e.g. "
-                    "Annotated[bytes, Fixed(4)]"
+                    f"Field '{name}': bytes list elements need Exact, "
+                    "Padded, Prefixed, or Sized framing, e.g. "
+                    "Annotated[bytes, Exact(4)]"
                 )
             if role == "storage":
                 raise SchemaError(
-                    f"Field '{name}': codec storage for bytes needs Fixed, "
-                    "Prefixed, or Sized metadata"
+                    f"Field '{name}': codec storage for bytes needs Exact, "
+                    "Padded, Prefixed, or Sized metadata"
                 )
         return _finish(BytesType(frame), markers, name, wrap_constraints)
     if base is str:
@@ -781,21 +802,37 @@ def compile_binary_type(
         if frame is None:
             if role == "element":
                 raise SchemaError(
-                    f"Field '{name}': str list elements need Fixed, "
-                    "Prefixed, NullTerminated, or Sized framing"
+                    f"Field '{name}': str list elements need Exact, "
+                    "Padded, Prefixed, NullTerminated, or Sized framing"
                 )
             if role == "storage":
                 raise SchemaError(
-                    f"Field '{name}': codec storage for str needs Fixed, "
-                    "Prefixed, NullTerminated, or Sized metadata"
+                    f"Field '{name}': codec storage for str needs Exact, "
+                    "Padded, Prefixed, NullTerminated, or Sized metadata"
                 )
             raise SchemaError(
-                f"Field '{name}': str needs Fixed, Prefixed, "
+                f"Field '{name}': str needs Exact, Padded, Prefixed, "
                 "NullTerminated, or Sized metadata"
             )
         encoding = "utf-8"
         if isinstance(frame, (FixedFrame, PrefixedFrame, NullTerminatedFrame)):
             encoding = frame.encoding or "utf-8"
+        if isinstance(frame, FixedFrame) and not frame.exact and frame.pad != b"\x00":
+            # A non-NUL pad on a str field strips trailing pad
+            # *characters* after decoding, so the pad must decode to
+            # exactly one character in the field's encoding.
+            try:
+                pad_text = frame.pad.decode(encoding)
+            except (UnicodeDecodeError, LookupError) as exc:
+                raise SchemaError(
+                    f"Field '{name}': Padded pad {frame.pad!r} does not "
+                    f"decode as {encoding}"
+                ) from exc
+            if len(pad_text) != 1:
+                raise SchemaError(
+                    f"Field '{name}': Padded pad {frame.pad!r} must decode "
+                    f"to exactly one {encoding} character, got {pad_text!r}"
+                )
         return _finish(StrType(frame, encoding), markers, name, wrap_constraints)
 
     if role == "element":
@@ -1051,12 +1088,20 @@ def _apply_const_btype(
         if not isinstance(value, (bytes, bytearray)):
             raise SchemaError(f"Field '{name}': Const value {value!r} is not bytes")
         if isinstance(unwrapped, BytesType) and unwrapped.frame is None:
-            return BytesType(FixedFrame(len(value)))
+            # A constant is exact data: its trailing bytes are part of
+            # the value, so it infers Exact, not Padded (D2: a
+            # Const(b"\x01\x00") used to fail its own decode because
+            # the old Fixed inference stripped the trailing NUL
+            # before the constant comparison).
+            return BytesType(FixedFrame(len(value), exact=True))
     elif base is str:
         if type(value) is not str:
             raise SchemaError(f"Field '{name}': Const value {value!r} is not a str")
         if isinstance(unwrapped, StrType) and unwrapped.frame is None:
-            return StrType(FixedFrame(len(value.encode("utf-8"))), unwrapped.encoding)
+            return StrType(
+                FixedFrame(len(value.encode("utf-8")), exact=True),
+                unwrapped.encoding,
+            )
     elif isinstance(base, type) and issubclass(base, enum.Enum):
         if isinstance(unwrapped, EnumType) and not isinstance(value, base):
             raise SchemaError(
@@ -1234,15 +1279,16 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
 
     # A bytes/str Const with no length mechanism takes its length from
     # the constant itself, as before: the frame must exist before the
-    # wire type compiles, since a bare str/bytes has no frame.
+    # wire type compiles, since a bare str/bytes has no frame. The
+    # inferred frame is Exact (see _apply_const_btype).
     default_frame: Frame | None = None
     if markers.const is not None and _frame_from_markers(markers) is None:
         const_value = markers.const.value
         if isinstance(const_value, (bytes, bytearray)):
-            default_frame = FixedFrame(len(const_value))
+            default_frame = FixedFrame(len(const_value), exact=True)
         elif type(const_value) is str:
             default_frame = FixedFrame(
-                len(const_value.encode("utf-8")), encoding="utf-8"
+                len(const_value.encode("utf-8")), encoding="utf-8", exact=True
             )
     btype = compile_binary_type(
         ann, name, role="field", default_frame=default_frame, wrap_constraints=False
@@ -1447,8 +1493,8 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
             and i != len(specs) - 1
         ):
             raise SchemaError(
-                f"Field '{spec.name}': a bytes field without Fixed, "
-                "Prefixed, or Sized reads to the end of the input and "
+                f"Field '{spec.name}': a bytes field without Exact, "
+                "Padded, Prefixed, or Sized reads to the end of the input and "
                 "must be the last field"
             )
         if (

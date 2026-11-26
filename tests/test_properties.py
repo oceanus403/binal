@@ -15,7 +15,6 @@ from binal import (
     BinaryModel,
     BitModel,
     Bits,
-    Fixed,
     Float16,
     Float32,
     Float64,
@@ -24,6 +23,7 @@ from binal import (
     Int24,
     Int32,
     Int64,
+    Padded,
     Prefixed,
     UInt8,
     UInt16,
@@ -69,8 +69,8 @@ class _Bits(BitModel):
 
 class _Bytes(BinaryModel):
     data: Annotated[bytes, Prefixed(UInt16)]
-    text: Annotated[str, Fixed(4)]
-    raw: Annotated[bytes, Fixed(3)]
+    text: Annotated[str, Padded(4)]
+    raw: Annotated[bytes, Padded(3)]
 
 
 class _List(BinaryModel):
@@ -150,7 +150,7 @@ def test_bits_round_trip(a, b, c):
     text=st.text(
         alphabet=st.characters(min_codepoint=32, max_codepoint=126), max_size=4
     ),
-    # Fixed(3) bytes decode strips trailing NUL padding, so only values
+    # Padded(3) bytes decode strips trailing NUL padding, so only values
     # without trailing zeros round-trip; that is the documented tradeoff.
     raw=st.binary(min_size=3, max_size=3).filter(lambda b: not b.endswith(b"\x00")),
 )
@@ -159,7 +159,7 @@ def test_bytes_round_trip(data, text, raw):
     out = _Bytes.decode(m.encode())
     assert out.data == data
     assert out.raw == raw
-    # Fixed(4) str pads with NULs, which decode strips.
+    # Padded(4) str pads with NULs, which decode strips.
     assert out.text == text.ljust(4).rstrip("\x00")
 
 

@@ -20,7 +20,7 @@ from binal import (
     BinaryModel,
     Checksum,
     Codec,
-    Fixed,
+    Exact,
     LengthOf,
     Prefixed,
     Range,
@@ -280,7 +280,7 @@ class Point(BinaryModel):
 
 
 class Blob(BinaryModel):
-    data: Annotated[bytes, Fixed(2)]
+    data: Annotated[bytes, Exact(2)]
 
 
 def test_hash_consistent_with_eq():
@@ -319,7 +319,7 @@ def test_dangling_sized_and_array_are_schema_errors():
     with pytest.raises(SchemaError):
 
         class BadArrayBytes(BinaryModel):
-            x: Annotated[bytes, Fixed(2), Array(2)]
+            x: Annotated[bytes, Exact(2), Array(2)]
 
     with pytest.raises(SchemaError):
 

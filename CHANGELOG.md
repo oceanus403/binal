@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Exact-length binary data: `Exact(length)` for values that are
+  always exactly `length` bytes (decode returns them as-is, with no
+  stripping; encode requires `len(value) == length`) and
+  `Padded(length, pad=b"\x00", strip=True)` for explicitly padded
+  data (encode pads with the pad pattern, decode strips trailing
+  pad bytes when `strip` is True). The same marker means the same
+  thing for `bytes` and `str`. `Const` now infers `Exact`, so a
+  constant such as `Const(b"\x01\x00")` round-trips.
 - Static typing for model constructors: `BinaryModel` is decorated
   with `typing.dataclass_transform`, so type checkers synthesize the
   constructor from the field declarations -- accurate parameter names,
@@ -26,6 +34,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Consumer-facing static typing tests (`tests/test_typing.py`) run
   Pyright over fixture files using only the public API and assert the
   expected errors and inferred types.
+
+### Removed
+
+- `Fixed` is removed; use `Exact` for exact-length data and
+  `Padded` for explicitly padded data. `Fixed` previously padded
+  with NULs on encode and stripped them on decode, so a `bytes`
+  value with meaningful trailing zeros (e.g. `b"\x01\x02\x00\x00"`)
+  did not survive a round-trip. Keeping the name with new semantics
+  would have silently changed existing users' wire values, so the
+  split is a removal instead: `Fixed(n)` on a field that relied on
+  padding/stripping becomes `Padded(n)` with identical bytes, and
+  `Fixed(n)` on a nested-model frame becomes `Exact(n)`.
 
 ## [0.3.0] - 2026-11-26
 

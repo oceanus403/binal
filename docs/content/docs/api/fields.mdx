@@ -52,18 +52,36 @@ class Message(BinaryModel, byte_order="big"):
     text: Annotated[str, Prefixed(UInt16, encoding="utf-8")]
 ```
 
-### `Fixed`
+### `Exact`
 
-`Fixed(n)` is a fixed-length field padded with zero bytes. On decode, a fixed bytes field strips trailing zero padding, and a fixed string validates that there are no non-zero bytes after the first NUL (UTF-16/32 strings strip trailing NUL characters instead). Values with meaningful trailing zeros need `Prefixed` or `Sized`.
+`Exact(n)` is an exact-length field: the value is always exactly `n` bytes. On decode, an exact bytes field returns all `n` bytes as-is (trailing zeros are data, not padding), and an exact string decodes all `n` bytes with no NUL splitting or stripping. On encode, a value whose length is not exactly `n` raises `ValidationError` -- a short value is never silently padded.
 
 ```python
 from typing import Annotated
 
-from binal import BinaryModel, Fixed
+from binal import BinaryModel, Exact
 
 
 class Record(BinaryModel, byte_order="big"):
-    tag: Annotated[bytes, Fixed(4)]
+    tag: Annotated[bytes, Exact(4)]
+
+
+Record(tag=b"AB\x00\x00").encode()  # b'AB\x00\x00'
+Record.decode(b"AB\x00\x00").tag  # b'AB\x00\x00'
+```
+
+### `Padded`
+
+`Padded(n, pad=b"\x00", strip=True)` is a fixed-length field with explicit padding: encode pads a short value with `pad` (repeated to fill the field) and decode strips trailing pad bytes when `strip` is True, preserving them when it is False. For strings with the default NUL pad, decode splits at the first NUL and raises if non-zero bytes follow it (UTF-16/32 strings strip trailing NUL characters instead).
+
+```python
+from typing import Annotated
+
+from binal import BinaryModel, Padded
+
+
+class Record(BinaryModel, byte_order="big"):
+    tag: Annotated[bytes, Padded(4)]
 
 
 Record(tag=b"AB").encode()  # b'AB\x00\x00'

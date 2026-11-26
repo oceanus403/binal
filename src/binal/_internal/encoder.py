@@ -55,6 +55,14 @@ from .spec import FieldSpec
 from .validate import validate_model
 
 
+def _pad_bytes(pad: bytes, n: int) -> bytes:
+    """``n`` bytes of the ``pad`` pattern, repeated and truncated."""
+    if n <= 0:
+        return b""
+    repeats = (n + len(pad) - 1) // len(pad)
+    return (pad * repeats)[:n]
+
+
 def _check_one_constraint(constraint: Any, value: Any, path: str) -> None:
     try:
         ok = constraint.check(value)
@@ -136,7 +144,7 @@ def _encode_model_value(
     path: str,
     values: dict[str, Any],
 ) -> None:
-    """Encode a nested model value, honoring a Prefixed/Sized/Fixed frame.
+    """Encode a nested model value, honoring a Prefixed/Sized/Exact frame.
 
     A bounded model is encoded to a temporary writer first, so its
     length is known before the frame is written; an unframed model
@@ -261,15 +269,28 @@ def encode_value(
                 case PrefixedFrame(prefix=prefix):
                     _write_prefix(writer, prefix, len(raw), byte_order, path)
                     writer.write_bytes(raw)
-                case FixedFrame(length=length):
-                    if len(raw) > length:
-                        raise ValidationError(
-                            "",
-                            path=path,
-                            expected=f"length at most {length}",
-                            received=len(raw),
-                        )
-                    writer.write_bytes(raw + b"\x00" * (length - len(raw)))
+                case FixedFrame(length=length, exact=exact, pad=pad):
+                    if exact:
+                        # Exact bytes: a short value is not silently
+                        # padded (padding is Padded's job), and a long
+                        # value is not truncated.
+                        if len(raw) != length:
+                            raise ValidationError(
+                                "",
+                                path=path,
+                                expected=f"length {length}",
+                                received=len(raw),
+                            )
+                        writer.write_bytes(raw)
+                    else:
+                        if len(raw) > length:
+                            raise ValidationError(
+                                "",
+                                path=path,
+                                expected=f"length at most {length}",
+                                received=len(raw),
+                            )
+                        writer.write_bytes(raw + _pad_bytes(pad, length - len(raw)))
                 case SizedFrame(field=field_name):
                     expected_len = values.get(field_name)
                     if expected_len is not None and len(raw) != expected_len:
@@ -300,15 +321,25 @@ def encode_value(
                 case PrefixedFrame(prefix=prefix):
                     _write_prefix(writer, prefix, len(raw), byte_order, path)
                     writer.write_bytes(raw)
-                case FixedFrame(length=length):
-                    if len(raw) > length:
-                        raise ValidationError(
-                            "",
-                            path=path,
-                            expected=f"length at most {length}",
-                            received=len(raw),
-                        )
-                    writer.write_bytes(raw + b"\x00" * (length - len(raw)))
+                case FixedFrame(length=length, exact=exact, pad=pad):
+                    if exact:
+                        if len(raw) != length:
+                            raise ValidationError(
+                                "",
+                                path=path,
+                                expected=f"length {length}",
+                                received=len(raw),
+                            )
+                        writer.write_bytes(raw)
+                    else:
+                        if len(raw) > length:
+                            raise ValidationError(
+                                "",
+                                path=path,
+                                expected=f"length at most {length}",
+                                received=len(raw),
+                            )
+                        writer.write_bytes(raw + _pad_bytes(pad, length - len(raw)))
                 case NullTerminatedFrame():
                     if b"\x00" in raw:
                         raise ValidationError(

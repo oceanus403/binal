@@ -2,11 +2,27 @@
 
 Every model below is encoded and its bytes compared against a literal
 captured from the pre-refactor implementation (0.3.0 + typing phase).
-A one-bit change in ``Bits`` packing or a one-byte change in ``Fixed``
-padding is a silent breaking change for existing users' files, so this
-test must pass unchanged throughout the unified-representation
-refactor. If it fails, the refactor changed the wire format: stop and
-fix the refactor, not the expectations.
+A one-bit change in ``Bits`` packing or a one-byte change in ``Exact``/
+``Padded`` padding is a silent breaking change for existing users'
+files, so this test must pass unchanged throughout the
+unified-representation refactor. If it fails, the refactor changed
+the wire format: stop and fix the refactor, not the expectations.
+
+0.4.0 migration note (``Fixed`` split): the models below used
+``Fixed`` in 0.3.0. They were migrated deliberately, keeping the
+*exact same golden bytes*:
+
+- ``GBytes.fixed`` / ``GStrs.fixed``: ``Fixed(4)`` -> ``Padded(4)``.
+  The values (``b"\\x01\\x02"``, ``"ab"``) are shorter than the field
+  and rely on NUL padding + stripping on decode -- the ``Padded``
+  rule, not ``Exact``.
+- ``GNested.fixed``: ``Fixed(3)`` -> ``Exact(3)``. A nested-model
+  frame must be fully consumed either way; ``Exact`` states that.
+- ``HexCodec`` storage: ``Fixed(4)`` -> ``Padded(4)``, preserving
+  the old decode (trailing NULs stripped) for a codec whose storage
+  was ``Fixed`` before.
+
+No other model's bytes changed: ``EXPECTED`` below is untouched.
 
 To re-capture (only when the wire format intentionally changes, in a
 later phase, with a changelog entry)::
@@ -36,7 +52,7 @@ from binal import (
     Const,
     CountOf,
     EnumField,
-    Fixed,
+    Exact,
     Float16,
     Float32,
     Float64,
@@ -47,6 +63,7 @@ from binal import (
     LengthOf,
     NullTerminated,
     Offset,
+    Padded,
     Padding,
     Prefixed,
     Sized,
@@ -92,7 +109,7 @@ class GBits(BitModel):
 
 class GBytes(BinaryModel, byte_order="big"):
     n: UInt8
-    fixed: Annotated[bytes, Fixed(4)]
+    fixed: Annotated[bytes, Padded(4)]
     prefixed: Annotated[bytes, Prefixed(UInt8)]
     sized: Annotated[bytes, Sized("n")]
     greedy: bytes
@@ -100,7 +117,7 @@ class GBytes(BinaryModel, byte_order="big"):
 
 class GStrs(BinaryModel, byte_order="big"):
     n: UInt8
-    fixed: Annotated[str, Fixed(4)]
+    fixed: Annotated[str, Padded(4)]
     prefixed: Annotated[str, Prefixed(UInt16)]
     nullterm: Annotated[str, NullTerminated()]
     sized: Annotated[str, Sized("n")]
@@ -125,7 +142,7 @@ class GNested(BinaryModel, byte_order="big"):
     prefixed: Annotated[GInner, Prefixed(UInt8)]
     sized_n: UInt8
     sized: Annotated[GInner, Sized("sized_n")]
-    fixed: Annotated[GInner, Fixed(3)]
+    fixed: Annotated[GInner, Exact(3)]
 
 
 class Color(enum.IntEnum):
@@ -181,7 +198,7 @@ class UpperCodec(Codec[str, str]):
 
 
 class HexCodec(Codec[str, bytes]):
-    storage = Annotated[bytes, Fixed(4)]
+    storage = Annotated[bytes, Padded(4)]
 
     def encode(self, value: str) -> bytes:
         return bytes.fromhex(value)

@@ -1,18 +1,18 @@
 ---
 title: Strings and Bytes
-description: Fixed, prefixed, and null-terminated fields
+description: Exact, padded, prefixed, and null-terminated fields
 ---
 
 ```python
 from typing import Annotated
 
-from binal import BinaryModel, Fixed, NullTerminated, Prefixed, UInt16
+from binal import BinaryModel, NullTerminated, Padded, Prefixed, UInt16
 
 
 class Record(BinaryModel, byte_order="big"):
-    name: Annotated[str, Fixed(32, encoding="utf-8")]
+    name: Annotated[str, Padded(32, encoding="utf-8")]
     description: Annotated[str, Prefixed(UInt16, encoding="utf-8")]
     identifier: Annotated[str, NullTerminated(encoding="ascii")]
 ```
 
-Bytes fields use the same markers: `Fixed(n)`, `Prefixed(UInt16)`, and `Sized("length")` for length-dependent fields.
+Bytes fields use the same markers: `Exact(n)` / `Padded(n)`, `Prefixed(UInt16)`, and `Sized("length")` for length-dependent fields.
