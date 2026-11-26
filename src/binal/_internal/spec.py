@@ -58,6 +58,7 @@ class FieldSpec:
     constraints: tuple[Range | MaxLength | MinLength | Pattern | Custom, ...] = ()
     fixed_size: int | None = None
     is_derived: bool = False
+    is_context: bool = False
 
     @property
     def is_init_field(self) -> bool:

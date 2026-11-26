@@ -40,10 +40,19 @@ def check_int_range(btype: IntType, value: Any, path: str) -> None:
 
 
 def check_bit_range(btype: BitType, value: Any, path: str) -> None:
+    # Callers resolve a computed width before calling (the encoder
+    # replaces it, the validator only calls with a literal width); a
+    # non-literal width here is a programming error, not a value error.
+    if not isinstance(btype.width, int):
+        raise ValidationError(
+            "Bit width must be resolved before range checking",
+            path=path,
+        )
+    width = btype.width
     if btype.signed:
-        lo, hi = -(1 << (btype.width - 1)), (1 << (btype.width - 1)) - 1
+        lo, hi = -(1 << (width - 1)), (1 << (width - 1)) - 1
     else:
-        lo, hi = 0, (1 << btype.width) - 1
+        lo, hi = 0, (1 << width) - 1
     if not (lo <= value <= hi):
         _range_error(value, path, lo, hi)
 

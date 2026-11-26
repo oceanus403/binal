@@ -39,11 +39,14 @@ from __future__ import annotations
 import enum
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ..codecs import Codec
 from ..fields import TaggedUnion
 from ..types import IntegerCodec
+
+if TYPE_CHECKING:
+    from .expr import EvalScope
 
 
 class _HasFixedSize(Protocol):
@@ -58,6 +61,10 @@ class _HasFixedSize(Protocol):
 class FixedFrame:
     """Exactly ``length`` bytes on the wire.
 
+    ``length`` is an integer, a field name (its value is the length),
+    or a callable receiving the evaluation scope. A non-literal
+    length makes the field dynamic (``fixed_size()`` is ``None``).
+
     ``exact`` is the :class:`~binal.fields.Exact` rule: the value is
     always exactly ``length`` bytes -- decode returns them as-is and
     encode requires ``len(value) == length``. When ``exact`` is
@@ -68,7 +75,7 @@ class FixedFrame:
     so ``exact``/``pad``/``strip`` do not change their behaviour.
     """
 
-    length: int
+    length: int | str | Callable[[EvalScope], int]
     encoding: str | None = None
     exact: bool = False
     pad: bytes = b"\x00"
@@ -89,9 +96,10 @@ class PrefixedFrame:
 
 @dataclass(frozen=True)
 class SizedFrame:
-    """Length taken from an earlier field named ``field``."""
+    """Length taken from an earlier field named ``field``, or computed
+    by a callable receiving the evaluation scope."""
 
-    field: str
+    field: str | Callable[[EvalScope], int]
 
 
 @dataclass(frozen=True)
@@ -127,6 +135,13 @@ class CountRef:
 
 
 @dataclass(frozen=True)
+class CountComputed:
+    """The element count is computed by a callable over the scope."""
+
+    expr: Callable[[EvalScope], int]
+
+
+@dataclass(frozen=True)
 class CountTerminated:
     """Elements end at a sentinel value (or predicate)."""
 
@@ -139,7 +154,9 @@ class CountGreedy:
     """Elements run to the end of the input."""
 
 
-ListCount = CountFixed | CountPrefix | CountRef | CountTerminated | CountGreedy
+ListCount = (
+    CountFixed | CountPrefix | CountRef | CountComputed | CountTerminated | CountGreedy
+)
 
 
 # -- Binary types ------------------------------------------------------------
@@ -183,10 +200,12 @@ class BitType:
     is the *representation* -- converting via the enum on decode and
     via ``int(value.value)`` on encode, with ``on_unknown`` shared
     with :class:`EnumType` (``"raise"`` by default, ``"keep"`` keeps
-    the raw integer).
+    the raw integer). ``width`` may also be a field name or a
+    callable over the evaluation scope; a non-literal width makes
+    the field dynamic.
     """
 
-    width: int
+    width: int | str | Callable[[EvalScope], int]
     signed: bool = False
     is_bool: bool = False
     enum_cls: type[enum.Enum] | None = None
@@ -251,6 +270,22 @@ class UnionType:
 
 
 @dataclass(frozen=True)
+class ContextType:
+    """A context field: zero bytes on the wire.
+
+    The value is supplied from outside the wire (see
+    :mod:`binal.context`) and lives on the instance like any other
+    field, but no byte is read or written for it. ``py_type`` is the
+    field's declared Python type, used to check a supplied value;
+    ``allows_none`` says whether ``None`` is a valid value (an
+    ``Optional`` annotation, or a ``None`` default).
+    """
+
+    py_type: Any = None
+    allows_none: bool = False
+
+
+@dataclass(frozen=True)
 class ConstrainedType:
     """A type plus the constraints that apply to its values.
 
@@ -275,6 +310,7 @@ BinaryType = (
     | EnumType
     | CodecType
     | UnionType
+    | ContextType
     | ConstrainedType
 )
 
@@ -315,6 +351,8 @@ def kind_name(btype: BinaryType) -> str:
             return "enum"
         case CodecType():
             return "codec"
+        case ContextType():
+            return "context"
         case UnionType():
             return "union"
         case ConstrainedType(inner=inner):
@@ -326,7 +364,7 @@ def _frame_fixed_bits(frame: Frame | None) -> int | None:
     """Fixed size in bits of a frame's payload, or None if dynamic."""
     match frame:
         case FixedFrame(length=length):
-            return length * 8
+            return length * 8 if isinstance(length, int) else None
         case PrefixedFrame(prefix=prefix):
             # A fixed-width integer prefix adds its width; a varint
             # prefix is variable-length, so the total is dynamic.
@@ -392,11 +430,15 @@ def fixed_bits(btype: BinaryType) -> int | None:
         case VarIntType():
             return None
         case BitType(width=width):
-            return width
+            return width if isinstance(width, int) else None
         case BytesType(frame=frame):
-            return frame.length * 8 if isinstance(frame, FixedFrame) else None
+            if isinstance(frame, FixedFrame):
+                return frame.length * 8 if isinstance(frame.length, int) else None
+            return None
         case StrType(frame=frame):
-            return frame.length * 8 if isinstance(frame, FixedFrame) else None
+            if isinstance(frame, FixedFrame):
+                return frame.length * 8 if isinstance(frame.length, int) else None
+            return None
         case ListType(element=element, count=CountFixed(n=n)):
             elem_bits = fixed_bits(element)
             if elem_bits is None:
@@ -406,7 +448,7 @@ def fixed_bits(btype: BinaryType) -> int | None:
             return None
         case ModelType(cls=cls, frame=frame):
             if isinstance(frame, FixedFrame):
-                return frame.length * 8
+                return frame.length * 8 if isinstance(frame.length, int) else None
             if isinstance(frame, PrefixedFrame):
                 prefix_bits = _frame_fixed_bits(frame)
                 nested = _nested_fixed_bits(cls)
@@ -423,6 +465,8 @@ def fixed_bits(btype: BinaryType) -> int | None:
             return underlying.bits
         case CodecType(storage=storage):
             return fixed_bits(storage)
+        case ContextType():
+            return 0
         case UnionType():
             return None
         case ConstrainedType(inner=inner):
@@ -454,15 +498,28 @@ def size_references(btype: BinaryType) -> frozenset[str]:
 
     Like :func:`referenced_fields` but without the union
     discriminator: a discriminator is a value reference, not a size,
-    so the conditional-size rule does not apply to it.
+    so the conditional-size rule does not apply to it. Only string
+    references are returned; a callable expression contributes
+    nothing here -- its declared dependencies come from
+    :func:`callable_dependencies`.
     """
+
+    def _frame_refs(frame: Frame | None) -> frozenset[str]:
+        match frame:
+            case SizedFrame(field=field):
+                return frozenset({field}) if isinstance(field, str) else frozenset()
+            case FixedFrame(length=length):
+                return frozenset({length}) if isinstance(length, str) else frozenset()
+            case _:
+                return frozenset()
+
     match unwrap(btype):
-        case BytesType(frame=SizedFrame(field=field)):
-            return frozenset({field})
-        case StrType(frame=SizedFrame(field=field)):
-            return frozenset({field})
-        case ModelType(frame=SizedFrame(field=field)):
-            return frozenset({field})
+        case BytesType(frame=frame) | StrType(frame=frame):
+            return _frame_refs(frame)
+        case ModelType(frame=frame):
+            return _frame_refs(frame)
+        case BitType(width=width):
+            return frozenset({width}) if isinstance(width, str) else frozenset()
         case ListType(element=element, count=CountRef(field=field)):
             return frozenset({field}) | size_references(element)
         case ListType(element=element):
@@ -471,6 +528,57 @@ def size_references(btype: BinaryType) -> frozenset[str]:
             return size_references(storage)
         case _:
             return frozenset()
+
+
+def callable_dependencies(btype: BinaryType) -> tuple[str, ...]:
+    """Field names a type's callable expressions declare they read.
+
+    The ``depends_on`` hints of every callable inside the type
+    (a ``Sized``/``Exact``/``Padded`` length, a bit width, a list
+    count), in first-seen order, deduplicated. A callable without
+    the hint declares nothing.
+    """
+    from .expr import depends_on
+
+    found: list[str] = []
+
+    def _add(expr: Any) -> None:
+        for name in depends_on(expr):
+            if name not in found:
+                found.append(name)
+
+    def _frame(frame: Frame | None) -> None:
+        match frame:
+            case SizedFrame(field=field):
+                if callable(field):
+                    _add(field)
+            case FixedFrame(length=length):
+                if callable(length):
+                    _add(length)
+            case _:
+                return
+
+    def _walk(t: BinaryType) -> None:
+        match unwrap(t):
+            case BytesType(frame=frame) | StrType(frame=frame):
+                _frame(frame)
+            case ModelType(frame=frame):
+                _frame(frame)
+            case BitType(width=width):
+                if callable(width):
+                    _add(width)
+            case ListType(element=element, count=CountComputed(expr=expr)):
+                _add(expr)
+                _walk(element)
+            case ListType(element=element):
+                _walk(element)
+            case CodecType(storage=storage):
+                _walk(storage)
+            case _:
+                return
+
+    _walk(btype)
+    return tuple(found)
 
 
 def is_unbounded_greedy(
@@ -525,6 +633,8 @@ __all__ = [
     "BytesType",
     "CodecType",
     "ConstrainedType",
+    "ContextType",
+    "CountComputed",
     "CountFixed",
     "CountGreedy",
     "CountPrefix",
@@ -544,6 +654,7 @@ __all__ = [
     "StrType",
     "UnionType",
     "VarIntType",
+    "callable_dependencies",
     "fixed_bits",
     "is_unbounded_greedy",
     "kind_name",

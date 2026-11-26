@@ -189,8 +189,15 @@ def _simulate(
             dynamic = True
             continue
         if spec.align is not None:
-            pos_bits = _round_up(pos_bits, 8)
-            pos_bits = _round_up(pos_bits, spec.align.alignment * 8)
+            if isinstance(spec.align.alignment, int):
+                pos_bits = _round_up(pos_bits, 8)
+                pos_bits = _round_up(pos_bits, spec.align.alignment * 8)
+            else:
+                # A computed alignment: the position is unknowable
+                # statically, so this and every later offset is None.
+                entries.append((None, fixed_bits(spec.btype)))
+                dynamic = True
+                continue
         if not starts_bit_packed(spec.btype, order):
             pos_bits = _round_up(pos_bits, 8)
         field_start = pos_bits

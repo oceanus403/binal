@@ -12,8 +12,11 @@ old field/element/storage tables were three copies of the same dispatch.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from ..codecs import encode_with_context
 from ..errors import EncodeError, ValidationError
 from ..types import IntegerCodec
 from .btype import (
@@ -23,6 +26,8 @@ from .btype import (
     BytesType,
     CodecType,
     ConstrainedType,
+    ContextType,
+    CountComputed,
     CountFixed,
     CountGreedy,
     CountPrefix,
@@ -43,7 +48,8 @@ from .btype import (
     unwrap,
 )
 from .buffer import Writer
-from .compiler import prefix_spec
+from .compiler import prefix_spec, resolve_offset_target
+from .expr import EvalScope, evaluate_int
 from .ranges import (
     check_bit_range,
     check_float_range,
@@ -161,6 +167,7 @@ def _encode_nested_model(
     byte_order: str,
     path: str,
     cls: Any,
+    context: Mapping[str, Any] | None = None,
 ) -> int:
     """Encode a nested model value with the model's own bit order.
 
@@ -183,7 +190,7 @@ def _encode_nested_model(
     previous = writer.bit_order
     writer.set_bit_order(bit_order)
     try:
-        encode_into(value, writer, byte_order, path, {})
+        encode_into(value, writer, byte_order, path, {}, context=context)
     finally:
         writer.set_bit_order(previous)
     return writer.tell_bits()
@@ -195,7 +202,7 @@ def _encode_model_value(
     writer: Writer,
     byte_order: str,
     path: str,
-    values: dict[str, Any],
+    scope: EvalScope,
 ) -> int:
     """Encode a nested model value, honoring a Prefixed/Sized/Exact frame.
 
@@ -218,15 +225,17 @@ def _encode_model_value(
         # frame, which matters for deeply nested models (each level
         # already costs several frames against the recursion limit).
         if getattr(btype.cls, "_binal_bit_order", "msb") == writer.bit_order:
-            encode_into(value, writer, order, path, {})
+            encode_into(value, writer, order, path, {}, context=scope.context)
             return writer.tell_bits()
-        return _encode_nested_model(value, writer, order, path, btype.cls)
+        return _encode_nested_model(
+            value, writer, order, path, btype.cls, scope.context
+        )
     sub_writer = Writer(
         bit_order=getattr(btype.cls, "_binal_bit_order", "msb"),
         limits=writer.limits,
     )
     sub_writer.depth = writer.depth
-    encode_into(value, sub_writer, order, path, {})
+    encode_into(value, sub_writer, order, path, {}, context=scope.context)
     # bytes() flushes any pending bits; reading .data directly would
     # drop a trailing partial byte of a bit model.
     raw = sub_writer.bytes()
@@ -235,6 +244,18 @@ def _encode_model_value(
             _write_prefix(writer, prefix, len(raw), byte_order, path)
             writer.write_bytes(raw)
         case FixedFrame(length=length):
+            length = (
+                length
+                if type(length) is int
+                else evaluate_int(
+                    length,
+                    scope,
+                    path=path,
+                    limits=writer.limits,
+                    kind="length",
+                    phase="encode",
+                )
+            )
             if len(raw) != length:
                 raise ValidationError(
                     "",
@@ -244,7 +265,7 @@ def _encode_model_value(
                 )
             writer.write_bytes(raw)
         case SizedFrame(field=field_name):
-            expected_len = values.get(field_name)
+            expected_len = _sized_length(field_name, scope, path, writer.limits)
             if expected_len is not None and len(raw) != expected_len:
                 raise ValidationError(
                     "",
@@ -259,22 +280,48 @@ def _encode_model_value(
     return writer.tell_bits()
 
 
+def _sized_length(
+    field_expr: Any,
+    scope: EvalScope,
+    path: str,
+    limits: Any,
+) -> int | None:
+    """The length a ``Sized`` frame expects on encode, or None.
+
+    A string reference to a field whose value is ``None`` (its
+    ``When`` condition was false) means "no size to check", as
+    before; any other expression is evaluated (and validated) here.
+    """
+    if isinstance(field_expr, str) and scope.values_dict.get(field_expr) is None:
+        return None
+    return evaluate_int(
+        field_expr,
+        scope,
+        path=path,
+        limits=limits,
+        kind="length",
+        phase="encode",
+    )
+
+
 def encode_value(
     btype: BinaryType,
     value: Any,
     writer: Writer,
     byte_order: str,
     path: str,
-    values: dict[str, Any],
+    scope: EvalScope,
 ) -> int:
     """Encode one value of the given binary type.
 
     The single encoding dispatch, used for fields, list elements, and
-    codec storages alike. ``values`` is the enclosing model's decoded
-    (or constructed) field values, which ``Sized`` frames, list counts,
-    and union discriminators resolve against -- elements and storages
-    receive the same map as fields, so a ``Sized`` storage inside a
-    list element resolves exactly like a ``Sized`` field.
+    codec storages alike. ``scope`` is the enclosing model's
+    evaluation scope -- field values (including derived values
+    computed so far) plus context -- which ``Sized`` frames, list
+    counts, bit widths, and union discriminators resolve against;
+    elements and storages receive the same scope as fields, so a
+    ``Sized`` storage inside a list element resolves exactly like a
+    ``Sized`` field.
 
     Returns the bit position at the end of the encoded value.
 
@@ -291,20 +338,18 @@ def encode_value(
     if isinstance(btype, ConstrainedType):
         for constraint in btype.constraints:
             _check_one_constraint(constraint, value, path)
-        return encode_value(btype.inner, value, writer, byte_order, path, values)
+        return encode_value(btype.inner, value, writer, byte_order, path, scope)
     match btype:
         case CodecType(codec=codec, storage=storage):
             codec_obj = codec if not isinstance(codec, type) else codec()
             try:
-                storage_value = codec_obj.encode(value)
+                storage_value = encode_with_context(codec_obj, value, scope.context)
             except Exception as exc:
                 raise EncodeError(
                     f"Codec for {path} failed to encode {value!r}: {exc}",
                     path=path,
                 ) from exc
-            return encode_value(
-                storage, storage_value, writer, byte_order, path, values
-            )
+            return encode_value(storage, storage_value, writer, byte_order, path, scope)
         case IntType() as t:
             if type(value) is not int:
                 raise _wrong_type(path, "an integer", value)
@@ -331,19 +376,32 @@ def encode_value(
                 raise _wrong_type(path, "a bool", value)
             writer.write_bytes(b"\x01" if value else b"\x00")
         case BitType() as t:
+            width = (
+                t.width
+                if isinstance(t.width, int)
+                else evaluate_int(
+                    t.width,
+                    scope,
+                    path=path,
+                    limits=writer.limits,
+                    kind="width",
+                    phase="encode",
+                )
+            )
+            resolved = replace(t, width=width)
             if t.is_bool:
                 if type(value) is not bool:
                     raise _wrong_type(path, "a bool", value)
-                writer.write_bits(1 if value else 0, t.width)
+                writer.write_bits(1 if value else 0, width)
             elif t.enum_cls is not None:
                 raw = _enum_raw_bit(t, value, path)
-                check_bit_range(t, raw, path)
-                writer.write_bits(raw, t.width)
+                check_bit_range(resolved, raw, path)
+                writer.write_bits(raw, width)
             else:
                 if type(value) is not int:
                     raise _wrong_type(path, "an integer", value)
-                check_bit_range(t, value, path)
-                writer.write_bits(value, t.width)
+                check_bit_range(resolved, value, path)
+                writer.write_bits(value, width)
         case BytesType(frame=frame):
             if not isinstance(value, (bytes, bytearray)):
                 raise _wrong_type(path, "bytes", value)
@@ -353,6 +411,18 @@ def encode_value(
                     _write_prefix(writer, prefix, len(raw), byte_order, path)
                     writer.write_bytes(raw)
                 case FixedFrame(length=length, exact=exact, pad=pad):
+                    length = (
+                        length
+                        if isinstance(length, int)
+                        else evaluate_int(
+                            length,
+                            scope,
+                            path=path,
+                            limits=writer.limits,
+                            kind="length",
+                            phase="encode",
+                        )
+                    )
                     if exact:
                         # Exact bytes: a short value is not silently
                         # padded (padding is Padded's job), and a long
@@ -375,7 +445,7 @@ def encode_value(
                             )
                         writer.write_bytes(raw + _pad_bytes(pad, length - len(raw)))
                 case SizedFrame(field=field_name):
-                    expected_len = values.get(field_name)
+                    expected_len = _sized_length(field_name, scope, path, writer.limits)
                     if expected_len is not None and len(raw) != expected_len:
                         raise ValidationError(
                             "",
@@ -405,6 +475,18 @@ def encode_value(
                     _write_prefix(writer, prefix, len(raw), byte_order, path)
                     writer.write_bytes(raw)
                 case FixedFrame(length=length, exact=exact, pad=pad):
+                    length = (
+                        length
+                        if isinstance(length, int)
+                        else evaluate_int(
+                            length,
+                            scope,
+                            path=path,
+                            limits=writer.limits,
+                            kind="length",
+                            phase="encode",
+                        )
+                    )
                     if exact:
                         if len(raw) != length:
                             raise ValidationError(
@@ -433,7 +515,7 @@ def encode_value(
                         )
                     writer.write_bytes(raw + b"\x00")
                 case SizedFrame(field=field_name):
-                    expected_len = values.get(field_name)
+                    expected_len = _sized_length(field_name, scope, path, writer.limits)
                     if expected_len is not None and len(raw) != expected_len:
                         raise ValidationError(
                             "",
@@ -469,8 +551,33 @@ def encode_value(
                             received=len(items),
                         )
                 case CountRef(field=field_name):
-                    expected = values.get(field_name)
-                    if expected is not None and len(items) != expected:
+                    expected = scope.values_dict.get(field_name)
+                    if expected is not None:
+                        expected = evaluate_int(
+                            field_name,
+                            scope,
+                            path=path,
+                            limits=writer.limits,
+                            kind="count",
+                            phase="encode",
+                        )
+                        if len(items) != expected:
+                            raise ValidationError(
+                                "",
+                                path=path,
+                                expected=f"length {expected}",
+                                received=len(items),
+                            )
+                case CountComputed(expr=expr):
+                    expected = evaluate_int(
+                        expr,
+                        scope,
+                        path=path,
+                        limits=writer.limits,
+                        kind="count",
+                        phase="encode",
+                    )
+                    if len(items) != expected:
                         raise ValidationError(
                             "",
                             path=path,
@@ -485,9 +592,9 @@ def encode_value(
                         f"List element {path}[{i}] is None",
                         path=f"{path}[{i}]",
                     )
-                encode_value(element, item, writer, byte_order, f"{path}[{i}]", values)
+                encode_value(element, item, writer, byte_order, f"{path}[{i}]", scope)
         case ModelType() as t:
-            return _encode_model_value(t, value, writer, byte_order, path, values)
+            return _encode_model_value(t, value, writer, byte_order, path, scope)
         case EnumType() as t:
             raw = _enum_raw(t, value, path)
             check_int_range(t.underlying, raw, path)
@@ -498,7 +605,7 @@ def encode_value(
                 t.underlying.byte_order or byte_order,
             )
         case UnionType() as t:
-            discriminator = values.get(t.tagged_union.discriminator)
+            discriminator = scope.values_dict.get(t.tagged_union.discriminator)
             variant = t.tagged_union.variants.get(discriminator)
             if variant is None:
                 raise EncodeError(
@@ -519,7 +626,9 @@ def encode_value(
             # recursion limit.
             variant_order = getattr(variant, "_binal_byte_order", "big")
             if getattr(variant, "_binal_bit_order", "msb") == writer.bit_order:
-                encode_into(value, writer, variant_order, path, {})
+                encode_into(
+                    value, writer, variant_order, path, {}, context=scope.context
+                )
                 return writer.tell_bits()
             return _encode_nested_model(
                 value,
@@ -527,7 +636,12 @@ def encode_value(
                 variant_order,
                 path,
                 variant,
+                scope.context,
             )
+        case ContextType():
+            # Unreachable: context fields never reach encode_value --
+            # the field loop skips them before any byte is written.
+            raise EncodeError(f"Context field {path} has no wire value", path=path)
     return writer.tell_bits()
 
 
@@ -538,11 +652,15 @@ def encode_into(
     path: str = "",
     offsets: dict[str, tuple[int, int]] | None = None,
     bit_offsets: dict[str, tuple[int, int]] | None = None,
+    *,
+    context: Mapping[str, Any] | None = None,
 ) -> dict[str, tuple[int, int]]:
     """Encode ``instance`` into ``writer``. Returns field byte offsets.
 
     When ``bit_offsets`` is given it is filled with the bit range
     (start, end) of each field, for layout introspection.
+    ``context`` is the external context supplied to the entry point;
+    it is passed down the nesting tree unchanged.
     """
     if writer.depth >= writer.limits.max_nesting_depth:
         raise EncodeError(
@@ -566,14 +684,15 @@ def encode_into(
                 path=path or type(instance).__name__,
                 phase="encode",
                 offset=writer.tell(),
+                context=context,
             )
         cls = cast("type[BinaryModel]", type(instance))
         if getattr(cls, "_binal_bit_storage_bits", None) is not None:
             return _encode_storage_model(
-                instance, writer, byte_order, path, offsets, bit_offsets
+                instance, writer, byte_order, path, offsets, bit_offsets, context
             )
         return _encode_into_inner(
-            instance, writer, byte_order, path, offsets, bit_offsets
+            instance, writer, byte_order, path, offsets, bit_offsets, context
         )
     finally:
         writer.depth -= 1
@@ -586,6 +705,7 @@ def _encode_storage_model(
     path: str = "",
     offsets: dict[str, tuple[int, int]] | None = None,
     bit_offsets: dict[str, tuple[int, int]] | None = None,
+    context: Mapping[str, Any] | None = None,
 ) -> dict[str, tuple[int, int]]:
     """Encode a ``BitModel`` with storage.
 
@@ -609,7 +729,9 @@ def _encode_storage_model(
     sub.depth = writer.depth
     sub_offsets: dict[str, tuple[int, int]] = {}
     sub_bit_offsets: dict[str, tuple[int, int]] = {}
-    _encode_into_inner(instance, sub, byte_order, path, sub_offsets, sub_bit_offsets)
+    _encode_into_inner(
+        instance, sub, byte_order, path, sub_offsets, sub_bit_offsets, context
+    )
     raw = sub.bytes()
     if len(raw) * 8 != storage_bits:
         raise EncodeError(
@@ -645,12 +767,14 @@ def _encode_into_inner(
     path: str = "",
     offsets: dict[str, tuple[int, int]] | None = None,
     bit_offsets: dict[str, tuple[int, int]] | None = None,
+    context: Mapping[str, Any] | None = None,
 ) -> dict[str, tuple[int, int]]:
     specs = instance.__class__._binal_specs()  # type: ignore[attr-defined]
     specs_by_name = {s.name: s for s in specs}
     values: dict[str, Any] = {}
     for spec in specs:
         values[spec.name] = getattr(instance, spec.name, None)
+    scope = EvalScope(values, context if context is not None else {})
     if offsets is None:
         offsets = {}
     checksum_placeholders: list[tuple[FieldSpec, int, int]] = []
@@ -671,10 +795,24 @@ def _encode_into_inner(
 
     for spec in specs:
         field_path = f"{path}.{spec.name}" if path else spec.name
-        if spec.when is not None and not spec.when.matches(values):
+        if spec.is_context:
+            # Zero bytes on the wire; the value lives on the
+            # instance and in the scope for expressions to read.
+            continue
+        if spec.when is not None and not spec.when.matches(scope, phase="encode"):
             continue
         if spec.align is not None:
-            writer.align(spec.align.alignment)
+            alignment = spec.align.alignment
+            if not isinstance(alignment, int):
+                alignment = evaluate_int(
+                    alignment,
+                    scope,
+                    path=field_path,
+                    limits=writer.limits,
+                    kind="alignment",
+                    phase="encode",
+                )
+            writer.align(alignment)
         start = writer.tell()
         bit_start = writer.tell_bits()
         # The field's true start is after any alignment flush the
@@ -744,9 +882,7 @@ def _encode_into_inner(
         if value is None:
             raise EncodeError(f"Field {field_path} is None", path=field_path)
         check_constraints(spec, value, field_path)
-        bit_end = encode_value(
-            spec.btype, value, writer, byte_order, field_path, values
-        )
+        bit_end = encode_value(spec.btype, value, writer, byte_order, field_path, scope)
         _record(spec.name, start, bit_start, bit_end)
 
     # Patch offsets now that every target field is encoded. Offsets are
@@ -764,12 +900,33 @@ def _encode_into_inner(
         assert spec.offset is not None
         btype = unwrap(spec.btype)
         assert isinstance(btype, IntType)
-        target_start, _ = offsets[spec.offset.target]
-        if spec.offset.base == "self":
-            own_start, _ = offsets[spec.name]
-            value = target_start - own_start
+        target_name = resolve_offset_target(spec, specs)
+        target_start, _ = offsets[target_name]
+        if isinstance(spec.offset.target, str):
+            if spec.offset.base == "self":
+                own_start, _ = offsets[spec.name]
+                value = target_start - own_start
+            else:
+                value = target_start
         else:
-            value = target_start
+            # A computed offset: the expression is the source of
+            # truth, and it must agree with where the target
+            # actually landed.
+            value = evaluate_int(
+                spec.offset.target,
+                scope,
+                path=spec.name,
+                limits=writer.limits,
+                kind="offset",
+                phase="encode",
+            )
+            if value != target_start:
+                raise ValidationError(
+                    "",
+                    path=spec.name,
+                    expected=f"offset {target_start}",
+                    received=value,
+                )
         check_int_range(btype, value, spec.name)
         order = btype.byte_order or byte_order
         data[pos : pos + size] = int(value).to_bytes(

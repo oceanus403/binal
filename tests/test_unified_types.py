@@ -366,12 +366,16 @@ def test_bare_int_field_rejected() -> None:
         _field_model(int)
 
 
-def test_callable_count_rejected_at_class_definition() -> None:
-    with pytest.raises(SchemaError):
-        _make_model(
-            "CallableCount",
-            {"xs": Annotated[list[UInt8], Array(count=lambda values: 2)]},  # type: ignore[arg-type]
-        )
+def test_callable_count_compiles_and_round_trips() -> None:
+    """A callable count is a computed expression (§5), not a schema
+    error: it used to be rejected at class definition, and now it
+    evaluates against the scope like any other expression."""
+    model = _make_model(
+        "CallableCount",
+        {"xs": Annotated[list[UInt8], Array(count=lambda values: 2)]},
+    )
+    assert model(xs=[1, 2]).encode() == b"\x01\x02"
+    assert model.decode(b"\x01\x02").xs == [1, 2]
 
 
 # --- Codec StorageT check --------------------------------------------

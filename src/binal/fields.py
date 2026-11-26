@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from typing import Any
+
+from ._internal.expr import EvalScope, Phase, scope_error
+from .errors import BinalError
 
 
 class Prefixed:
@@ -45,9 +49,18 @@ class Exact:
                        (``strip`` decides  (``strip`` decides
                        decode stripping)   decode stripping)
     =================  =================  ==================
+
+    ``length`` may also be a field name (``Exact("n")`` takes the
+    length from an earlier field) or a callable over the evaluation
+    scope (``Exact(lambda scope: scope["n"])``). A computed length
+    is dynamic: ``fixed_size()`` is ``None`` when any is present.
     """
 
-    def __init__(self, length: int, encoding: str | None = None) -> None:
+    def __init__(
+        self,
+        length: int | str | Callable[[EvalScope], int],
+        encoding: str | None = None,
+    ) -> None:
         self.length = length
         self.encoding = encoding
 
@@ -68,11 +81,13 @@ class Padded:
     non-NUL pad the decoded string is stripped of trailing pad
     characters instead. A ``Padded`` field on a nested model behaves
     exactly like :class:`Exact` (the frame must be fully consumed).
+    Like :class:`Exact`, ``length`` may be a field name or a callable
+    over the evaluation scope.
     """
 
     def __init__(
         self,
-        length: int,
+        length: int | str | Callable[[EvalScope], int],
         pad: bytes = b"\x00",
         strip: bool = True,
         encoding: str | None = None,
@@ -104,12 +119,15 @@ class Array:
 
     ``Array(count=16)`` is fixed-length, ``Array(count_prefix=UInt16)``
     prefixes the element count, and ``Array(count="n")`` reads the count
-    from an earlier field named ``n``.
+    from an earlier field named ``n``. ``Array(count=lambda scope: ...)``
+    computes the count from the evaluation scope (earlier fields and
+    context); the computed count is validated before any element is
+    read or written, and on encode it must equal the list's length.
     """
 
     def __init__(
         self,
-        count: int | str | None = None,
+        count: int | str | Callable[[EvalScope], int] | None = None,
         count_prefix: Any = None,
     ) -> None:
         self.count = count
@@ -130,11 +148,16 @@ class Bits:
     via the enum on decode and via ``int(value.value)`` on encode.
     ``on_unknown`` controls decoding of values not in the enum, as
     with ``EnumField``: ``"raise"`` (default) raises a decode error,
-    ``"keep"`` keeps the raw integer value.
+    ``"keep"`` keeps the raw integer value. ``width`` may also be a
+    field name or a callable over the evaluation scope, for a width
+    that depends on an earlier field.
     """
 
     def __init__(
-        self, width: int, signed: bool = False, on_unknown: str = "raise"
+        self,
+        width: int | str | Callable[[EvalScope], int],
+        signed: bool = False,
+        on_unknown: str = "raise",
     ) -> None:
         if on_unknown not in ("raise", "keep"):
             raise ValueError(
@@ -178,11 +201,17 @@ class When:
 
     ``When("has_timestamp", equals=True)`` includes the field only when
     the named field equals the given value. ``When(predicate)`` takes a
-    callable receiving the already-decoded values (a dict of field
-    name to value) and returning whether the field is present -- this
-    is how multi-field, compound, and custom conditions are written,
-    in plain Python, with no separate expression language. A predicate
-    may only read fields declared before the conditional field.
+    callable receiving the evaluation scope (the already-decoded
+    values, plus context -- a mapping, so ``values["flag"]`` and
+    ``values.get("flag")`` keep working) and returning whether the
+    field is present -- this is how multi-field, compound, and custom
+    conditions are written, in plain Python, with no separate
+    expression language. A predicate may only read fields declared
+    before the conditional field; reading a missing key raises a
+    structured error with the field path, never a bare ``KeyError``.
+    A predicate may declare what it reads via a ``depends_on``
+    attribute, so the compiler can check the reference at
+    class-definition time.
     """
 
     def __init__(self, field: str | Any, equals: Any = None) -> None:
@@ -195,11 +224,44 @@ class When:
             self.field = field
             self.equals = equals
 
-    def matches(self, values: dict[str, Any]) -> bool:
-        """True if the field is present given the values decoded so far."""
+    def matches(
+        self, scope: EvalScope | Mapping[str, Any], *, phase: Phase = "decode"
+    ) -> bool:
+        """True if the field is present given the scope so far.
+
+        ``scope`` is an :class:`~binal._internal.expr.EvalScope` or
+        a plain mapping of values (wrapped into a scope with no
+        context). ``phase`` selects the error type for a failing
+        predicate: ``"decode"`` raises ``DecodeError``, anything
+        else raises ``ValidationError``.
+        """
+        if not isinstance(scope, EvalScope):
+            scope = EvalScope(dict(scope), {})
         if self.predicate is not None:
-            return bool(self.predicate(values))
-        return values.get(self.field) == self.equals  # type: ignore[arg-type]
+            try:
+                return bool(self.predicate(scope))
+            except KeyError as exc:
+                missing = exc.args[0] if exc.args else "?"
+                raise scope_error(
+                    phase,
+                    f"When condition reads missing field '{missing}'",
+                    path="",
+                    expected=f"a value for field '{missing}'",
+                    received=None,
+                    reason="Missing dependency",
+                ) from exc
+            except BinalError:
+                raise
+            except Exception as exc:
+                raise scope_error(
+                    phase,
+                    f"When condition failed: {exc}",
+                    path="",
+                    expected="a computable condition",
+                    received=None,
+                    reason="When condition failed",
+                ) from exc
+        return scope.get(self.field) == self.equals  # type: ignore[arg-type]
 
     def __repr__(self) -> str:
         if self.predicate is not None:
@@ -228,9 +290,15 @@ class CountOf:
 
 
 class Sized:
-    """Variable-length field whose size comes from another field."""
+    """Variable-length field whose size comes from another field.
 
-    def __init__(self, field: str) -> None:
+    ``Sized("n")`` takes the size from an earlier field named ``n``;
+    ``Sized(lambda scope: scope["length"] - 4)`` computes it from
+    the evaluation scope (earlier fields and context). The computed
+    size is validated before any byte is read or written.
+    """
+
+    def __init__(self, field: str | Callable[[EvalScope], int]) -> None:
         self.field = field
 
     def __repr__(self) -> str:
@@ -281,9 +349,22 @@ class Offset:
     target. On decode the target is read from the recorded offset and
     the reader position is restored, so data that lives elsewhere in
     the input (a gap, an out-of-order section) still decodes.
+
+    The target may also be computed: ``Offset(16)`` is a fixed byte
+    position, and ``Offset(lambda scope: ...)`` computes the position
+    from the evaluation scope (earlier fields and context). With a
+    computed target the field it points at is the field declared
+    immediately after the offset field, and ``base`` must be
+    ``"start"``; the computed position is verified against the
+    target's actual position on encode and against the value on the
+    wire on decode.
     """
 
-    def __init__(self, target: str, base: str = "start") -> None:
+    def __init__(
+        self,
+        target: str | int | Callable[[EvalScope], int],
+        base: str = "start",
+    ) -> None:
         self.target = target
         self.base = base
 
@@ -339,9 +420,13 @@ class Padding:
 
 
 class Align:
-    """Align the next field to a multiple of ``alignment`` bytes."""
+    """Align the next field to a multiple of ``alignment`` bytes.
 
-    def __init__(self, alignment: int) -> None:
+    ``alignment`` may be a literal, a field name (its value is the
+    alignment), or a callable over the evaluation scope.
+    """
+
+    def __init__(self, alignment: int | str | Callable[[EvalScope], int]) -> None:
         self.alignment = alignment
 
     def __repr__(self) -> str:

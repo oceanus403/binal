@@ -58,6 +58,7 @@ from .btype import (
     BytesType,
     CodecType,
     ConstrainedType,
+    CountComputed,
     CountFixed,
     CountGreedy,
     CountPrefix,
@@ -76,12 +77,14 @@ from .btype import (
     StrType,
     UnionType,
     VarIntType,
+    callable_dependencies,
     fixed_bits,
     kind_name,
     referenced_fields,
     size_references,
     unwrap,
 )
+from .expr import depends_on
 from .spec import MISSING, FieldSpec
 
 
@@ -251,12 +254,20 @@ def _frame_from_markers(markers: _Markers) -> Frame | None:
 
 def _validate_framing(markers: _Markers, base: Any, name: str) -> None:
     """Reject contradictory or degenerate framing markers."""
-    if markers.exact is not None and markers.exact.length < 0:
+    if (
+        markers.exact is not None
+        and isinstance(markers.exact.length, int)
+        and markers.exact.length < 0
+    ):
         raise SchemaError(
             f"Field '{name}': Exact length must be at least 0, "
             f"got {markers.exact.length}"
         )
-    if markers.padded is not None and markers.padded.length < 0:
+    if (
+        markers.padded is not None
+        and isinstance(markers.padded.length, int)
+        and markers.padded.length < 0
+    ):
         raise SchemaError(
             f"Field '{name}': Padded length must be at least 0, "
             f"got {markers.padded.length}"
@@ -328,7 +339,11 @@ def _validate_markers(markers: _Markers, name: str) -> None:
             f"Field '{name}': Padding length must be at least 0, "
             f"got {markers.padding.length}"
         )
-    if markers.align is not None and markers.align.alignment < 1:
+    if (
+        markers.align is not None
+        and isinstance(markers.align.alignment, int)
+        and markers.align.alignment < 1
+    ):
         raise SchemaError(
             f"Field '{name}': Align alignment must be at least 1, "
             f"got {markers.align.alignment}"
@@ -458,12 +473,11 @@ def _list_count(markers: _Markers, name: str, role: str) -> Any:
         if array.count is None:
             # Array() with neither count nor count_prefix.
             raise _no_count_mechanism(name, role)
-        # A callable count is a computed expression (a later phase):
-        # reject it at class definition instead of failing at decode
-        # time with "has no count mechanism".
+        if callable(array.count):
+            return CountComputed(array.count)
         raise SchemaError(
             f"Field '{name}': Array count must be an int, a field name, "
-            f"or None, got {array.count!r}"
+            f"a callable, or None, got {array.count!r}"
         )
     raise _no_count_mechanism(name, role)
 
@@ -579,7 +593,7 @@ def compile_binary_type(
             varint_spec = meta
         elif isinstance(meta, Bits):
             representations.append("Bits")
-            if meta.width < 1:
+            if isinstance(meta.width, int) and meta.width < 1:
                 raise SchemaError(
                     f"Field '{name}': bit width must be at least 1, got {meta.width}"
                 )
@@ -928,11 +942,32 @@ def _validate_dataclass_field_values(cls: Any, specs: list[FieldSpec]) -> None:
                 break
 
 
+def resolve_offset_target(spec: FieldSpec, specs: list[FieldSpec]) -> str:
+    """The field an Offset field points at.
+
+    A string target names it; an int or callable target (a computed
+    position) points at the field declared immediately after the
+    offset field.
+    """
+    assert spec.offset is not None
+    target = spec.offset.target
+    if isinstance(target, str):
+        return target
+    index = specs.index(spec)
+    if index + 1 >= len(specs):
+        raise SchemaError(
+            f"Field '{spec.name}': a computed Offset needs a field after it to point at"
+        )
+    return specs[index + 1].name
+
+
 def _validate_offsets(cls: Any, specs: list[FieldSpec]) -> None:
     """An Offset's target must exist, come after the offset field, and
     be a byte-aligned, unconditional field (offsets are byte positions).
     The offset field itself is unconditional, so its value is always
-    available when the target is decoded.
+    available when the target is decoded. A computed (int/callable)
+    target points at the next field and is measured from the start
+    of the model.
     """
     by_name = {s.name: s for s in specs}
     for i, spec in enumerate(specs):
@@ -942,7 +977,7 @@ def _validate_offsets(cls: Any, specs: list[FieldSpec]) -> None:
             raise SchemaError(
                 f"Field '{spec.name}': Offset field cannot be conditional"
             )
-        target_name = spec.offset.target
+        target_name = resolve_offset_target(spec, specs)
         target = by_name.get(target_name)
         if target is None:
             raise SchemaError(
@@ -963,6 +998,16 @@ def _validate_offsets(cls: Any, specs: list[FieldSpec]) -> None:
             raise SchemaError(
                 f"Field '{spec.name}': Offset target {target_name!r} is "
                 "conditional; offsets need an unconditional target"
+            )
+        if target.is_context:
+            raise SchemaError(
+                f"Field '{spec.name}': Offset target {target_name!r} is a "
+                "context field; offsets need a field on the wire"
+            )
+        if not isinstance(spec.offset.target, str) and spec.offset.base != "start":
+            raise SchemaError(
+                f"Field '{spec.name}': a computed Offset is measured "
+                "from the start of the model; base must be 'start'"
             )
 
 
@@ -1391,6 +1436,30 @@ def _same_when(a: When | None, b: When | None) -> bool:
     return a.field == b.field and a.equals == b.equals
 
 
+def _checked_depends_on(expr: Any, spec_name: str) -> list[str]:
+    """The ``depends_on`` names a callable declares, validated.
+
+    Each name must be a string; a malformed hint is a schema error
+    at class definition, not a runtime surprise.
+    """
+    try:
+        names = list(depends_on(expr))
+    except TypeError as exc:
+        raise SchemaError(
+            f"Field '{spec_name}': depends_on must be a field name or "
+            f"a tuple of field names, got {getattr(expr, 'depends_on', None)!r}"
+        ) from exc
+    for name in names:
+        # A malformed hint (e.g. depends_on=(1, 2)) is not visible
+        # to the checker, which sees only the declared tuple[str, ...].
+        if not isinstance(name, str):  # type: ignore[reportUnnecessaryIsInstance]
+            raise SchemaError(
+                f"Field '{spec_name}': depends_on names must be field "
+                f"names, got {name!r}"
+            )
+    return names
+
+
 def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     specs_by_name = {s.name: s for s in specs}
     order = {s.name: i for i, s in enumerate(specs)}
@@ -1404,8 +1473,23 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     for spec in specs:
         if spec.when is not None and spec.when.field is not None:
             ordered_refs.append((spec.name, spec.when.field))
+        if spec.when is not None and spec.when.predicate is not None:
+            for ref in _checked_depends_on(spec.when.predicate, spec.name):
+                ordered_refs.append((spec.name, ref))
         for ref in referenced_fields(spec.btype):
             ordered_refs.append((spec.name, ref))
+        for ref in callable_dependencies(spec.btype):
+            ordered_refs.append((spec.name, ref))
+        if spec.align is not None:
+            alignment = spec.align.alignment
+            if isinstance(alignment, str):
+                ordered_refs.append((spec.name, alignment))
+            elif callable(alignment):
+                for ref in _checked_depends_on(alignment, spec.name):
+                    ordered_refs.append((spec.name, ref))
+        if spec.offset is not None and callable(spec.offset.target):
+            for ref in _checked_depends_on(spec.offset.target, spec.name):
+                ordered_refs.append((spec.name, ref))
         if spec.length_of is not None:
             unordered_refs.append((spec.name, spec.length_of.field))
         if spec.count_of is not None:
@@ -1434,13 +1518,29 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     # deriving from each other) would silently compute zeros; reject
     # them. Sizing references (Sized, array counts) point the other way
     # -- a LengthOf over a Sized field is the normal length-prefix
-    # pattern, not a cycle -- so they are not derivation edges.
+    # pattern, not a cycle -- so they are not derivation edges. The
+    # graph covers every *value* derivation: LengthOf/CountOf targets,
+    # Offset targets (an offset's value is its target's position, or
+    # the fields its computed position reads), and Checksum coverage
+    # (a checksum's value is computed from the fields it covers).
     graph: dict[str, list[str]] = {name: [] for name in specs_by_name}
     for spec in specs:
         if spec.length_of is not None:
             graph[spec.name].append(spec.length_of.field)
         if spec.count_of is not None:
             graph[spec.name].append(spec.count_of.field)
+        if spec.offset is not None:
+            target = spec.offset.target
+            if isinstance(target, str):
+                # A missing target is _validate_offsets' error (it
+                # runs after this function); only graph edges that
+                # exist, so the DFS never KeyErrors on a bad name.
+                if target in specs_by_name:
+                    graph[spec.name].append(target)
+            elif callable(target):
+                graph[spec.name].extend(_checked_depends_on(target, spec.name))
+        if spec.checksum is not None:
+            graph[spec.name].extend(spec.checksum.fields)
     visiting: set[str] = set()
     visited: set[str] = set()
 
@@ -1580,4 +1680,5 @@ __all__ = [
     "compile_binary_type",
     "compile_fields",
     "prefix_spec",
+    "resolve_offset_target",
 ]

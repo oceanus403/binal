@@ -95,6 +95,7 @@ validity; nothing else reads it.
 from __future__ import annotations
 
 import types
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -108,7 +109,8 @@ from typing import (
     get_origin,
 )
 
-from ..codecs import Codec
+from ..codecs import Codec, encode_with_context
+from ..context import check_context_value
 from ..errors import ValidationError
 from ..types import IntegerCodec
 from .btype import (
@@ -118,6 +120,7 @@ from .btype import (
     BytesType,
     CodecType,
     ConstrainedType,
+    ContextType,
     CountPrefix,
     EnumType,
     FloatType,
@@ -130,6 +133,7 @@ from .btype import (
     fixed_bits,
     unwrap,
 )
+from .expr import EvalScope
 from .ranges import (
     check_bit_range,
     check_float_range,
@@ -188,7 +192,9 @@ def _concrete_types(pyt: Any) -> tuple[type[Any], ...] | None:
 
 
 def _try_codec_encode(
-    codec: Codec[Any, Any] | type[Codec[Any, Any]], value: Any
+    codec: Codec[Any, Any] | type[Codec[Any, Any]],
+    value: Any,
+    context: Mapping[str, Any] | None = None,
 ) -> tuple[Any, bool]:
     """Encode a value with a codec, or report that it cannot encode.
 
@@ -199,7 +205,7 @@ def _try_codec_encode(
     """
     codec_obj = codec if not isinstance(codec, type) else codec()
     try:
-        return codec_obj.encode(value), True
+        return encode_with_context(codec_obj, value, context), True
     except Exception:  # noqa: BLE001 - a codec may raise anything
         return None, False
 
@@ -237,7 +243,13 @@ def _btype_has_model(btype: BinaryType) -> bool:
 # -- Type checks ---------------------------------------------------------------
 
 
-def _check_type(btype: BinaryType, value: Any, path: str, offset: int | None) -> None:
+def _check_type(
+    btype: BinaryType,
+    value: Any,
+    path: str,
+    offset: int | None,
+    context: Mapping[str, Any] | None = None,
+) -> None:
     """Strictly validate one value against its binary type.
 
     No implicit conversions: an int field takes an ``int`` (not a
@@ -248,7 +260,7 @@ def _check_type(btype: BinaryType, value: Any, path: str, offset: int | None) ->
     :func:`validate_model` (step 1d).
     """
     try:
-        _check_type_inner(btype, value, path, offset)
+        _check_type_inner(btype, value, path, offset, context)
     except ValidationError as exc:
         if exc.offset is None:
             exc.offset = offset
@@ -256,10 +268,19 @@ def _check_type(btype: BinaryType, value: Any, path: str, offset: int | None) ->
 
 
 def _check_type_inner(
-    btype: BinaryType, value: Any, path: str, offset: int | None
+    btype: BinaryType,
+    value: Any,
+    path: str,
+    offset: int | None,
+    context: Mapping[str, Any] | None = None,
 ) -> None:
     if isinstance(btype, ConstrainedType):
-        _check_type(btype.inner, value, path, offset)
+        _check_type(btype.inner, value, path, offset, context)
+        return
+    if isinstance(btype, ContextType):
+        # A context field has no wire type; its value is checked
+        # against its declared Python type by the field loop (see
+        # _check_context_value in validate_model).
         return
     match btype:
         case IntType() as t:
@@ -315,7 +336,8 @@ def _check_type_inner(
                 if isinstance(value, t.enum_cls):
                     return
                 if type(value) is int:
-                    check_bit_range(t, value, path)
+                    if type(t.width) is int:
+                        check_bit_range(t, value, path)
                     return
                 raise ValidationError(
                     "",
@@ -333,7 +355,11 @@ def _check_type_inner(
                         received=value,
                         offset=offset,
                     )
-                check_bit_range(t, value, path)
+                # A computed width is evaluated at encode/decode
+                # time; the range check happens there, against the
+                # resolved width.
+                if type(t.width) is int:
+                    check_bit_range(t, value, path)
         case BytesType():
             if not isinstance(value, (bytes, bytearray)):
                 raise ValidationError(
@@ -367,7 +393,7 @@ def _check_type_inner(
                 item_offset = (
                     element_offsets[i] if element_offsets is not None else None
                 )
-                _check_type(element, item, f"{path}[{i}]", item_offset)
+                _check_type(element, item, f"{path}[{i}]", item_offset, context)
         case ModelType(cls=cls):
             if not isinstance(value, cls):
                 raise ValidationError(
@@ -411,10 +437,12 @@ def _check_type_inner(
                     offset=offset,
                 )
             # The storage value against the storage type's constraints.
-            storage_value, ok = _try_codec_encode(codec, value)
+            storage_value, ok = _try_codec_encode(codec, value, context)
             if ok:
-                _check_type(storage, storage_value, path, offset)
-                _check_constraints_on_btype(storage, storage_value, path, offset)
+                _check_type(storage, storage_value, path, offset, context)
+                _check_constraints_on_btype(
+                    storage, storage_value, path, offset, context
+                )
         case UnionType():
             # A union value is validated by the variant's own checks
             # on encode/decode: the encoder rejects a foreign body or
@@ -461,14 +489,18 @@ def _check_field_constraints(
 
 
 def _check_constraints_on_btype(
-    btype: BinaryType, value: Any, path: str, offset: int | None
+    btype: BinaryType,
+    value: Any,
+    path: str,
+    offset: int | None,
+    context: Mapping[str, Any] | None = None,
 ) -> None:
     """Check the constraints carried inside a type: list elements and
     codec storages, which have no ``FieldSpec`` of their own."""
     if isinstance(btype, ConstrainedType):
         for constraint in btype.constraints:
             _check_one_constraint(constraint, value, path, offset)
-        _check_constraints_on_btype(btype.inner, value, path, offset)
+        _check_constraints_on_btype(btype.inner, value, path, offset, context)
         return
     match unwrap(btype):
         case ListType(element=element) as t:
@@ -480,13 +512,15 @@ def _check_constraints_on_btype(
                         element_offsets[i] if element_offsets is not None else None
                     )
                     _check_constraints_on_btype(
-                        element, item, f"{path}[{i}]", item_offset
+                        element, item, f"{path}[{i}]", item_offset, context
                     )
         case CodecType(codec=codec, storage=storage):
             if _btype_has_constraints(storage):
-                storage_value, ok = _try_codec_encode(codec, value)
+                storage_value, ok = _try_codec_encode(codec, value, context)
                 if ok:
-                    _check_constraints_on_btype(storage, storage_value, path, offset)
+                    _check_constraints_on_btype(
+                        storage, storage_value, path, offset, context
+                    )
         case _:
             return
 
@@ -525,7 +559,10 @@ def _round_up(value: int, multiple: int) -> int:
 
 
 def _field_offsets(
-    specs: list[FieldSpec], values: dict[str, Any], base_offset: int | None
+    specs: list[FieldSpec],
+    values: dict[str, Any],
+    base_offset: int | None,
+    context: Mapping[str, Any] | None = None,
 ) -> list[int | None]:
     """Best-effort byte offset of each field from a base offset.
 
@@ -533,20 +570,25 @@ def _field_offsets(
     accumulate bits, byte fields flush to a byte boundary, ``Align``
     rounds up). Once a field is dynamic, or the field is absent by
     its ``When`` condition (zero bytes), later offsets are unknown
-    (``None``) or, for the absent field itself, unchanged.
+    (``None``) or, for the absent field itself, unchanged. A
+    computed alignment makes the position unknowable from here on.
     """
     offsets: list[int | None] = []
     pos_bits: int | None = 0
+    scope = EvalScope(values, context if context is not None else {})
     for spec in specs:
         if pos_bits is not None and spec.align is not None:
-            pos_bits = _round_up(_round_up(pos_bits, 8), spec.align.alignment * 8)
+            if isinstance(spec.align.alignment, int):
+                pos_bits = _round_up(_round_up(pos_bits, 8), spec.align.alignment * 8)
+            else:
+                pos_bits = None
         if pos_bits is None or base_offset is None:
             offsets.append(None)
         else:
             offsets.append(base_offset + pos_bits // 8)
         if pos_bits is None:
             continue
-        if spec.when is not None and not spec.when.matches(values):
+        if spec.when is not None and not spec.when.matches(scope):
             continue
         size_bits = fixed_bits(spec.btype)
         if size_bits is None:
@@ -567,6 +609,7 @@ def _collect_nested(
     path: str,
     offset: int | None,
     skip_marked: bool = False,
+    context: Mapping[str, Any] | None = None,
 ) -> list[tuple[Any, str, int | None]]:
     """Nested model instances inside a value, in validation order.
 
@@ -575,7 +618,7 @@ def _collect_nested(
     collected: it was validated by its own construction.
     """
     if isinstance(btype, ConstrainedType):
-        return _collect_nested(btype.inner, value, path, offset, skip_marked)
+        return _collect_nested(btype.inner, value, path, offset, skip_marked, context)
     match unwrap(btype):
         case ModelType():
             if skip_marked and getattr(value, "_binal_validated", False):
@@ -597,15 +640,16 @@ def _collect_nested(
                             f"{path}[{i}]",
                             item_offset,
                             skip_marked,
+                            context,
                         )
                     )
             return items
         case CodecType(codec=codec, storage=storage):
             if _btype_has_model(storage):
-                storage_value, ok = _try_codec_encode(codec, value)
+                storage_value, ok = _try_codec_encode(codec, value, context)
                 if ok:
                     return _collect_nested(
-                        storage, storage_value, path, offset, skip_marked
+                        storage, storage_value, path, offset, skip_marked, context
                     )
             return []
         case UnionType():
@@ -631,6 +675,7 @@ class _Frame:
     instance: Any
     specs: list[FieldSpec]
     values: dict[str, Any]
+    scope: EvalScope
     path: str
     phase: Literal["construct", "encode", "decode"]
     offsets: list[int | None]
@@ -645,6 +690,7 @@ def _make_frame(
     phase: Literal["construct", "encode", "decode"],
     offset: int | None,
     field_offsets: dict[str, tuple[int, int]] | None,
+    context: Mapping[str, Any] | None = None,
 ) -> _Frame:
     getter = getattr(instance, "_binal_specs", None)
     if getter is None:
@@ -655,22 +701,25 @@ def _make_frame(
     values: dict[str, Any] = {
         spec.name: getattr(instance, spec.name, None) for spec in specs
     }
+    scope = EvalScope(values, context if context is not None else {})
     if field_offsets is not None:
         offsets: list[int | None] = [
             field_offsets.get(spec.name, (None, None))[0] for spec in specs
         ]
     else:
-        offsets = _field_offsets(specs, values, offset)
+        offsets = _field_offsets(specs, values, offset, context)
     starts = [o for o in offsets if o is not None]
     base_offset = min(starts) if starts else offset
-    return _Frame(instance, specs, values, path, phase, offsets, base_offset)
+    return _Frame(instance, specs, values, scope, path, phase, offsets, base_offset)
 
 
 def _check_derived(frame: _Frame) -> None:
     """Derived-field consistency: stored vs computed values."""
     specs_by_name = {spec.name: spec for spec in frame.specs}
     for i, spec in enumerate(frame.specs):
-        if spec.when is not None and not spec.when.matches(frame.values):
+        if spec.when is not None and not spec.when.matches(
+            frame.scope, phase=frame.phase
+        ):
             continue
         field_path = f"{frame.path}.{spec.name}" if frame.path else spec.name
         field_offset = frame.offsets[i]
@@ -739,6 +788,7 @@ def validate_model(
     phase: Literal["construct", "encode", "decode"],
     offset: int | None = None,
     field_offsets: dict[str, tuple[int, int]] | None = None,
+    context: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate a model instance: types, constraints, nested models,
     derived-field consistency, then ``__binal_validate__``.
@@ -751,8 +801,12 @@ def validate_model(
     the wire when known (the writer/reader position at the start of
     the model); ``field_offsets`` is the decoder's per-field
     ``(start, end)`` map, which gives exact field offsets on decode.
+    ``context`` is the external context supplied to the entry point,
+    visible to ``When`` predicates and codecs during validation.
     """
-    stack: list[_Frame] = [_make_frame(instance, path, phase, offset, field_offsets)]
+    stack: list[_Frame] = [
+        _make_frame(instance, path, phase, offset, field_offsets, context)
+    ]
     while stack:
         frame = stack[-1]
         if frame.stage == "fields":
@@ -767,7 +821,9 @@ def validate_model(
                     # docstring): construction stores it, encoding
                     # rejects it with EncodeError.
                     continue
-                if spec.when is not None and not spec.when.matches(frame.values):
+                if spec.when is not None and not spec.when.matches(
+                    frame.scope, phase=frame.phase
+                ):
                     # Absent on the wire: not validated.
                     continue
                 if frame.phase == "construct" and spec.is_derived:
@@ -778,12 +834,32 @@ def validate_model(
                     # in the derived stage below.
                     continue
                 try:
-                    _check_type(spec.btype, value, field_path, field_offset)
+                    if spec.is_context:
+                        unwrapped = unwrap(spec.btype)
+                        check_context_value(
+                            unwrapped.py_type
+                            if isinstance(unwrapped, ContextType)
+                            else spec.annotation,
+                            value,
+                            field_path,
+                        )
+                    else:
+                        _check_type(
+                            spec.btype,
+                            value,
+                            field_path,
+                            field_offset,
+                            frame.scope.context,
+                        )
                     _check_field_constraints(
                         spec.constraints, value, field_path, field_offset
                     )
                     _check_constraints_on_btype(
-                        spec.btype, value, field_path, field_offset
+                        spec.btype,
+                        value,
+                        field_path,
+                        field_offset,
+                        frame.scope.context,
                     )
                 except ValidationError as exc:
                     if exc.offset is None:
@@ -795,6 +871,7 @@ def validate_model(
                     field_path,
                     field_offset,
                     skip_marked=frame.phase == "construct",
+                    context=frame.scope.context,
                 )
                 for nested_instance, nested_path, nested_offset in reversed(nested):
                     stack.append(
@@ -804,6 +881,7 @@ def validate_model(
                             frame.phase,
                             nested_offset,
                             None,
+                            frame.scope.context,
                         )
                     )
             else:
@@ -821,12 +899,17 @@ def validate_model(
 
 
 def validate_value(
-    btype: BinaryType, value: Any, path: str, *, offset: int | None = None
+    btype: BinaryType,
+    value: Any,
+    path: str,
+    *,
+    offset: int | None = None,
+    context: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate one decoded/encoded value against its binary type:
     its type (including a codec's Python domain and storage type)
     and the constraints carried inside the type (list elements,
     codec storages). Nested models are only ``isinstance``-checked;
     their own validation is :func:`validate_model`'s job."""
-    _check_type(btype, value, path, offset)
-    _check_constraints_on_btype(btype, value, path, offset)
+    _check_type(btype, value, path, offset, context)
+    _check_constraints_on_btype(btype, value, path, offset, context)
