@@ -7,6 +7,24 @@ actual value where they are known, so failures are actionable.
 from __future__ import annotations
 
 
+def _render(path: str, message: str, details: list[tuple[str, str | None]]) -> str:
+    """Render an error as lines: path, message, then labeled details.
+
+    A detail is included only when its text is not None, so callers
+    format each value (``f"{offset} bytes"``, ``repr(received)``, ...)
+    and let this helper own the line assembly.
+    """
+    lines: list[str] = []
+    if path:
+        lines.append(path)
+    if message:
+        lines.append(message)
+    for label, text in details:
+        if text is not None:
+            lines.append(f"{label}: {text}")
+    return "\n".join(lines)
+
+
 class BinalError(Exception):
     """Base class for all Binal errors."""
 
@@ -42,22 +60,26 @@ class ValidationError(BinalError):
             super().__init__("\n".join(parts) if parts else "Validation failed")
 
     def __str__(self) -> str:
-        lines: list[str] = []
-        if self.path:
-            lines.append(self.path)
         # Preserve a custom message if one was supplied.
         base = super().__str__()
-        if base and base != self.path:
+        if base and base != self.path and ("Expected:" in base or "Received:" in base):
             # If the message already contains Expected/Received lines,
             # keep it as-is.
-            if "Expected:" in base or "Received:" in base:
-                return base
-            lines.append(base)
-        if self.expected is not None:
-            lines.append(f"Expected: {self.expected}")
-        if self.received is not None:
-            lines.append(f"Received: {self.received!r}")
-        return "\n".join(lines) if lines else super().__str__()
+            return base
+        return _render(
+            self.path,
+            "" if base == self.path else base,
+            [
+                (
+                    "Expected",
+                    str(self.expected) if self.expected is not None else None,
+                ),
+                (
+                    "Received",
+                    repr(self.received) if self.received is not None else None,
+                ),
+            ],
+        )
 
 
 class EncodeError(BinalError):
@@ -79,19 +101,24 @@ class EncodeError(BinalError):
         super().__init__(message or "Encoding failed")
 
     def __str__(self) -> str:
-        lines: list[str] = []
-        if self.path:
-            lines.append(self.path)
-        base = super().__str__()
-        if base:
-            lines.append(base)
-        if self.offset is not None:
-            lines.append(f"Offset: {self.offset} bytes")
-        if self.expected is not None:
-            lines.append(f"Expected: {self.expected}")
-        if self.received is not None:
-            lines.append(f"Received: {self.received!r}")
-        return "\n".join(lines)
+        return _render(
+            self.path,
+            super().__str__(),
+            [
+                (
+                    "Offset",
+                    f"{self.offset} bytes" if self.offset is not None else None,
+                ),
+                (
+                    "Expected",
+                    str(self.expected) if self.expected is not None else None,
+                ),
+                (
+                    "Received",
+                    repr(self.received) if self.received is not None else None,
+                ),
+            ],
+        )
 
 
 class DecodeError(BinalError):
@@ -117,25 +144,31 @@ class DecodeError(BinalError):
         super().__init__(message or reason or "Decoding failed")
 
     def __str__(self) -> str:
-        lines: list[str] = []
-        if self.path:
-            lines.append(self.path)
-        base = super().__str__()
-        if base:
-            lines.append(base)
-        if self.offset is not None:
-            lines.append(f"Offset: {self.offset} bytes")
-        if self.expected is not None:
-            lines.append(f"Expected: {self.expected}")
         # ``available`` is always a byte count; a received *value* (a
         # checksum, a length, an offending byte) goes in ``received``.
-        if self.available is not None:
-            lines.append(f"Available: {self.available} bytes")
-        if self.received is not None:
-            lines.append(f"Received: {self.received!r}")
-        if self.reason:
-            lines.append(f"Reason: {self.reason}")
-        return "\n".join(lines)
+        return _render(
+            self.path,
+            super().__str__(),
+            [
+                (
+                    "Offset",
+                    f"{self.offset} bytes" if self.offset is not None else None,
+                ),
+                (
+                    "Expected",
+                    str(self.expected) if self.expected is not None else None,
+                ),
+                (
+                    "Available",
+                    f"{self.available} bytes" if self.available is not None else None,
+                ),
+                (
+                    "Received",
+                    repr(self.received) if self.received is not None else None,
+                ),
+                ("Reason", self.reason if self.reason else None),
+            ],
+        )
 
 
 __all__ = [
