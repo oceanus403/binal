@@ -558,6 +558,33 @@ def _round_up(value: int, multiple: int) -> int:
     return ((value + multiple - 1) // multiple) * multiple
 
 
+def _byte_aligned(btype: BinaryType, size_bits: int | None) -> bool:
+    """True if a field of this type starts on a byte boundary.
+
+    The writer flushes pending bits before a byte-oriented field,
+    so such a field starts at the next whole byte. Bit fields and
+    sub-byte integers (a 12-bit ``int``, an enum over one) pack
+    contiguously with whatever bits precede them, as do lists and
+    codecs whose elements/storage do, and context fields occupy no
+    bytes at all. A dynamic (unknown-size) bytes/str/model field
+    is byte-oriented: it flushes pending bits before writing.
+    """
+    unwrapped = unwrap(btype)
+    if isinstance(unwrapped, (BitType, ContextType)):
+        return False
+    match unwrapped:
+        case IntType(bits=bits):
+            return bits % 8 == 0
+        case EnumType(underlying=underlying):
+            return underlying.bits % 8 == 0
+        case CodecType(storage=storage):
+            return _byte_aligned(storage, fixed_bits(storage))
+        case ListType(element=element):
+            return _byte_aligned(element, fixed_bits(element))
+        case _:
+            return size_bits is None or size_bits % 8 == 0
+
+
 def _field_offsets(
     specs: list[FieldSpec],
     values: dict[str, Any],
@@ -583,21 +610,27 @@ def _field_offsets(
                 pos_bits = _round_up(_round_up(pos_bits, 8), spec.align.alignment * 8)
             else:
                 pos_bits = None
-        if pos_bits is None or base_offset is None:
+        size_bits = fixed_bits(spec.btype) if pos_bits is not None else None
+        # A byte-aligned field starts at the next whole byte: round
+        # up *before* recording its offset (a byte field after a
+        # 4-bit field starts at byte 1, not byte 0), and advance
+        # from the rounded position. A bit-packed field starts
+        # wherever the bits are.
+        start_bits = pos_bits
+        if start_bits is not None and _byte_aligned(spec.btype, size_bits):
+            start_bits = _round_up(start_bits, 8)
+        if start_bits is None or base_offset is None:
             offsets.append(None)
         else:
-            offsets.append(base_offset + pos_bits // 8)
+            offsets.append(base_offset + start_bits // 8)
         if pos_bits is None:
             continue
         if spec.when is not None and not spec.when.matches(scope, phase=phase):
             continue
-        size_bits = fixed_bits(spec.btype)
         if size_bits is None:
             pos_bits = None
             continue
-        if not isinstance(unwrap(spec.btype), BitType):
-            pos_bits = _round_up(pos_bits, 8)
-        pos_bits += size_bits
+        pos_bits = start_bits + size_bits if start_bits is not None else None
     return offsets
 
 
