@@ -780,8 +780,6 @@ def test_a8_exports():
         "FloatCodec",
         "BoolCodec",
         "VarIntCodec",
-        "PyT",
-        "StorageT",
         "ChecksumAlgorithm",
         "Limits",
         "AsyncReader",

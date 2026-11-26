@@ -28,7 +28,7 @@ def Adler32(data: bytes) -> int:
     return zlib.adler32(data) & 0xFFFFFFFF
 
 
-ChecksumAlgorithm = Callable[[bytes], int]
+type ChecksumAlgorithm = Callable[[bytes], int]
 
 
 class Checksum:

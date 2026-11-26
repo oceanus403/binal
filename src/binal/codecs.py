@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Generic, TypeVar
-
-PyT = TypeVar("PyT")
-StorageT = TypeVar("StorageT")
+from typing import Any
 
 
-class Codec(Generic[PyT, StorageT]):
+class Codec[PyT, StorageT]:
     """Base class for custom codecs.
 
     Subclasses declare ``storage`` (the binary type used on the wire) and
@@ -36,4 +33,4 @@ class Codec(Generic[PyT, StorageT]):
         raise NotImplementedError
 
 
-__all__ = ["Codec", "PyT", "StorageT"]
+__all__ = ["Codec"]

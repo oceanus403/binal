@@ -6,7 +6,7 @@ import copy
 import typing
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any, BinaryIO, Self, TypeVar, cast
+from typing import Any, BinaryIO, Self, cast
 
 from ._internal.buffer import Reader, Writer
 from ._internal.compiler import (
@@ -30,8 +30,6 @@ from .errors import DecodeError, EncodeError, SchemaError, ValidationError
 from .layout import ModelLayout
 from .limits import Limits
 from .schema import FieldInfo, Schema
-
-T = TypeVar("T", bound="BinaryModel")
 
 
 class AsyncReader(typing.Protocol):

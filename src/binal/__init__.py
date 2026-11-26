@@ -7,7 +7,7 @@ from importlib.metadata import PackageNotFoundError, version
 from ._internal.stream import IncrementalParser
 from .bits import BitModel, Bits
 from .checksum import CRC16, CRC32, Adler32, Checksum, ChecksumAlgorithm
-from .codecs import Codec, PyT, StorageT
+from .codecs import Codec
 from .collections import Array
 from .constraints import Custom, MaxLength, MinLength, Pattern, Range
 from .errors import BinalError, DecodeError, EncodeError, SchemaError, ValidationError
@@ -131,13 +131,11 @@ __all__ = [
     "Padding",
     "Pattern",
     "Prefixed",
-    "PyT",
     "Range",
     "Schema",
     "SchemaError",
     "Signed",
     "Sized",
-    "StorageT",
     "TaggedUnion",
     "Terminated",
     "UInt8",
