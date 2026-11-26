@@ -5,10 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-11-26
 
 ### Added
 
+- Models are hashable: `__hash__` is consistent with `__eq__` over
+  the init fields. Models stay mutable, so a hash is only stable
+  while the instance is not mutated — do not mutate a model while
+  it is a dict key or a set member.
+- `ValidationError` now carries `offset`, the byte offset when it is
+  known.
 - `Float(bits)` factory for custom-width floating-point types
   (e.g. `Float(24)`), mirroring `Integer(bits, signed=...)`: the
   replacement for constructing a `FloatCodec` directly, which is
@@ -195,6 +201,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `encode()` now revalidates the instance before any
+  byte is written, running the same checks as construction: field
+  types, field and element constraints, nested models, derived
+  consistency, then `__binal_validate__`. A model mutated into an
+  invalid state after construction can no longer be encoded, and a
+  failed `encode()` writes nothing.
+- Encoding and decoding now share one internal binary-type
+  representation, so a type behaves the same as a model field, a
+  collection element, a codec storage type, and a nested structure;
+  unsupported combinations are rejected at schema compilation
+  instead of failing at runtime.
 - **Breaking:** nested-model order precedence is reversed. A nested
   model's own class-level `byte_order`/`bit_order` now win over its
   parent's (previously the parent's orders were applied to the
@@ -234,6 +251,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A dangling `Sized` or `Array` marker — one that no framing or
+  count mechanism consumes, e.g. `Sized` on an `int` field or
+  `Array` on a non-list field — is now rejected at class definition
+  with `SchemaError` instead of being silently ignored.
 - Annotation resolution: in a file using
   `from __future__ import annotations`, a callable embedded in an
   annotation (a `When` predicate, a computed expression) could not
