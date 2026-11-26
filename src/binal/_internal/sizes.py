@@ -8,12 +8,39 @@ field's :class:`~binal._internal.btype.BinaryType`. The compiler uses
 them while compiling (array counts, nested-model sizes);
 :meth:`BinaryModel.fixed_size` and :meth:`BinaryModel.schema` expose
 them to users.
+
+:func:`derived_length` also lives here: the length of a value (the
+rule a ``LengthOf`` field computes) is a size question, and the
+validator needs it without importing the encoder.
 """
 
 from __future__ import annotations
 
-from .btype import BitType, fixed_bits, unwrap
+from typing import Any, cast
+
+from .btype import BinaryType, BitType, StrType, fixed_bits, unwrap
 from .spec import FieldSpec
+
+
+def derived_length(target_value: Any, target_btype: BinaryType | None) -> int:
+    """The length of a value, as a ``LengthOf`` field computes it."""
+    if isinstance(target_value, (bytes, bytearray)):
+        return len(target_value)
+    if isinstance(target_value, str):
+        encoding = "utf-8"
+        if target_btype is not None:
+            unwrapped = unwrap(target_btype)
+            if isinstance(unwrapped, StrType):
+                encoding = unwrapped.encoding
+        return len(target_value.encode(encoding))
+    if isinstance(target_value, (list, tuple)):
+        return len(cast(Any, target_value))
+    if target_value is None:
+        return 0
+    # Nested model: encoded size.
+    if hasattr(target_value, "encoded_size"):
+        return int(target_value.encoded_size())
+    return int(target_value) if isinstance(target_value, int) else len(target_value)  # type: ignore[arg-type]
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -87,4 +114,4 @@ def _field_size_bytes(spec: FieldSpec) -> int | None:
     return bits // 8
 
 
-__all__ = ["compute_field_layout", "compute_fixed_size"]
+__all__ = ["compute_field_layout", "compute_fixed_size", "derived_length"]

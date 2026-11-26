@@ -41,12 +41,19 @@ class ValidationError(BinalError):
         message: str = "",
         *,
         path: str = "",
+        offset: int | None = None,
         expected: object = None,
         received: object = None,
     ) -> None:
         self.path = path
+        self.offset = offset
         self.expected = expected
         self.received = received
+        # Whether the message was auto-generated from the fields (as
+        # opposed to supplied by the caller): ``__str__`` renders an
+        # auto-generated message from the current field values, so an
+        # offset attached later (e.g. by ``decode_partial``) shows up.
+        self._auto_message = not message
         if message:
             super().__init__(message)
         else:
@@ -62,6 +69,24 @@ class ValidationError(BinalError):
     def __str__(self) -> str:
         # Preserve a custom message if one was supplied.
         base = super().__str__()
+        if self._auto_message:
+            details: list[tuple[str, str | None]] = [
+                (
+                    "Offset",
+                    f"{self.offset} bytes" if self.offset is not None else None,
+                ),
+                (
+                    "Expected",
+                    str(self.expected) if self.expected is not None else None,
+                ),
+                (
+                    "Received",
+                    repr(self.received) if self.received is not None else None,
+                ),
+            ]
+            if not self.path and all(text is None for _, text in details):
+                return "Validation failed"
+            return _render(self.path, "", details)
         if base and base != self.path and ("Expected:" in base or "Received:" in base):
             # If the message already contains Expected/Received lines,
             # keep it as-is.
@@ -70,6 +95,10 @@ class ValidationError(BinalError):
             self.path,
             "" if base == self.path else base,
             [
+                (
+                    "Offset",
+                    f"{self.offset} bytes" if self.offset is not None else None,
+                ),
                 (
                     "Expected",
                     str(self.expected) if self.expected is not None else None,

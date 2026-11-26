@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
-from ..errors import BinalError, DecodeError, ValidationError
+from ..errors import BinalError, DecodeError
 from ..types import IntegerCodec
 from .btype import (
     BinaryType,
@@ -40,8 +40,9 @@ from .btype import (
 )
 from .buffer import Reader
 from .compiler import prefix_spec
-from .encoder import check_constraints, check_int_range, derived_length
+from .encoder import check_int_range, derived_length
 from .spec import FieldSpec
+from .validate import validate_model, validate_value
 
 if TYPE_CHECKING:
     from ..model import BinaryModel
@@ -405,13 +406,18 @@ def decode_value(
     position).
     """
     if isinstance(btype, ConstrainedType):
-        # Element/storage constraints are not checked on decode (as
-        # before; validating them on all three paths is a later
-        # phase's work, D3).
+        # Element/storage constraints are checked by the single
+        # validation pass at the end of decoding (validate_model),
+        # which walks every field's type including its elements --
+        # decoding the value itself needs no constraint check here.
         return decode_value(btype.inner, reader, byte_order, path, values)
     match btype:
         case CodecType(codec=codec, storage=storage):
+            storage_start = reader.bytes_consumed()
             storage_value = decode_value(storage, reader, byte_order, path, values)
+            # The storage value against the storage type's
+            # constraints, before the codec sees it.
+            validate_value(storage, storage_value, path, offset=storage_start)
             codec_obj = codec if not isinstance(codec, type) else codec()
             try:
                 return codec_obj.decode(storage_value)
@@ -783,39 +789,20 @@ def _decode_into_inner[ModelT: "BinaryModel"](
                 reason="Checksum mismatch",
             )
 
-    # Validate constraints on decoded values.
-    for spec in specs:
-        if spec.name in values and values[spec.name] is not None:
-            if spec.padding is not None:
-                continue
-            field_path = f"{path}.{spec.name}" if path else spec.name
-            check_constraints(spec, values[spec.name], field_path)
-
     instance = object.__new__(cls)
     instance.__dict__.update(values)
-    run_model_validators(instance, path)
+    # One validation pass for the whole decoded instance: field
+    # types, field and element constraints, nested models, derived
+    # consistency, then __binal_validate__. Checksums and derived
+    # lengths/counts were already verified above, so a corrupt wire
+    # raises DecodeError before any semantic error.
+    validate_model(
+        instance,
+        path=path or cls.__name__,
+        phase="decode",
+        field_offsets=offsets,
+    )
     return instance
-
-
-def run_model_validators(instance: Any, path: str) -> None:
-    """Run a model's cross-field validation hook, if it defines one.
-
-    A model may define ``__binal_validate__(self)`` to check invariants
-    spanning several fields; it raises ValidationError when the
-    instance is invalid. It runs after construction and after decode.
-    """
-    hook = getattr(instance, "__binal_validate__", None)
-    if hook is None:
-        return
-    try:
-        hook()
-    except ValidationError:
-        raise
-    except Exception as exc:
-        raise ValidationError(
-            f"Model validation failed for {type(instance).__name__}: {exc}",
-            path=path or type(instance).__name__,
-        ) from exc
 
 
 __all__ = ["decode_into", "decode_value"]

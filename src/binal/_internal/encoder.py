@@ -12,7 +12,6 @@ old field/element/storage tables were three copies of the same dispatch.
 
 from __future__ import annotations
 
-import math
 from typing import Any, Literal, cast
 
 from ..errors import EncodeError, ValidationError
@@ -45,7 +44,15 @@ from .btype import (
 )
 from .buffer import Writer
 from .compiler import prefix_spec
+from .ranges import (
+    check_bit_range,
+    check_float_range,
+    check_int_range,
+    check_varint_range,
+)
+from .sizes import derived_length
 from .spec import FieldSpec
+from .validate import validate_model
 
 
 def _check_one_constraint(constraint: Any, value: Any, path: str) -> None:
@@ -74,100 +81,8 @@ def check_constraints(spec: FieldSpec, value: Any, path: str) -> None:
         _check_one_constraint(constraint, value, path)
 
 
-def int_range(btype: IntType) -> tuple[int, int]:
-    if btype.signed:
-        return -(1 << (btype.bits - 1)), (1 << (btype.bits - 1)) - 1
-    return 0, (1 << btype.bits) - 1
-
-
-def _range_error(value: Any, path: str, lo: int, hi: int) -> None:
-    raise ValidationError(
-        "",
-        path=path,
-        expected=f"integer between {lo} and {hi}",
-        received=value,
-    )
-
-
-def check_int_range(btype: IntType, value: Any, path: str) -> None:
-    lo, hi = int_range(btype)
-    if not (lo <= value <= hi):
-        _range_error(value, path, lo, hi)
-
-
-def check_bit_range(btype: BitType, value: Any, path: str) -> None:
-    if btype.signed:
-        lo, hi = -(1 << (btype.width - 1)), (1 << (btype.width - 1)) - 1
-    else:
-        lo, hi = 0, (1 << btype.width) - 1
-    if not (lo <= value <= hi):
-        _range_error(value, path, lo, hi)
-
-
-def check_varint_range(btype: VarIntType, value: Any, path: str) -> None:
-    if btype.zigzag and btype.bits is not None:
-        lo, hi = -(1 << (btype.bits - 1)), (1 << (btype.bits - 1)) - 1
-        if not (lo <= value <= hi):
-            _range_error(value, path, lo, hi)
-    elif btype.kind == "uleb128" and not btype.zigzag and value < 0:
-        # Plain ULEB128 is unsigned and arbitrary precision: any
-        # non-negative integer is valid, negatives are not.
-        raise ValidationError(
-            "",
-            path=path,
-            expected="a non-negative integer",
-            received=value,
-        )
-    # Plain SLEB128 is signed and arbitrary precision: any int is valid.
-
-
-_FLOAT_MAX = {16: 65504.0, 32: 3.4028234663852886e38}
-
-
-def check_float_range(btype: FloatType, value: Any, path: str) -> None:
-    bits = btype.bits
-    if bits == 64:
-        return
-    try:
-        as_float = float(value)
-    except (OverflowError, ValueError) as exc:
-        raise ValidationError(
-            "",
-            path=path,
-            expected=f"a finite float that fits in {bits} bits",
-            received=value,
-        ) from exc
-    if math.isfinite(as_float) and abs(as_float) > _FLOAT_MAX[bits]:
-        raise ValidationError(
-            "",
-            path=path,
-            expected=f"a finite float that fits in {bits} bits",
-            received=value,
-        )
-
-
 def _wrong_type(path: str, expected: str, value: Any) -> ValidationError:
     return ValidationError("", path=path, expected=expected, received=value)
-
-
-def derived_length(target_value: Any, target_btype: BinaryType | None) -> int:
-    if isinstance(target_value, (bytes, bytearray)):
-        return len(target_value)
-    if isinstance(target_value, str):
-        encoding = "utf-8"
-        if target_btype is not None:
-            unwrapped = unwrap(target_btype)
-            if isinstance(unwrapped, StrType):
-                encoding = unwrapped.encoding
-        return len(target_value.encode(encoding))
-    if isinstance(target_value, (list, tuple)):
-        return len(cast(Any, target_value))
-    if target_value is None:
-        return 0
-    # Nested model: encoded size.
-    if hasattr(target_value, "encoded_size"):
-        return int(target_value.encoded_size())
-    return int(target_value) if isinstance(target_value, int) else len(target_value)  # type: ignore[arg-type]
 
 
 def _write_prefix(
@@ -504,8 +419,24 @@ def encode_into(
             "Maximum nesting depth exceeded",
             path=path or type(instance).__name__,
         )
+    # Only the outermost call validates: it walks the whole tree,
+    # so re-validating each nested model from its own encode_into
+    # would be quadratic in the nesting depth. (A nested call's
+    # writer depth is >= 1, including framed models, whose
+    # sub-writer inherits the parent's depth.)
+    outermost = writer.depth == 0
     writer.depth += 1
     try:
+        if outermost:
+            # Revalidate before any byte is written: models are
+            # mutable, so an instance that was valid at construction
+            # may not be valid now. A failed encode writes nothing.
+            validate_model(
+                instance,
+                path=path or type(instance).__name__,
+                phase="encode",
+                offset=writer.tell(),
+            )
         return _encode_into_inner(
             instance, writer, byte_order, path, offsets, bit_offsets
         )

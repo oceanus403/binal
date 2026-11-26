@@ -9,38 +9,19 @@ from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, BinaryIO, Self, cast, dataclass_transform
 
-from ._internal.btype import (
-    BinaryType,
-    BitType,
-    BoolType,
-    BytesType,
-    CodecType,
-    ConstrainedType,
-    EnumType,
-    FloatType,
-    IntType,
-    ListType,
-    ModelType,
-    StrType,
-    UnionType,
-    VarIntType,
-    kind_name,
-)
+from ._internal.btype import UnionType, kind_name
 from ._internal.buffer import Reader, Writer
 from ._internal.compiler import compile_fields
-from ._internal.decoder import decode_into, run_model_validators
-from ._internal.encoder import (
-    check_bit_range,
-    check_constraints,
-    check_float_range,
-    check_varint_range,
+from ._internal.decoder import decode_into
+from ._internal.encoder import encode_into
+from ._internal.sizes import (
+    compute_field_layout,
+    compute_fixed_size,
     derived_length,
-    encode_into,
-    int_range,
 )
-from ._internal.sizes import compute_field_layout, compute_fixed_size
 from ._internal.spec import FieldSpec
 from ._internal.stream import AsyncRecordReader, IncrementalParser, StreamReader
+from ._internal.validate import validate_model
 from .errors import DecodeError, EncodeError, SchemaError, ValidationError
 from .layout import ModelLayout
 from .limits import Limits
@@ -61,106 +42,32 @@ class AsyncWriter(typing.Protocol):
     def drain(self) -> Any: ...
 
 
-def _validate_value(spec: FieldSpec, value: Any, path: str) -> None:
-    """Strictly validate one constructed value against its field spec.
+def _hashable_value(value: Any) -> Any:
+    """A hashable stand-in for a field value, for ``__hash__``.
 
-    No implicit conversions: an int field takes an ``int`` (not a bool,
-    float, or str), a bool field takes a ``bool``, and so on. Numeric
-    ranges are checked for every numeric kind, including bit fields and
-    varints.
+    Lists and tuples hash as tuples (recursively), bytearrays as
+    bytes, dicts as tuples of their items, sets as frozensets. Any
+    other unhashable value falls back to its repr, so hashing never
+    raises for a value ``__eq__`` can compare.
     """
-    _validate_btype_value(spec.btype, value, path)
-
-
-def _validate_btype_value(btype: BinaryType, value: Any, path: str) -> None:
-    """Strictly validate one constructed value against its binary type."""
-    if isinstance(btype, ConstrainedType):
-        _validate_btype_value(btype.inner, value, path)
-        return
-    match btype:
-        case IntType() as t:
-            if type(value) is not int:
-                raise ValidationError(
-                    "", path=path, expected="an integer", received=value
-                )
-            lo, hi = int_range(t)
-            if not (lo <= value <= hi):
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected=f"integer between {lo} and {hi}",
-                    received=value,
-                )
-        case VarIntType() as t:
-            if type(value) is not int:
-                raise ValidationError(
-                    "", path=path, expected="an integer", received=value
-                )
-            check_varint_range(t, value, path)
-        case FloatType() as t:
-            if type(value) is bool or not isinstance(value, (int, float)):
-                raise ValidationError("", path=path, expected="a float", received=value)
-            check_float_range(t, value, path)
-        case BoolType():
-            if type(value) is not bool:
-                raise ValidationError("", path=path, expected="a bool", received=value)
-        case BitType() as t:
-            if t.is_bool:
-                if type(value) is not bool:
-                    raise ValidationError(
-                        "", path=path, expected="a bool", received=value
-                    )
-            else:
-                if type(value) is not int:
-                    raise ValidationError(
-                        "", path=path, expected="an integer", received=value
-                    )
-                check_bit_range(t, value, path)
-        case BytesType():
-            if not isinstance(value, (bytes, bytearray)):
-                raise ValidationError("", path=path, expected="bytes", received=value)
-        case StrType():
-            if type(value) is not str:
-                raise ValidationError("", path=path, expected="a str", received=value)
-        case ListType(element=element):
-            if not isinstance(value, (list, tuple)):
-                raise ValidationError("", path=path, expected="a list", received=value)
-            for i, item in enumerate(cast(list[Any], value)):
-                _validate_btype_value(element, item, f"{path}[{i}]")
-        case ModelType(cls=cls):
-            if not isinstance(value, cls):
-                raise ValidationError(
-                    "",
-                    path=path,
-                    expected=f"a {cls.__name__}",
-                    received=value,
-                )
-        case EnumType() as t:
-            if isinstance(value, t.enum_cls):
-                return
-            if type(value) is int:
-                lo, hi = int_range(t.underlying)
-                if not (lo <= value <= hi):
-                    raise ValidationError(
-                        "",
-                        path=path,
-                        expected=f"integer between {lo} and {hi}",
-                        received=value,
-                    )
-                return
-            raise ValidationError(
-                "",
-                path=path,
-                expected=f"a {t.enum_cls.__name__} member or integer",
-                received=value,
-            )
-        case CodecType():
-            # The codec defines its own value domain; its encode()
-            # validates.
-            return
-        case UnionType():
-            # A union value is validated by the variant's own checks.
-            return
+    if isinstance(value, list):
+        return tuple(_hashable_value(item) for item in cast(list[Any], value))
+    if isinstance(value, tuple):
+        return tuple(_hashable_value(item) for item in cast(tuple[Any, ...], value))
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if isinstance(value, dict):
+        return tuple(
+            (key, _hashable_value(item))
+            for key, item in cast(dict[Any, Any], value).items()
+        )
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_hashable_value(item) for item in cast(set[Any], value))
+    try:
+        hash(value)
+    except TypeError:
+        return repr(value)
+    return value
 
 
 @dataclass_transform(
@@ -292,20 +199,11 @@ class BinaryModel:
                 # The target's position is only known at encode time.
                 object.__setattr__(self, spec.name, 0)
 
-        # Validate. A field whose When condition is false is absent on
-        # the wire; its value is stored but not validated.
-        for spec in init_specs:
-            value = values.get(spec.name)
-            if value is None:
-                continue
-            if spec.when is not None and not spec.when.matches(values):
-                continue
-            path = f"{type(self).__name__}.{spec.name}"
-            check_constraints(spec, value, path)
-            _validate_value(spec, value, path)
-
-        # Cross-field / model-level validation hook.
-        run_model_validators(self, type(self).__name__)
+        # Validate. One validation function for all three paths
+        # (construction, encoding, decoding): field types, field and
+        # element constraints, nested models, derived consistency,
+        # then __binal_validate__.
+        validate_model(self, path=type(self).__name__, phase="construct")
 
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):
@@ -320,6 +218,19 @@ class BinaryModel:
             if getattr(self, spec.name, None) != getattr(other, spec.name, None):
                 return False
         return True
+
+    def __hash__(self) -> int:
+        # Consistent with __eq__: the init-field values tuple. Models
+        # stay mutable, so a hash is only stable while the instance
+        # is not mutated -- do not mutate a model while it is a dict
+        # key or a set member.
+        return hash(
+            tuple(
+                _hashable_value(getattr(self, spec.name, None))
+                for spec in self.__class__._binal_specs()
+                if spec.is_init_field
+            )
+        )
 
     def __repr__(self) -> str:
         specs = self.__class__._binal_specs()
@@ -417,6 +328,10 @@ class BinaryModel:
                 reason="Maximum nesting depth exceeded",
             ) from exc
         except DecodeError as exc:
+            if exc.offset is not None:
+                exc.offset += offset
+            raise
+        except ValidationError as exc:
             if exc.offset is not None:
                 exc.offset += offset
             raise
