@@ -129,22 +129,18 @@ Tail.decode(b"\x09\x01\x02\x03").rest  # [1, 2, 3]
 
 ## Constants and layout
 
-### `Magic`
-
-`Magic(b"BINA")` is constant magic bytes: written on encode, verified on decode. A mismatch raises `DecodeError`.
-
 ### `Const`
 
-`Const(value)` generalizes `Magic` beyond bytes: it works for int, float, bool, bytes, str, and enum fields. The field is derived (no constructor argument); the encoder writes the constant regardless of the stored value, and the decoder raises `DecodeError` on mismatch. An int constant needs an integer type, e.g. `Annotated[UInt8, Const(1)]`. For bytes/str without a length mechanism, the length is inferred from the constant.
+`Const(value)` is a constant field for any type — int, float, bool, bytes, str, or enum. The field is derived (no constructor argument); the encoder writes the constant regardless of the stored value, and the decoder raises `DecodeError` on mismatch. An int constant needs an integer type, e.g. `Annotated[UInt8, Const(1)]`. For bytes/str without a length mechanism, the length is inferred from the constant.
 
 ```python
 from typing import Annotated
 
-from binal import BinaryModel, Const, Magic, Prefixed, UInt8, UInt16
+from binal import BinaryModel, Const, Prefixed, UInt8, UInt16
 
 
 class File(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Magic(b"BINA")]
+    magic: Annotated[bytes, Const(b"BINA")]
     version: Annotated[UInt8, Const(1)]
     body: Annotated[bytes, Prefixed(UInt16)]
 

@@ -279,20 +279,6 @@ def _decode_into_inner(
                     )
         start = reader.bytes_consumed()
 
-        if spec.magic is not None:
-            raw = reader.read_bytes(len(spec.magic.value), field_path)
-            if raw != spec.magic.value:
-                raise DecodeError(
-                    "Magic bytes mismatch",
-                    path=field_path,
-                    offset=start,
-                    expected=spec.magic.value,
-                    received=raw,
-                    reason="Magic bytes mismatch",
-                )
-            values[spec.name] = spec.magic.value
-            offsets[spec.name] = (start, reader.bytes_consumed())
-            continue
         if spec.padding is not None:
             raw = reader.read_bytes(spec.padding.length, field_path)
             if any(raw):
@@ -445,7 +431,7 @@ def _decode_into_inner(
     # Validate constraints on decoded values.
     for spec in specs:
         if spec.name in values and values[spec.name] is not None:
-            if spec.magic is not None or spec.padding is not None:
+            if spec.padding is not None:
                 continue
             field_path = f"{path}.{spec.name}" if path else spec.name
             check_constraints(spec, values[spec.name], field_path)

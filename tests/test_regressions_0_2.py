@@ -19,6 +19,7 @@ from binal import (
     Bits,
     Bool8,
     Checksum,
+    Const,
     CountOf,
     EnumField,
     Fixed,
@@ -27,7 +28,6 @@ from binal import (
     Int8,
     Int16,
     LengthOf,
-    Magic,
     Padding,
     Prefixed,
     Range,
@@ -802,7 +802,7 @@ def test_m2_bad_schema_fails_at_definition():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            x: Annotated[int, Magic(b"\x01"), Padding(1)]
+            x: Annotated[int, Const(1), Padding(1)]
 
 
 # -- errors: only BinalError escapes -----------------------------------------------------

@@ -177,24 +177,14 @@ class Sized:
         return f"Sized({self.field!r})"
 
 
-class Magic:
-    """Constant magic bytes; verified on decode, written on encode."""
-
-    def __init__(self, value: bytes) -> None:
-        self.value = bytes(value)
-
-    def __repr__(self) -> str:
-        return f"Magic({self.value!r})"
-
-
 class Const:
     """A constant field value, for any type.
 
-    Generalizes ``Magic`` beyond bytes: ``Const`` works for int, float,
-    bool, bytes, str, and enum fields. The value is written on encode
-    and verified on decode; the field is derived, so it takes no
-    constructor argument. For bytes/str without a length mechanism,
-    the length is inferred from the constant.
+    ``Const`` works for int, float, bool, bytes, str, and enum fields.
+    The value is written on encode and verified on decode; the field
+    is derived, so it takes no constructor argument. For bytes/str
+    without a length mechanism, the length is inferred from the
+    constant.
     """
 
     def __init__(self, value: object) -> None:
@@ -328,7 +318,6 @@ __all__ = [
     "Fixed",
     "Greedy",
     "LengthOf",
-    "Magic",
     "NullTerminated",
     "Offset",
     "Padding",

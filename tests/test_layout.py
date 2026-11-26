@@ -6,7 +6,7 @@ from binal import (
     CRC32,
     BinaryModel,
     Checksum,
-    Magic,
+    Const,
     Padding,
     Prefixed,
     UInt8,
@@ -16,21 +16,21 @@ from binal.errors import DecodeError
 
 
 class Record(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Magic(b"DATA")]
+    magic: Annotated[bytes, Const(b"DATA")]
     version: UInt8
     reserved: Annotated[bytes, Padding(3)]
     content: Annotated[bytes, Prefixed(UInt32)]
     checksum: Annotated[UInt32, Checksum(CRC32, fields=("content",))]
 
 
-def test_magic_padding_checksum():
+def test_const_padding_checksum():
     record = Record(version=1, content=b"Hello")
     data = record.encode()
     assert data[:4] == b"DATA"
     assert Record.decode(data) == record
 
 
-def test_magic_mismatch():
+def test_const_mismatch():
     record = Record(version=1, content=b"Hello")
     bad = b"XXXX" + record.encode()[4:]
     with pytest.raises(DecodeError):

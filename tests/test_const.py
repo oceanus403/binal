@@ -1,4 +1,4 @@
-"""Constant fields generalized beyond Magic (P2)."""
+"""Constant fields (P2)."""
 
 import enum
 from typing import Annotated
@@ -11,7 +11,6 @@ from binal import (
     Const,
     Fixed,
     Float32,
-    Magic,
     UInt8,
     UInt16,
 )
@@ -74,13 +73,6 @@ def test_const_wrong_type_is_schema_error():
 
         class Bad2(BinaryModel):
             x: Annotated[Color, Const(1)]
-
-
-def test_const_conflicts_with_magic():
-    with pytest.raises(SchemaError):
-
-        class Bad(BinaryModel):
-            x: Annotated[bytes, Magic(b"AB"), Const(b"AB")]
 
 
 def test_const_bytes_length_inferred():

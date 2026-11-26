@@ -474,10 +474,6 @@ def _encode_into_inner(
         start = writer.tell()
         bit_start = writer.tell_bits()
 
-        if spec.magic is not None:
-            writer.write_bytes(spec.magic.value)
-            _record(spec.name, start, bit_start)
-            continue
         if spec.padding is not None:
             writer.write_bytes(b"\x00" * spec.padding.length)
             _record(spec.name, start, bit_start)

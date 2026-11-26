@@ -51,16 +51,16 @@ Maybe(has_extra=0, total=3).encode()  # b'\x00\x03'
 
 ## Constant fields
 
-`Const(value)` is a constant field for any type — int, float, bool, bytes, str, or enum — generalizing `Magic` beyond bytes. The field is derived (no constructor argument): the encoder writes the constant and the decoder verifies it.
+`Const(value)` is a constant field for any type — int, float, bool, bytes, str, or enum. The field is derived (no constructor argument): the encoder writes the constant and the decoder verifies it.
 
 ```python
 from typing import Annotated
 
-from binal import BinaryModel, Const, Magic, Prefixed, UInt8, UInt16
+from binal import BinaryModel, Const, Prefixed, UInt8, UInt16
 
 
 class File(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Magic(b"BINA")]
+    magic: Annotated[bytes, Const(b"BINA")]
     version: Annotated[UInt8, Const(1)]
     body: Annotated[bytes, Prefixed(UInt16)]
 

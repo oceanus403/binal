@@ -30,7 +30,6 @@ from ..fields import (
     Fixed,
     Greedy,
     LengthOf,
-    Magic,
     NullTerminated,
     Offset,
     Padding,
@@ -77,7 +76,6 @@ class FieldSpec:
     length_of: LengthOf | None = None
     count_of: CountOf | None = None
     sized: Sized | None = None
-    magic: Magic | None = None
     const: Const | None = None
     offset: Offset | None = None
     terminated: Terminated | None = None
@@ -226,7 +224,6 @@ def _validate_markers(spec: FieldSpec, base: Any) -> None:
     roles = [
         label
         for label, marker in (
-            ("Magic", spec.magic),
             ("Const", spec.const),
             ("Offset", spec.offset),
             ("Padding", spec.padding),
@@ -727,8 +724,6 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             spec.count_of = meta
         elif isinstance(meta, Sized):
             spec.sized = meta
-        elif isinstance(meta, Magic):
-            spec.magic = meta
         elif isinstance(meta, Const):
             spec.const = meta
         elif isinstance(meta, ByteOrder):
@@ -769,11 +764,6 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             spec.kind = "codec"
             return spec
 
-    if spec.magic is not None:
-        spec.kind = "magic"
-        spec.fixed_size = len(spec.magic.value)
-        spec.is_derived = True
-        return spec
     if spec.padding is not None:
         spec.kind = "padding"
         spec.fixed_size = spec.padding.length
@@ -1196,8 +1186,6 @@ def _field_fixed_bits(spec: FieldSpec) -> int | None:
         return spec.int_spec.bits
     if spec.kind == "codec" and spec.codec_storage_spec is not None:
         return _field_fixed_bits(spec.codec_storage_spec)
-    if spec.kind == "magic" and spec.magic is not None:
-        return len(spec.magic.value) * 8
     if spec.kind == "padding" and spec.padding is not None:
         return spec.padding.length * 8
     if spec.fixed_size is not None:
