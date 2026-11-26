@@ -19,6 +19,7 @@ from ._internal.sizes import (
     compute_fixed_size,
     derived_length,
 )
+from ._internal.limits_check import check_input_size, check_output_size
 from ._internal.spec import FieldSpec
 from ._internal.stream import AsyncRecordReader, IncrementalParser, StreamReader
 from ._internal.validate import validate_model
@@ -276,7 +277,10 @@ class BinaryModel:
                 "Maximum nesting depth exceeded (recursion limit reached)",
                 path=type(self).__name__,
             ) from exc
-        return writer.bytes()
+        out = writer.bytes()
+        # max_model_size bounds a single model in either direction.
+        check_output_size(len(out), self.__class__._binal_limits, path=type(self).__name__)
+        return out
 
     @classmethod
     def decode(
@@ -295,15 +299,7 @@ class BinaryModel:
         read.
         """
         raw = bytes(data)
-        if len(raw) > cls._binal_limits.max_model_size:
-            raise DecodeError(
-                f"Model size {len(raw)} exceeds limit "
-                f"{cls._binal_limits.max_model_size}",
-                path=cls.__name__,
-                expected=f"at most {cls._binal_limits.max_model_size}",
-                available=len(raw),
-                reason="Model too large",
-            )
+        check_input_size(len(raw), cls._binal_limits, path=cls.__name__)
         reader = Reader(raw, bit_order=cls._binal_bit_order, limits=cls._binal_limits)
         try:
             instance = decode_into(
@@ -387,6 +383,10 @@ class BinaryModel:
             if exc.offset is not None:
                 exc.offset += offset
             raise
+        # max_model_size is per record: the bytes this record
+        # consumed, not the size of the whole input the caller
+        # happened to hand in.
+        check_input_size(reader.bytes_consumed(), cls._binal_limits, path=cls.__name__)
         return instance, reader.bytes_consumed()
 
     @classmethod
@@ -506,7 +506,7 @@ class BinaryModel:
                 reason="Unexpected end of input",
             )
         try:
-            return decode_into(
+            instance = decode_into(
                 cls,
                 reader,
                 cls._binal_byte_order,
@@ -519,6 +519,11 @@ class BinaryModel:
                 path=cls.__name__,
                 reason="Maximum nesting depth exceeded",
             ) from exc
+        # max_model_size is per record: the bytes this record
+        # consumed. A greedy record drains the stream, so its size
+        # is checked in StreamReader.read_to_end as it drains.
+        check_input_size(reader.bytes_consumed(), cls._binal_limits, path=cls.__name__)
+        return instance
 
     def write(
         self,
@@ -558,6 +563,7 @@ class BinaryModel:
                     reason="Maximum nesting depth exceeded",
                 ) from exc
             consumed = reader.bytes_consumed()
+            check_input_size(consumed, cls._binal_limits, path=cls.__name__)
             if consumed <= 0:
                 raise DecodeError("No progress reading stream", path=cls.__name__)
             reader.compact()

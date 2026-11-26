@@ -47,6 +47,7 @@ from .buffer import Reader
 from .compiler import prefix_spec, resolve_offset_target
 from .encoder import check_int_range, derived_length
 from .expr import EvalScope, evaluate_int
+from .limits_check import check_collection_size, check_field_length
 from .spec import FieldSpec
 from .validate import validate_model, validate_value
 
@@ -65,23 +66,7 @@ def _read_prefix(reader: Reader, prefix_type: Any, byte_order: str, path: str) -
 
 
 def _check_field_length(reader: Reader, length: int, path: str) -> None:
-    if length < 0:
-        raise DecodeError(
-            f"Negative length {length}",
-            path=path,
-            offset=reader.pos,
-            expected="a non-negative length",
-            received=length,
-            reason="Negative length",
-        )
-    if length > reader.limits.max_field_length:
-        raise DecodeError(
-            f"Field length {length} exceeds limit {reader.limits.max_field_length}",
-            path=path,
-            expected=f"at most {reader.limits.max_field_length}",
-            received=length,
-            reason="Field too large",
-        )
+    check_field_length(length, reader.limits, path=path, offset=reader.pos)
 
 
 def _decode_str(raw: bytes, encoding: str, path: str) -> str:
@@ -310,24 +295,7 @@ def _decode_list(
                 kind="count",
                 phase="decode",
             )
-    if count < 0:
-        raise DecodeError(
-            f"Negative count {count}",
-            path=path,
-            offset=reader.pos,
-            expected="a non-negative count",
-            received=count,
-            reason="Negative count",
-        )
-    if count > reader.limits.max_collection_size:
-        raise DecodeError(
-            f"Collection size {count} exceeds limit "
-            f"{reader.limits.max_collection_size}",
-            path=path,
-            expected=f"at most {reader.limits.max_collection_size}",
-            received=count,
-            reason="Collection too large",
-        )
+    check_collection_size(count, reader.limits, path=path, offset=reader.pos)
     # A claimed count that cannot possibly fit in the remaining
     # input fails fast instead of looping (this also bounds
     # zero-size elements, which consume no input at all). A

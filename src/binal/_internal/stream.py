@@ -25,6 +25,11 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from ..errors import DecodeError
 from ..limits import Limits
 from .btype import BinaryType, is_unbounded_greedy
+from .limits_check import (
+    check_buffered_input,
+    check_field_length,
+    check_input_size,
+)
 from .buffer import Reader
 from .decoder import decode_into
 
@@ -130,12 +135,7 @@ class StreamReader(Reader):
             if not chunk:
                 return
             self._data.extend(chunk)  # type: ignore[union-attr]
-            if len(self._data) > self.limits.max_buffered_input:
-                raise DecodeError(
-                    f"Buffered input exceeds limit {self.limits.max_buffered_input}",
-                    expected=f"at most {self.limits.max_buffered_input}",
-                    reason="Buffered input too large",
-                )
+            check_buffered_input(len(self._data), self.limits)
 
     def read_to_end(self, path: str = "") -> bytes:
         """Read all remaining bytes (greedy fields drain to EOF)."""
@@ -147,13 +147,11 @@ class StreamReader(Reader):
             if not chunk:
                 break
             out.extend(chunk)
-            if len(out) > self.limits.max_field_length:
-                raise DecodeError(
-                    f"Field length exceeds limit {self.limits.max_field_length}",
-                    path=path,
-                    expected=f"at most {self.limits.max_field_length}",
-                    reason="Field too large",
-                )
+            check_field_length(len(out), self.limits, path=path)
+            # A greedy record is one record: its drained size is
+            # bounded by max_model_size too (bytes_consumed() alone
+            # cannot see the drained bytes).
+            check_input_size(len(out), self.limits, path=path)
         return bytes(out)
 
     def at_eof(self) -> bool:
@@ -203,12 +201,7 @@ class AsyncRecordReader:
             self.eof = True
             return False
         self.buffer.extend(bytes(chunk))
-        if len(self.buffer) > self.limits.max_buffered_input:
-            raise DecodeError(
-                f"Buffered input exceeds limit {self.limits.max_buffered_input}",
-                expected=f"at most {self.limits.max_buffered_input}",
-                reason="Buffered input too large",
-            )
+        check_buffered_input(len(self.buffer), self.limits)
         self.chunk_size = min(self.chunk_size * 2, _MAX_CHUNK)
         return True
 
@@ -259,6 +252,10 @@ class AsyncRecordReader:
                         and exc.claimed > self.limits.max_field_length
                     ):
                         raise
+                    # The buffer is the prefix of one incomplete
+                    # record: a record larger than max_model_size
+                    # fails now, even under max_buffered_input.
+                    check_input_size(len(self.buffer), self.limits, path=cls.__name__)
                     if not await self._fill_more():
                         raise
                     continue
@@ -270,6 +267,7 @@ class AsyncRecordReader:
                     reason="Maximum nesting depth exceeded",
                 ) from exc
             consumed = reader.bytes_consumed()
+            check_input_size(consumed, self.limits, path=cls.__name__)
             if consumed <= 0:
                 raise DecodeError("No progress reading stream", path=cls.__name__)
             del self.buffer[:consumed]
@@ -316,13 +314,11 @@ class IncrementalParser[ModelT: "BinaryModel"]:
                 "Parser is closed", path=self.cls.__name__, reason="Parser closed"
             )
         self.buffer.extend(bytes(data))
-        if len(self.buffer) > self.limits.max_buffered_input:
-            raise DecodeError(
-                f"Buffered input exceeds limit {self.limits.max_buffered_input}",
-                expected=f"at most {self.limits.max_buffered_input}",
-                reason="Buffered input too large",
-            )
+        check_buffered_input(len(self.buffer), self.limits)
         if self._greedy:
+            # The buffer is one greedy record: it is already bounded
+            # by max_model_size, not only by max_buffered_input.
+            check_input_size(len(self.buffer), self.limits, path=self.cls.__name__)
             # A greedy record only ends at EOF.
             return []
         records: list[ModelT] = []
@@ -356,10 +352,16 @@ class IncrementalParser[ModelT: "BinaryModel"]:
                     reason="Maximum nesting depth exceeded",
                 ) from exc
             consumed = reader.bytes_consumed()
+            check_input_size(consumed, self.limits, path=self.cls.__name__)
             if consumed <= 0:
                 raise DecodeError("No progress reading stream", path=self.cls.__name__)
             del self.buffer[:consumed]
             records.append(instance)
+        if self.buffer:
+            # What is left is the prefix of one incomplete record:
+            # a record larger than max_model_size fails now, even
+            # though the buffer is under max_buffered_input.
+            check_input_size(len(self.buffer), self.limits, path=self.cls.__name__)
         return records
 
     def close(self) -> ModelT | None:
@@ -391,6 +393,7 @@ class IncrementalParser[ModelT: "BinaryModel"]:
                 reason="Maximum nesting depth exceeded",
             ) from exc
         consumed = reader.bytes_consumed()
+        check_input_size(consumed, self.limits, path=self.cls.__name__)
         if consumed <= 0:
             raise DecodeError("No progress reading stream", path=self.cls.__name__)
         if consumed < len(self.buffer):

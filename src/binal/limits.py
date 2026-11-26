@@ -27,7 +27,10 @@ class Limits:
       collection. A wire count above this is rejected before the first
       element is decoded.
     - ``max_model_size``: largest input accepted by :meth:`decode` for a
-      single model, in bytes.
+      single model, in bytes. The same bound applies to the output of
+      :meth:`encode`, and per record to ``read`` / ``iter_read`` /
+      ``IncrementalParser.feed`` -- a stream may hold many records,
+      but no single record may exceed it.
     - ``max_nesting_depth``: deepest nesting of models inside models.
       Deeper input is rejected instead of exhausting the Python stack.
     - ``max_varint_bytes``: longest variable-length integer encoding in
