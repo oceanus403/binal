@@ -45,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   storage width is byte-aligned on exit; one without storage ends
   at its bit position and the parent continues packing (when the
   bit orders agree). See "Changed" below for the breaking change.
+- Bit-accurate layout introspection: `schema()` now reports
+  `bit_offset`/`bit_size` per field, and `layout()` reports the
+  *logical* bit count in `total_bits` (9 for a 9-bit model) with the
+  flushed count in `total_bits_padded` (`total_bytes * 8`). The
+  static size simulation mirrors the writer exactly, so `schema()`
+  offsets, `layout()` offsets, and `fixed_size()` agree with
+  `len(encode())` for bit fields, non-byte-multiple integers, and
+  nested bit models.
 - Static typing for model constructors: `BinaryModel` is decorated
   with `typing.dataclass_transform`, so type checkers synthesize the
   constructor from the field declarations -- accurate parameter names,

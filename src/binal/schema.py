@@ -14,12 +14,15 @@ class FieldInfo:
     type_name: str
     offset: int | None = None
     size: int | None = None
+    bit_offset: int | None = None
+    bit_size: int | None = None
     metadata: tuple[Any, ...] = ()
 
     def __repr__(self) -> str:
         return (
             f"FieldInfo(name={self.name!r}, type_name={self.type_name!r}, "
-            f"offset={self.offset!r}, size={self.size!r})"
+            f"offset={self.offset!r}, size={self.size!r}, "
+            f"bit_offset={self.bit_offset!r}, bit_size={self.bit_size!r})"
         )
 
 

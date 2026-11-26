@@ -337,6 +337,45 @@ def _frame_fixed_bits(frame: Frame | None) -> int | None:
             return None
 
 
+# Re-entrancy guard for fixed_bits on recursive models: while a
+# model's size is being computed, asking for it again (through a
+# field that references the model itself) returns None instead of
+# recursing forever. A recursive model has no fixed size anyway, so
+# None is the correct answer; the guard only ever turns a size into
+# "unknown", never into a wrong number.
+_fixed_bits_active: set[Any] = set()
+
+
+def _nested_fixed_bits(cls: Any) -> int | None:
+    """A nested model's fixed size in bits, or None if unknown.
+
+    An unframed no-storage model reports its *logical* bit size (the
+    bit position at the end of its last field, before the final flush
+    padding) -- a 4-bit model is 4 bits, not 8 -- so a parent packs
+    contiguously around it; the parent's own simulation rounds up at
+    the end. A storage model is whole bytes. A model being compiled,
+    or one already being sized (recursive), has no known size.
+    """
+    if getattr(cls, "_binal_compiling", False):
+        return None
+    if cls in _fixed_bits_active:
+        return None
+    from .sizes import compute_fixed_bits
+
+    _fixed_bits_active.add(cls)
+    try:
+        if getattr(cls, "_binal_bit_storage_bits", None) is not None:
+            nested = cls.fixed_size()
+            return None if nested is None else nested * 8
+        return compute_fixed_bits(
+            cls._binal_specs(), bit_order=getattr(cls, "_binal_bit_order", "msb")
+        )
+    except Exception:  # noqa: BLE001 - any specs failure means unknown size
+        return None
+    finally:
+        _fixed_bits_active.discard(cls)
+
+
 def fixed_bits(btype: BinaryType) -> int | None:
     """Fixed size of a value in bits, or None if it is dynamic.
 
@@ -370,14 +409,16 @@ def fixed_bits(btype: BinaryType) -> int | None:
                 return frame.length * 8
             if isinstance(frame, PrefixedFrame):
                 prefix_bits = _frame_fixed_bits(frame)
-                nested = cls.fixed_size()
+                nested = _nested_fixed_bits(cls)
                 if prefix_bits is None or nested is None:
                     return None
-                return prefix_bits + nested * 8
+                # The framed content is whole bytes (the sub-writer
+                # flushes), so the nested model's logical bits round
+                # up here; the unframed case below does not round.
+                return prefix_bits + ((nested + 7) // 8) * 8
             if frame is not None:
                 return None
-            nested = cls.fixed_size()
-            return None if nested is None else nested * 8
+            return _nested_fixed_bits(cls)
         case EnumType(underlying=underlying):
             return underlying.bits
         case CodecType(storage=storage):

@@ -46,11 +46,22 @@ class FieldLayout:
 
 @dataclass(frozen=True)
 class ModelLayout:
-    """The layout of one instance's encoding."""
+    """The layout of one instance's encoding.
+
+    ``total_bits`` is the *logical* bit count: the bit position at
+    the end of the last field, before the final flush padding.
+    ``total_bits_padded`` is the flushed count (``total_bytes * 8``).
+    """
 
     fields: tuple[FieldLayout, ...]
     total_bytes: int
     total_bits: int
+    total_bits_padded: int = 0
+
+    def __post_init__(self) -> None:
+        # Padded is always derivable from the byte count, so it stays
+        # consistent even for a hand-constructed layout.
+        object.__setattr__(self, "total_bits_padded", self.total_bytes * 8)
 
 
 def _shift(
@@ -101,9 +112,14 @@ def layout_of(instance: Any) -> ModelLayout:
         offsets,
         bit_offsets,
     )
+    # Logical bit count: the bit position at the end of the last
+    # field, captured before the final flush padding. (For a model
+    # whose encoding already flushed mid-way -- offset/checksum
+    # placeholders -- that padding is real wire content and is
+    # included, since the writer already emitted it.)
+    total_bits = writer.tell_bits()
     writer.flush_bits()
     total_bytes = len(writer.data)
-    total_bits = writer.tell_bits()
     specs: list[FieldSpec] = cls._binal_specs()  # type: ignore[reportPrivateUsage]
     fields: list[FieldLayout] = []
     for spec in specs:

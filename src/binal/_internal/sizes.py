@@ -2,12 +2,21 @@
 
 Pure functions: given a list of :class:`~binal._internal.spec.FieldSpec`
 objects, compute the model's fixed size in bytes (or ``None`` when any
-field is dynamic) and each field's static byte offset and size. Sizes
-come from the one size function, :func:`btype.fixed_bits`, over the
-field's :class:`~binal._internal.btype.BinaryType`. The compiler uses
+field is dynamic) and each field's static byte/bit offset and size.
+Sizes come from the one size function, :func:`btype.fixed_bits`, over
+the field's :class:`~binal._internal.btype.BinaryType`. The compiler uses
 them while compiling (array counts, nested-model sizes);
 :meth:`BinaryModel.fixed_size` and :meth:`BinaryModel.schema` expose
 them to users.
+
+The computation simulates the writer exactly (see :func:`_simulate`):
+a field starts bit-packed iff its type packs bits without flushing;
+any other field first rounds the position up to a byte; ``Align``
+rounds the position up to a byte and then to its alignment; and a
+nested model whose bit order differs from the current order aligns
+on entry and exit. :func:`compute_fixed_size` and
+:func:`compute_field_layout` share the one simulation, so they can
+never disagree with each other -- or with the writer.
 
 :func:`derived_length` also lives here: the length of a value (the
 rule a ``LengthOf`` field computes) is a size question, and the
@@ -18,7 +27,19 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from .btype import BinaryType, BitType, StrType, fixed_bits, unwrap
+from .btype import (
+    BinaryType,
+    BitType,
+    CountFixed,
+    CountPrefix,
+    EnumType,
+    IntType,
+    ListType,
+    ModelType,
+    StrType,
+    fixed_bits,
+    unwrap,
+)
 from .spec import FieldSpec
 
 
@@ -47,60 +68,201 @@ def _round_up(value: int, multiple: int) -> int:
     return ((value + multiple - 1) // multiple) * multiple
 
 
-def compute_fixed_size(specs: list[FieldSpec]) -> int | None:
-    """Total fixed size in bytes, or None if any field is dynamic.
+def starts_bit_packed(
+    btype: BinaryType, order: str, seen: frozenset[Any] = frozenset()
+) -> bool:
+    """Whether a field of this type starts at the current bit position.
 
-    Simulates the writer: bit fields accumulate, byte-aligned fields
-    flush pending bits, and Align rounds the position up.
+    Mirrors the writer: bit fields and non-byte-multiple integers
+    pack via ``write_bits``; lists pack iff their elements do (and
+    no count prefix is written first); codecs pack iff their storage
+    does; an unframed no-storage nested model packs iff its bit order
+    agrees with the current order and its first unconditional field
+    packs. Everything else flushes to a byte boundary first.
     """
-    pos_bits = 0
+    match unwrap(btype):
+        case BitType():
+            return True
+        case IntType(bits=bits):
+            return bits % 8 != 0
+        case EnumType(underlying=IntType(bits=bits)):
+            return bits % 8 != 0
+        case ListType(element=element, count=count):
+            if isinstance(count, CountPrefix):
+                return False
+            return starts_bit_packed(element, order, seen)
+        case ModelType(cls=cls, frame=frame):
+            if frame is not None:
+                return False
+            if getattr(cls, "_binal_bit_storage_bits", None) is not None:
+                return False
+            if getattr(cls, "_binal_bit_order", "msb") != order:
+                return False
+            return _model_starts_bit_packed(cls, order, seen)
+        case _:
+            return False
+
+
+def _model_starts_bit_packed(
+    cls: Any, order: str, seen: frozenset[Any] = frozenset()
+) -> bool:
+    """Whether a nested model's first unconditional field packs bits.
+
+    The nested model starts bit-packed iff its first unconditional
+    field does (an ``Align`` on that field, or a ``When``, forces a
+    byte boundary). A model being compiled, a recursive model, or one
+    whose specs cannot be read is assumed not to pack -- the size is
+    unknown there anyway.
+    """
+    if cls in seen or getattr(cls, "_binal_compiling", False):
+        return False
+    try:
+        specs = cls._binal_specs()
+    except Exception:  # noqa: BLE001 - any specs failure means not packed
+        return False
+    seen = seen | {cls}
     for spec in specs:
         if spec.when is not None:
-            return None
+            continue
         if spec.align is not None:
-            pos_bits = _round_up(pos_bits, 8)
-            pos_bits = _round_up(pos_bits, spec.align.alignment * 8)
-        size_bits = fixed_bits(spec.btype)
-        if size_bits is None:
-            return None
-        if not isinstance(unwrap(spec.btype), BitType):
-            pos_bits = _round_up(pos_bits, 8)
-        pos_bits += size_bits
-    return (pos_bits + 7) // 8
+            return False
+        return starts_bit_packed(spec.btype, order, seen)
+    return False
 
 
-def compute_field_layout(
-    specs: list[FieldSpec],
-) -> list[tuple[int | None, int | None]]:
-    """Byte offset and byte size per field, or None where not statically known.
+def _nested_bit_order(btype: BinaryType) -> str | None:
+    """The bit order of an unframed no-storage nested model, else None."""
+    unwrapped = unwrap(btype)
+    if isinstance(unwrapped, ModelType):
+        cls = unwrapped.cls
+        if (
+            unwrapped.frame is None
+            and getattr(cls, "_binal_bit_storage_bits", None) is None
+        ):
+            return getattr(cls, "_binal_bit_order", "msb")
+    return None
 
-    Bit fields report the byte offset of their first bit and a size of
-    None (they share bytes with their neighbours). Once a field is
-    dynamic or conditional, every later offset is unknown.
+
+def _consumed_bits(btype: BinaryType, size_bits: int, order: str) -> int:
+    """Bits a field actually consumes on the wire.
+
+    Usually its fixed size, but a fixed-count list of unframed
+    no-storage nested models whose bit order differs from the current
+    order consumes a whole number of bytes per element (each element
+    aligns on entry and exit).
     """
-    layout: list[tuple[int | None, int | None]] = []
+    unwrapped = unwrap(btype)
+    if isinstance(unwrapped, ListType):
+        elem = unwrap(unwrapped.element)
+        if (
+            isinstance(elem, ModelType)
+            and elem.frame is None
+            and getattr(elem.cls, "_binal_bit_storage_bits", None) is None
+            and isinstance(unwrapped.count, CountFixed)
+        ):
+            elem_order = getattr(elem.cls, "_binal_bit_order", "msb")
+            if elem_order != order:
+                elem_bits = fixed_bits(elem)
+                if elem_bits is not None:
+                    return unwrapped.count.n * _round_up(elem_bits, 8)
+    return size_bits
+
+
+def _simulate(
+    specs: list[FieldSpec], bit_order: str = "msb"
+) -> tuple[list[tuple[int | None, int | None]], int | None]:
+    """Walk the specs as the writer would.
+
+    Returns per-field ``(bit_offset, bit_size)`` -- ``None`` for the
+    offset once the position is unknowable (a conditional or dynamic
+    field), with the bit size still reported where it is statically
+    known -- and the final bit position, or ``None`` if any field's
+    size is unknown.
+    """
+    entries: list[tuple[int | None, int | None]] = []
     pos_bits = 0
+    order = bit_order
     dynamic = False
     for spec in specs:
         if dynamic or spec.when is not None:
-            layout.append((None, _field_size_bytes(spec)))
+            entries.append((None, fixed_bits(spec.btype)))
             dynamic = True
             continue
         if spec.align is not None:
             pos_bits = _round_up(pos_bits, 8)
             pos_bits = _round_up(pos_bits, spec.align.alignment * 8)
-        if isinstance(unwrap(spec.btype), BitType):
-            offset = pos_bits // 8
-        else:
-            offset = (pos_bits + 7) // 8
-        layout.append((offset, _field_size_bytes(spec)))
+        if not starts_bit_packed(spec.btype, order):
+            pos_bits = _round_up(pos_bits, 8)
+        field_start = pos_bits
         size_bits = fixed_bits(spec.btype)
         if size_bits is None:
+            entries.append((field_start, None))
             dynamic = True
             continue
-        if not isinstance(unwrap(spec.btype), BitType):
+        pos_bits += _consumed_bits(spec.btype, size_bits, order)
+        # After an unframed no-storage nested model whose bit order
+        # differs, the bit order switches back and the position
+        # rounds up to a byte (the exit flush).
+        nested_order = _nested_bit_order(spec.btype)
+        if nested_order is not None and nested_order != order:
             pos_bits = _round_up(pos_bits, 8)
-        pos_bits += size_bits
+        # A field's bit size is its wire footprint: the bits it
+        # consumes from its start, including trailing alignment
+        # padding it performs (e.g. a nested model's exit flush, or
+        # per-element alignment in a list of differently-ordered
+        # models). The entry alignment before the field belongs to
+        # the gap before it, not to the field.
+        entries.append((field_start, pos_bits - field_start))
+    return entries, None if dynamic else pos_bits
+
+
+def compute_fixed_bits(specs: list[FieldSpec], bit_order: str = "msb") -> int | None:
+    """Total fixed size in bits (logical), or None if any field is dynamic.
+
+    The bit position at the end of the last field, before the final
+    flush padding -- the number :func:`btype.fixed_bits` reports for
+    an unframed no-storage nested model. ``bit_order`` is the bit
+    order the model starts in.
+    """
+    _entries, final_pos = _simulate(specs, bit_order)
+    return final_pos
+
+
+def compute_fixed_size(specs: list[FieldSpec], bit_order: str = "msb") -> int | None:
+    """Total fixed size in bytes, or None if any field is dynamic.
+
+    Simulates the writer exactly (see :func:`_simulate`): bit fields
+    accumulate, byte-aligned fields flush pending bits, ``Align``
+    rounds the position up, and a nested model whose bit order
+    differs aligns on entry and exit. ``bit_order`` is the bit order
+    the model starts in (its own class-level order).
+    """
+    _entries, final_pos = _simulate(specs, bit_order)
+    if final_pos is None:
+        return None
+    return (final_pos + 7) // 8
+
+
+def compute_field_layout(
+    specs: list[FieldSpec], bit_order: str = "msb"
+) -> list[tuple[int | None, int | None, int | None, int | None]]:
+    """Byte offset, byte size, bit offset, and bit size per field.
+
+    Bit offsets and sizes are exact (a bit field's bit size is its
+    width, even where it shares a byte); byte size is None where a
+    field is not byte-sized. Once a field is dynamic or conditional,
+    every later offset is unknown (None). ``bit_order`` is the bit
+    order the model starts in.
+    """
+    entries, _final = _simulate(specs, bit_order)
+    layout: list[tuple[int | None, int | None, int | None, int | None]] = []
+    for spec, (bit_offset, bit_size) in zip(specs, entries):
+        if bit_offset is None:
+            layout.append((None, _field_size_bytes(spec), None, bit_size))
+        else:
+            layout.append(
+                (bit_offset // 8, _field_size_bytes(spec), bit_offset, bit_size)
+            )
     return layout
 
 
@@ -114,4 +276,10 @@ def _field_size_bytes(spec: FieldSpec) -> int | None:
     return bits // 8
 
 
-__all__ = ["compute_field_layout", "compute_fixed_size", "derived_length"]
+__all__ = [
+    "compute_field_layout",
+    "compute_fixed_bits",
+    "compute_fixed_size",
+    "derived_length",
+    "starts_bit_packed",
+]

@@ -362,7 +362,7 @@ class BinaryModel:
         # a model that (transitively) contains itself.
         if getattr(cls, "_binal_compiling", False):
             return None
-        return compute_fixed_size(cls._binal_specs())
+        return compute_fixed_size(cls._binal_specs(), bit_order=cls._binal_bit_order)
 
     def encoded_size(self) -> int:
         return len(self.encode())
@@ -382,15 +382,17 @@ class BinaryModel:
     @classmethod
     def schema(cls) -> Schema:
         specs = cls._binal_specs()
-        layout = compute_field_layout(specs)
+        layout = compute_field_layout(specs, bit_order=cls._binal_bit_order)
         fields: list[FieldInfo] = []
-        for spec, (offset, size) in zip(specs, layout):
+        for spec, (offset, size, bit_offset, bit_size) in zip(specs, layout):
             fields.append(
                 FieldInfo(
                     name=spec.name,
                     type_name=_type_name(spec),
                     offset=offset,
                     size=size,
+                    bit_offset=bit_offset,
+                    bit_size=bit_size,
                     metadata=tuple(spec.metadata),
                 )
             )

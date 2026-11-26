@@ -1027,7 +1027,6 @@ def _validate_bit_storage(cls: Any, specs: list[FieldSpec]) -> None:
     storage_bits = cls._binal_bit_storage_bits
     if storage_bits is None:
         return
-    total = 0
     for spec in specs:
         if spec.when is not None:
             raise SchemaError(
@@ -1038,13 +1037,22 @@ def _validate_bit_storage(cls: Any, specs: list[FieldSpec]) -> None:
             raise SchemaError(
                 f"Field '{spec.name}': a BitModel with storage cannot use Align"
             )
-        size_bits = fixed_bits(spec.btype)
-        if size_bits is None:
+        if fixed_bits(spec.btype) is None:
             raise SchemaError(
                 f"Field '{spec.name}': a BitModel with storage needs every "
                 "field to have a fixed bit width"
             )
-        total += size_bits
+    # The total is the simulated wire footprint (compute_fixed_bits),
+    # not the sum of the fields' logical widths: a nested model with
+    # a different bit order, or a list of them, consumes alignment
+    # padding inside the storage too.
+    from .sizes import compute_fixed_bits
+
+    total = compute_fixed_bits(specs, bit_order=getattr(cls, "_binal_bit_order", "msb"))
+    if total is None:
+        raise SchemaError(
+            f"BitModel {cls.__name__}: bit fields have no fixed total width"
+        )
     if total != storage_bits:
         raise SchemaError(
             f"BitModel {cls.__name__}: bit fields total {total} bits, "

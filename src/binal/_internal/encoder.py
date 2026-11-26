@@ -50,7 +50,7 @@ from .ranges import (
     check_int_range,
     check_varint_range,
 )
-from .sizes import derived_length
+from .sizes import derived_length, starts_bit_packed
 from .spec import FieldSpec
 from .validate import validate_model
 
@@ -161,7 +161,7 @@ def _encode_nested_model(
     byte_order: str,
     path: str,
     cls: Any,
-) -> None:
+) -> int:
     """Encode a nested model value with the model's own bit order.
 
     Precedence: a field-level ``ByteOrder`` marker wins over the
@@ -173,6 +173,11 @@ def _encode_nested_model(
     fixed storage width is byte-aligned on exit by construction; one
     without storage ends at its bit position and the parent continues
     packing (when the orders agree).
+
+    Returns the bit position at the end of the encoded value,
+    after the exit-flush padding: a field's bit span is its wire
+    footprint, content plus the trailing alignment it performs, so
+    that ``schema()`` and ``layout()`` agree on bit sizes.
     """
     bit_order = getattr(cls, "_binal_bit_order", "msb")
     previous = writer.bit_order
@@ -181,6 +186,7 @@ def _encode_nested_model(
         encode_into(value, writer, byte_order, path, {})
     finally:
         writer.set_bit_order(previous)
+    return writer.tell_bits()
 
 
 def _encode_model_value(
@@ -190,7 +196,7 @@ def _encode_model_value(
     byte_order: str,
     path: str,
     values: dict[str, Any],
-) -> None:
+) -> int:
     """Encode a nested model value, honoring a Prefixed/Sized/Exact frame.
 
     A bounded model is encoded to a temporary writer first, so its
@@ -200,6 +206,8 @@ def _encode_model_value(
     ``ByteOrder`` marker wins over both. The frame prefix itself is
     written with the parent's byte order (it belongs to the parent
     field); the framed content uses the nested model's orders.
+
+    Returns the bit position at the end of the encoded value.
     """
     if not isinstance(value, btype.cls):
         raise _wrong_type(path, btype.cls.__name__, value)
@@ -211,16 +219,17 @@ def _encode_model_value(
         # already costs several frames against the recursion limit).
         if getattr(btype.cls, "_binal_bit_order", "msb") == writer.bit_order:
             encode_into(value, writer, order, path, {})
-            return
-        _encode_nested_model(value, writer, order, path, btype.cls)
-        return
+            return writer.tell_bits()
+        return _encode_nested_model(value, writer, order, path, btype.cls)
     sub_writer = Writer(
         bit_order=getattr(btype.cls, "_binal_bit_order", "msb"),
         limits=writer.limits,
     )
     sub_writer.depth = writer.depth
     encode_into(value, sub_writer, order, path, {})
-    raw = bytes(sub_writer.data)
+    # bytes() flushes any pending bits; reading .data directly would
+    # drop a trailing partial byte of a bit model.
+    raw = sub_writer.bytes()
     match btype.frame:
         case PrefixedFrame(prefix=prefix):
             _write_prefix(writer, prefix, len(raw), byte_order, path)
@@ -247,6 +256,7 @@ def _encode_model_value(
         case NullTerminatedFrame():
             # Unreachable: the compiler rejects NullTerminated on models.
             raise EncodeError(f"Unsupported model frame for {path}", path=path)
+    return writer.tell_bits()
 
 
 def encode_value(
@@ -256,7 +266,7 @@ def encode_value(
     byte_order: str,
     path: str,
     values: dict[str, Any],
-) -> None:
+) -> int:
     """Encode one value of the given binary type.
 
     The single encoding dispatch, used for fields, list elements, and
@@ -265,6 +275,13 @@ def encode_value(
     and union discriminators resolve against -- elements and storages
     receive the same map as fields, so a ``Sized`` storage inside a
     list element resolves exactly like a ``Sized`` field.
+
+    Returns the bit position at the end of the encoded value.
+
+    For a nested model with a different bit order that is the
+    position after the exit-flush padding: a field's bit span is its
+    wire footprint, content plus the trailing alignment it performs,
+    so that ``schema()`` and ``layout()`` agree on bit sizes.
     """
     if value is None:
         # A present field with no value is an error, not an omission.
@@ -274,8 +291,7 @@ def encode_value(
     if isinstance(btype, ConstrainedType):
         for constraint in btype.constraints:
             _check_one_constraint(constraint, value, path)
-        encode_value(btype.inner, value, writer, byte_order, path, values)
-        return
+        return encode_value(btype.inner, value, writer, byte_order, path, values)
     match btype:
         case CodecType(codec=codec, storage=storage):
             codec_obj = codec if not isinstance(codec, type) else codec()
@@ -286,7 +302,9 @@ def encode_value(
                     f"Codec for {path} failed to encode {value!r}: {exc}",
                     path=path,
                 ) from exc
-            encode_value(storage, storage_value, writer, byte_order, path, values)
+            return encode_value(
+                storage, storage_value, writer, byte_order, path, values
+            )
         case IntType() as t:
             if type(value) is not int:
                 raise _wrong_type(path, "an integer", value)
@@ -469,7 +487,7 @@ def encode_value(
                     )
                 encode_value(element, item, writer, byte_order, f"{path}[{i}]", values)
         case ModelType() as t:
-            _encode_model_value(t, value, writer, byte_order, path, values)
+            return _encode_model_value(t, value, writer, byte_order, path, values)
         case EnumType() as t:
             raw = _enum_raw(t, value, path)
             check_int_range(t.underlying, raw, path)
@@ -502,14 +520,15 @@ def encode_value(
             variant_order = getattr(variant, "_binal_byte_order", "big")
             if getattr(variant, "_binal_bit_order", "msb") == writer.bit_order:
                 encode_into(value, writer, variant_order, path, {})
-            else:
-                _encode_nested_model(
-                    value,
-                    writer,
-                    variant_order,
-                    path,
-                    variant,
-                )
+                return writer.tell_bits()
+            return _encode_nested_model(
+                value,
+                writer,
+                variant_order,
+                path,
+                variant,
+            )
+    return writer.tell_bits()
 
 
 def encode_into(
@@ -637,10 +656,18 @@ def _encode_into_inner(
     checksum_placeholders: list[tuple[FieldSpec, int, int]] = []
     offset_placeholders: list[tuple[FieldSpec, int, int]] = []
 
-    def _record(name: str, start: int, bit_start: int) -> None:
+    def _record(
+        name: str, start: int, bit_start: int, bit_end: int | None = None
+    ) -> None:
         offsets[name] = (start, writer.tell())
         if bit_offsets is not None:
-            bit_offsets[name] = (bit_start, writer.tell_bits())
+            # bit_end is the position before any exit-flush padding
+            # (a nested model with a different bit order); when it
+            # is not given, the current position is the end.
+            bit_offsets[name] = (
+                bit_start,
+                bit_end if bit_end is not None else writer.tell_bits(),
+            )
 
     for spec in specs:
         field_path = f"{path}.{spec.name}" if path else spec.name
@@ -650,6 +677,13 @@ def _encode_into_inner(
             writer.align(spec.align.alignment)
         start = writer.tell()
         bit_start = writer.tell_bits()
+        # The field's true start is after any alignment flush the
+        # field itself performs: a byte-aligned field after bit
+        # fields starts at the next byte, not mid-byte, and a nested
+        # model with a different bit order starts after its entry
+        # flush. (A bit-packed field starts at the current position.)
+        if not starts_bit_packed(spec.btype, writer.bit_order):
+            bit_start = (bit_start + 7) // 8 * 8
 
         if spec.padding is not None:
             writer.write_bytes(b"\x00" * spec.padding.length)
@@ -710,8 +744,10 @@ def _encode_into_inner(
         if value is None:
             raise EncodeError(f"Field {field_path} is None", path=field_path)
         check_constraints(spec, value, field_path)
-        encode_value(spec.btype, value, writer, byte_order, field_path, values)
-        _record(spec.name, start, bit_start)
+        bit_end = encode_value(
+            spec.btype, value, writer, byte_order, field_path, values
+        )
+        _record(spec.name, start, bit_start, bit_end)
 
     # Patch offsets now that every target field is encoded. Offsets are
     # patched before checksums so a checksum covering an offset field
