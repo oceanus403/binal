@@ -14,12 +14,12 @@ from ._internal.buffer import Reader, Writer
 from ._internal.compiler import compile_fields, resolve_type_hints
 from ._internal.decoder import decode_into
 from ._internal.encoder import encode_into
+from ._internal.limits_check import check_input_size, check_output_size
 from ._internal.sizes import (
     compute_field_layout,
     compute_fixed_size,
     derived_length,
 )
-from ._internal.limits_check import check_input_size, check_output_size
 from ._internal.spec import FieldSpec
 from ._internal.stream import AsyncRecordReader, IncrementalParser, StreamReader
 from ._internal.validate import validate_model
@@ -279,7 +279,9 @@ class BinaryModel:
             ) from exc
         out = writer.bytes()
         # max_model_size bounds a single model in either direction.
-        check_output_size(len(out), self.__class__._binal_limits, path=type(self).__name__)
+        check_output_size(
+            len(out), self.__class__._binal_limits, path=type(self).__name__
+        )
         return out
 
     @classmethod

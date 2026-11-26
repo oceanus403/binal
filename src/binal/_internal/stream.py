@@ -25,13 +25,13 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from ..errors import DecodeError
 from ..limits import Limits
 from .btype import BinaryType, is_unbounded_greedy
+from .buffer import Reader
+from .decoder import decode_into
 from .limits_check import (
     check_buffered_input,
     check_field_length,
     check_input_size,
 )
-from .buffer import Reader
-from .decoder import decode_into
 
 if TYPE_CHECKING:
     from ..model import AsyncReader, BinaryModel
