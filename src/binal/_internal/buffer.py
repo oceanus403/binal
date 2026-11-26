@@ -258,6 +258,11 @@ class Reader:
                 expected=n,
                 available=self.remaining(),
                 reason="Unexpected end of input",
+                # The input ended mid-field: more data may complete
+                # it. Streaming readers branch on this flag, not on
+                # the reason string.
+                is_incomplete=True,
+                claimed=n,
             )
 
     def set_bit_order(self, order: str) -> None:

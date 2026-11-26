@@ -248,7 +248,7 @@ def _decode_terminated_array(
                 btype.element, reader, byte_order, f"{path}[{len(items)}]", scope
             )
         except DecodeError as exc:
-            if exc.reason == "Unexpected end of input":
+            if exc.is_incomplete:
                 raise DecodeError(
                     f"Terminated array {path} ended without its terminator",
                     path=path,

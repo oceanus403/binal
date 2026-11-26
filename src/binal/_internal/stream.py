@@ -12,9 +12,9 @@ the whole stream.
 The async side cannot await inside the synchronous decoder, so
 :class:`AsyncRecordReader` fills a shared buffer in growing chunks and
 re-decodes from the buffer, telling "incomplete" (needs more data)
-from "invalid" (a real decode error) by the error's reason. A model
-with a greedy bytes field reads to EOF first, since only EOF ends
-such a record.
+from "invalid" (a real decode error) by the error's
+``is_incomplete`` flag. A model with a greedy bytes field reads to EOF
+first, since only EOF ends such a record.
 """
 
 from __future__ import annotations
@@ -251,7 +251,14 @@ class AsyncRecordReader:
             except DecodeError as exc:
                 # Truncation means "needs more data" while the stream
                 # is still open; any other error is invalid input.
-                if exc.reason == "Unexpected end of input" and not self.eof:
+                # The distinction is the error's type flag, never
+                # its reason string.
+                if exc.is_incomplete and not self.eof:
+                    if (
+                        exc.claimed is not None
+                        and exc.claimed > self.limits.max_field_length
+                    ):
+                        raise
                     if not await self._fill_more():
                         raise
                     continue
@@ -274,11 +281,11 @@ class IncrementalParser[ModelT: "BinaryModel"]:
 
     Bytes are appended to a buffer and complete records are decoded
     from it as they arrive; bytes after a record's end are retained for
-    the next record. A decode failure with reason "Unexpected end of
-    input" means the record is incomplete (more data may complete it),
-    so the bytes are kept; any other decode error means the input is
-    invalid and is raised immediately. A model with a greedy bytes
-    field only ends at EOF, so its record is produced by ``close()``.
+    the next record. A decode failure flagged ``is_incomplete`` means
+    the record is incomplete (more data may complete it), so the bytes
+    are kept; any other decode error means the input is invalid and is
+    raised immediately. A model with a greedy bytes field only ends at
+    EOF, so its record is produced by ``close()``.
     """
 
     def __init__(
@@ -334,7 +341,12 @@ class IncrementalParser[ModelT: "BinaryModel"]:
                     context=self.context,
                 )
             except DecodeError as exc:
-                if exc.reason == "Unexpected end of input":
+                if exc.is_incomplete:
+                    if (
+                        exc.claimed is not None
+                        and exc.claimed > self.limits.max_field_length
+                    ):
+                        raise
                     break
                 raise
             except RecursionError as exc:

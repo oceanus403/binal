@@ -151,7 +151,21 @@ class EncodeError(BinalError):
 
 
 class DecodeError(BinalError):
-    """Raised when binary data cannot be decoded."""
+    """Raised when binary data cannot be decoded.
+
+    ``is_incomplete`` marks an error that means "the input ended
+    mid-field" -- more data may complete the record. Every other
+    ``DecodeError`` is malformed input, however it reads. Streaming
+    code branches on this attribute, never on ``reason`` text:
+    an incomplete error is buffered and retried with more data,
+    a malformed error is raised immediately. ``claimed`` is the
+    number of bytes the failing read needed, when it is known
+    (e.g. a length-prefixed payload's claimed length), so a
+    streaming reader can fail fast when the claim alone exceeds
+    ``Limits.max_field_length`` instead of waiting for EOF.
+    ``reason`` stays a human-readable string with the same text as
+    before; user code that checks it keeps working.
+    """
 
     def __init__(
         self,
@@ -163,6 +177,8 @@ class DecodeError(BinalError):
         available: int | None = None,
         received: object = None,
         reason: str = "",
+        is_incomplete: bool = False,
+        claimed: int | None = None,
     ) -> None:
         self.path = path
         self.offset = offset
@@ -170,6 +186,8 @@ class DecodeError(BinalError):
         self.available = available
         self.received = received
         self.reason = reason
+        self.is_incomplete = is_incomplete
+        self.claimed = claimed
         super().__init__(message or reason or "Decoding failed")
 
     def __str__(self) -> str:
