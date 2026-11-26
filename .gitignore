@@ -41,3 +41,6 @@ mypy_cache/
 docs/node_modules/
 docs/dist/
 docs/.astro/
+
+# CodeGraph local index (never commit)
+.codegraph/
