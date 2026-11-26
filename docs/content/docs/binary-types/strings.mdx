@@ -16,3 +16,48 @@ class Record(BinaryModel, byte_order="big"):
 ```
 
 Bytes fields use the same markers: `Exact(n)` / `Padded(n)`, `Prefixed(UInt16)`, and `Sized("length")` for length-dependent fields.
+
+## Exact versus padded
+
+`Exact(n)` and `Padded(n)` are different jobs, and the same marker means the same thing for `bytes` and `str`.
+
+`Exact(n)` is for values that are always exactly `n` bytes: decode returns all `n` bytes as-is, with no stripping and no NUL splitting, and encode requires the value to be exactly `n` bytes — a short value is never silently padded. Trailing zero bytes are data, so they survive a round-trip:
+
+```python
+from typing import Annotated
+
+from binal import BinaryModel, Exact
+
+
+class Tag(BinaryModel, byte_order="big"):
+    payload: Annotated[bytes, Exact(4)]
+
+
+data = b"\x01\x02\x00\x00"
+assert Tag.decode(data).payload == data
+assert Tag.decode(data).encode() == data
+```
+
+`Padded(n, pad=b"\x00", strip=True)` is for explicitly padded data: encode pads a short value with `pad` (repeated to fill the field) and decode strips trailing pad bytes when `strip` is True, preserving them when it is False. For strings with the default NUL pad, decode splits at the first NUL and raises if non-zero bytes follow it.
+
+```python
+from typing import Annotated
+
+from binal import BinaryModel, Padded
+
+
+class Name(BinaryModel, byte_order="big"):
+    name: Annotated[str, Padded(16, encoding="utf-8")]
+
+
+Name(name="abc").encode()  # b'abc\x00...' (16 bytes)
+Name.decode(b"abc\x00" + b"\x00" * 12).name  # 'abc'
+
+
+class Raw(BinaryModel, byte_order="big"):
+    data: Annotated[bytes, Padded(4, pad=b"\xff", strip=False)]
+
+
+Raw(data=b"\x01").encode()  # b'\x01\xff\xff\xff'
+Raw.decode(b"\x01\xff\xff\xff").data  # b'\x01\xff\xff\xff'
+```

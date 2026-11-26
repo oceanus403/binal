@@ -32,6 +32,25 @@ class Event(BinaryModel, byte_order="big"):
 
 A codec's storage width and length come from the storage annotation's own markers when it has them, and otherwise are inherited from the field — so `Annotated[str, UpperCodec(), Prefixed(UInt8)]` (bytes storage) and `Annotated[int, RaisingCodec(), UInt8]` (int storage, width from the field) both work. An int-storage codec requires an integer type on the field or on the storage annotation. A codec's storage must be self-delimiting: bytes or str storage needs `Exact`, `Padded`, `Prefixed`, `NullTerminated`, or `Sized`.
 
+A codec may see the external context: declare an optional `context` parameter — `def encode(self, value, context=None)` / `def decode(self, value, context=None)` — and the encoder/decoder pass the context mapping supplied to the entry point (or `None` when no context was supplied). A codec written without it keeps working and is called without context.
+
+```python
+from datetime import datetime, timezone
+from typing import Annotated
+
+from binal import BinaryModel, Codec, UInt32, UInt64
+
+
+class TimestampCodec(Codec[datetime, int]):
+    storage = UInt64
+
+    def encode(self, value: datetime, context=None) -> int:
+        return int(value.timestamp())
+
+    def decode(self, value: int, context=None) -> datetime:
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+```
+
 ## Codec primitives
 
 The built-in types are `Annotated` aliases pairing a Python type with a binary representation. Custom widths and encodings use the factories, not the representation objects directly — the representation classes live in `binal.types` for the compiler and are not part of the public API:

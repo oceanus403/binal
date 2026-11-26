@@ -19,4 +19,66 @@ flags = Flags(version=3, encrypted=True, priority=7)
 flags.encode()  # b'\x77'
 ```
 
-Bit order is `msb` (most-significant-bit first) or `lsb`.
+Bit order is `msb` (most-significant-bit first) or `lsb`. `int` bit fields are unsigned by default; pass `signed=True` for a two's-complement field, which sign-extends on decode. Bit arrays pack elements across byte boundaries.
+
+## Storage width
+
+A bit model is parameterised by its storage width with `storage=`: the fields pack into one integer of that width, serialized with the storage byte order. The sum of the fields' bit widths must equal the storage width, or class definition fails with `SchemaError`. Trailing padding bits are never implicit: name them explicitly, for example a `Const(0)` bit field, which writes zero on encode and verifies zero on decode.
+
+```python
+from enum import IntEnum
+from typing import Annotated
+
+from binal import BitModel, Bits, Const, UInt16
+
+
+class TraceOp(IntEnum):
+    SET = 0
+    ELIMINATE = 1
+    GUESS = 2
+    BACKTRACK = 3
+
+
+class TraceStep(BitModel, storage=UInt16, byte_order="little"):
+    op: Annotated[TraceOp, Bits(2)]
+    cell: Annotated[int, Bits(7)]
+    digit: Annotated[int, Bits(4)]
+    tech: Annotated[int, Bits(3)]
+
+
+TraceStep(op=TraceOp.GUESS, cell=80, digit=9, tech=7).encode()  # b'\x4f\xa8'
+```
+
+A `BitModel` without `storage` keeps the open-ended packing: its fields pack contiguously and the encoding is padded to a whole number of bytes.
+
+## Enum and flag bit fields
+
+An enum or flag on a `Bits` field is a field of exactly that width, carrying the enum: it converts via the enum on decode and via `int(value.value)` on encode. `on_unknown` controls decoding of values not in the enum, as with `EnumField`: `"raise"` (default) raises a decode error, `"keep"` keeps the raw integer value.
+
+```python
+from enum import IntFlag
+from typing import Annotated
+
+from binal import BitModel, Bits
+
+
+class Permissions(IntFlag):
+    READ = 1
+    WRITE = 2
+
+
+class Entry(BitModel, bit_order="msb"):
+    perms: Annotated[Permissions, Bits(2)]
+    reserved: Annotated[int, Bits(6)]
+
+
+Entry(perms=Permissions.READ | Permissions.WRITE, reserved=0).encode()  # b'\xc0'
+```
+
+## Nested order precedence
+
+A nested model's own class-level `byte_order` / `bit_order` win over its parent's, and a field-level `ByteOrder` marker on the field that holds the nested model wins over both. A model encodes identically standalone and nested under equivalent configuration. A nested `BitModel` with a fixed storage width is byte-aligned on exit; one without storage ends at its bit position and the parent continues packing (when the bit orders agree).
+
+## Bit-accurate layout
+
+`schema()` reports `bit_offset` / `bit_size` per field, and `layout()` reports the logical bit count in `total_bits` with the flushed count in `total_bits_padded` (`total_bytes * 8`). The static size simulation mirrors the writer exactly, so schema offsets, layout offsets, and `fixed_size()` agree with `len(encode())` for bit fields, non-byte-multiple integers, and nested bit models.

@@ -1,0 +1,184 @@
+---
+title: Composing Features
+description: How the pieces fit together in a real binary format
+---
+
+Features compose: one format can use a bit-packed index, context from the index, computed counts, conditional sections, exact-length data, and random access — without any of them knowing about the others. This page builds a small Sudoku puzzle file end to end and reads it back.
+
+## The format
+
+A file is a fixed header, an index of bit-packed entries, and the puzzle records the entries point at. Each puzzle carries an 81-bit mask (one bit per cell), a clue per set bit, an optional 81-byte solution, an optional trace of packed steps, and a payload that may end in meaningful zero bytes.
+
+```python
+import enum
+from pathlib import Path
+from typing import Annotated
+
+from binal import (
+    Array,
+    BinaryModel,
+    BinaryReader,
+    BitModel,
+    Bits,
+    Const,
+    Context,
+    Exact,
+    Range,
+    Sized,
+    UInt8,
+    UInt16,
+    UInt64,
+    When,
+)
+
+
+class RecordFlags(enum.IntFlag):
+    HAS_SOLUTION = 1
+    HAS_TRACE = 2
+
+
+class TraceOp(enum.IntEnum):
+    SET = 0
+    ELIMINATE = 1
+    GUESS = 2
+    BACKTRACK = 3
+
+
+class TraceStep(BitModel, storage=UInt16, byte_order="little"):
+    op: Annotated[TraceOp, Bits(2)]
+    cell: Annotated[int, Bits(7)]
+    digit: Annotated[int, Bits(4)]
+    tech: Annotated[int, Bits(3)]
+
+
+class IndexEntry(BitModel, storage=UInt64, byte_order="little"):
+    offset: Annotated[int, Bits(48)]
+    flags: Annotated[RecordFlags, Bits(16)]
+
+
+class Header(BinaryModel, byte_order="big"):
+    magic: Annotated[bytes, Const(b"SUD1")]
+    version: UInt16
+    index_count: UInt16
+    flags: UInt8
+
+
+def _payload_len(scope) -> int:
+    # Bytes left for the payload: length minus every earlier field.
+    # The mask is 81 bits, flushed to 11 bytes; the solution is 81
+    # bytes when present; the trace is a 2-byte count prefix plus
+    # 2 bytes per step when present.
+    n = scope["length"] - 2 - 11 - sum(scope["mask"])
+    if scope["flags"] & RecordFlags.HAS_SOLUTION:
+        n -= 81
+    trace = scope["trace"]
+    if trace:
+        n -= 2 + 2 * len(trace)
+    return n
+
+
+class Puzzle(BinaryModel, byte_order="little"):
+    flags: Annotated[RecordFlags, Context()]
+    length: UInt16
+    mask: Annotated[list[Annotated[bool, Bits(1)]], Array(count=81)]
+    clues: Annotated[
+        list[Annotated[UInt8, Range(1, 9)]],
+        Array(count=lambda v: sum(v["mask"])),
+    ]
+    solution: Annotated[
+        bytes | None,
+        When(lambda v: v["flags"] & RecordFlags.HAS_SOLUTION),
+        Exact(81),
+    ]
+    trace: Annotated[
+        list[TraceStep] | None,
+        When(lambda v: v["flags"] & RecordFlags.HAS_TRACE),
+        Array(count_prefix=UInt16),
+    ]
+    payload: Annotated[bytes, Sized(_payload_len)]
+```
+
+The declarations are the whole record logic. The clue count is computed from the mask popcount; the solution and trace sections appear only when the index flags say so; the payload size is the record length minus the fields before it; the payload's trailing zeros are data, so it is `Sized`, not `Padded`.
+
+## Writing and reading the file
+
+The only manual arithmetic is file assembly: the index needs each record's offset, and a record's `length` is its total size including the length field itself.
+
+```python
+def _puzzle_length(mask, clues, solution, trace, payload) -> int:
+    n = 2 + 11 + len(clues) + len(payload)
+    if solution is not None:
+        n += 81
+    if trace is not None:
+        n += 2 + 2 * len(trace)
+    return n
+
+
+def build_puzzle(mask, clues, *, flags=None, solution=None, trace=None, payload=b""):
+    if flags is None:
+        flags = RecordFlags(0)
+    return Puzzle(
+        flags=flags,
+        length=_puzzle_length(mask, clues, solution, trace, payload),
+        mask=mask,
+        clues=clues,
+        solution=solution,
+        trace=trace,
+        payload=payload,
+    )
+
+
+def build_file(puzzles):
+    encoded = [puzzle.encode() for puzzle in puzzles]
+    offset = 9 + 8 * len(puzzles)  # header + index entries
+    entries = []
+    for puzzle, data in zip(puzzles, encoded):
+        entries.append(IndexEntry(offset=offset, flags=puzzle.flags))
+        offset += len(data)
+    header = Header(version=1, index_count=len(puzzles), flags=1)
+    return (
+        header.encode()
+        + b"".join(entry.encode() for entry in entries)
+        + b"".join(encoded)
+    )
+
+
+mask = [i % 3 == 0 for i in range(81)]
+puzzles = [
+    build_puzzle(
+        mask,
+        [5] * sum(mask),
+        flags=RecordFlags.HAS_SOLUTION | RecordFlags.HAS_TRACE,
+        solution=bytes(range(81)),
+        trace=[TraceStep(op=TraceOp.GUESS, cell=80, digit=9, tech=7)],
+        payload=b"solver notes\x00\x00",
+    ),
+    build_puzzle([False] * 81, [], payload=b""),
+]
+
+path = Path("sudoku.bin")
+path.write_bytes(build_file(puzzles))
+
+with BinaryReader.open(path) as reader:
+    header = reader.read_at(Header, 0, 9)
+    raw_index = path.read_bytes()[9 : 9 + 8 * header.index_count]
+    entries = [
+        IndexEntry.decode(raw_index[i * 8 : (i + 1) * 8])
+        for i in range(header.index_count)
+    ]
+    offsets = [entry.offset for entry in entries]
+    for i, entry in enumerate(entries):
+        end = offsets[i + 1] if i + 1 < len(offsets) else reader.file_size
+        puzzle = reader.read_at(
+            Puzzle, offset=entry.offset, size=end - entry.offset,
+            flags=entry.flags,
+        )
+        assert puzzle == puzzles[i]
+        assert puzzle.payload == puzzles[i].payload
+```
+
+The index carries no size, so a record's size is the next entry's offset (or the file size for the last entry) — the usual indexed-file pattern. Each `read_at` decodes one record from its offset without loading the file, and the flags travel from the index entry into the record as context. A second pass over the same entries reads identically: `read_at` does not depend on or disturb the reader's position.
+
+## What this replaces
+
+A hand-rolled reader for the same format needs mask bit-unpacking, the popcount-driven clue loop, the flag-conditioned sections, and the offset arithmetic — plus the struct packing, manual masks and shifts, and manual bit unpacking that the declarations replace. The remaining manual work is the file assembly above: offset arithmetic to fill in the index and the `length` field, which a record cannot derive from its own fields. No `struct` packing, no manual masks or shifts, and no manual bit unpacking survive in the record path.

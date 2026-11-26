@@ -48,4 +48,4 @@ corrupt[3] ^= 0xFF
 Packet.decode(bytes(corrupt))  # DecodeError: checksum mismatch
 ```
 
-The checksum is computed over the encoded bytes of the listed fields, concatenated in the order listed — not over the whole record, and not over the Python values. For a checksum over a bit field, the digest covers the byte(s) the bits occupy.
+The checksum is computed over the encoded bytes of the listed fields, concatenated in the order listed — not over the whole record, and not over the Python values. For a checksum over a bit field, the digest covers the byte(s) the bits occupy. On decode, checksum verification happens before model validation, so a corrupt record fails on the checksum rather than on a downstream invariant.

@@ -42,27 +42,3 @@ packet = Packet(version=1, payload=b"Hello")
 data = packet.encode()  # b"\x01\x00\x05Hello"
 print(Packet.decode(data))
 ```
-
-## API reference
-
-- [Installation](./getting-started/installation)
-- [Quick start](./getting-started/quick-start)
-- [Binary models](./fundamentals/binary-models)
-- [Integers](./binary-types/integers)
-- [Strings](./binary-types/strings)
-- [Collections](./modeling/collections)
-- [Bit fields](./modeling/bit-fields)
-- [Dynamic fields](./modeling/dynamic-fields)
-- [Validation](./validation)
-- [I/O](./io)
-- [Custom codecs](./advanced/custom-codecs)
-- [Schema and layout](./advanced/schema)
-- [Field markers](./api/fields)
-- [Checksums](./api/checksums)
-- [Constraints](./api/constraints)
-- [Codecs](./api/codecs)
-- [Errors](./api/errors)
-- [Schema types](./api/schema)
-- [I/O types](./api/io)
-- [Limits](./api/limits)
-- [Contributing](./contributing)

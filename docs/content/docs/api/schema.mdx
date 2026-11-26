@@ -32,7 +32,7 @@ Packet(version=1, payload=b"hi").encoded_size()
 
 ## `ModelLayout` / `FieldLayout`
 
-`instance.layout()` returns a `ModelLayout` describing this instance's actual encoding: `fields` (a tuple of `FieldLayout`), `total_bytes`, and `total_bits`. Each `FieldLayout` has `name`, `path`, `kind`, `byte_offset`, `bit_offset`, `byte_size`, `bit_size`, and `children`. Unlike `schema()`, the layout reflects the instance's actual dynamic sizes, and bit fields report the byte they share with their neighbours. Nested models get `children` from their own layout, shifted to their position; lists of models get one child layout per element. Fields skipped by a `When` condition do not appear.
+`instance.layout()` returns a `ModelLayout` describing this instance's actual encoding: `fields` (a tuple of `FieldLayout`), `total_bytes`, and `total_bits`. `total_bits` is the logical bit count (9 for a 9-bit model); `total_bits_padded` is the flushed count (`total_bytes * 8`). Each `FieldLayout` has `name`, `path`, `kind`, `byte_offset`, `bit_offset`, `byte_size`, `bit_size`, and `children`. Unlike `schema()`, the layout reflects the instance's actual dynamic sizes, and bit fields report the byte they share with their neighbours. Nested models get `children` from their own layout, shifted to their position; lists of models get one child layout per element. Fields skipped by a `When` condition do not appear. `layout_of(instance)` is the top-level spelling of `instance.layout()`.
 
 ```python
 from typing import Annotated
@@ -57,7 +57,7 @@ layout.fields[1].byte_size  # 5
 
 ## `__binal_validate__`
 
-A model may define an instance method `__binal_validate__(self)` to check invariants spanning several fields. It runs after construction and after decode, and raises `ValidationError` when the instance is invalid. Other exceptions raised by the hook are wrapped in `ValidationError`.
+A model may define an instance method `__binal_validate__(self)` to check invariants spanning several fields. It runs after construction, after decode, and at the start of `encode()` — before any byte is written — and raises `ValidationError` when the instance is invalid. Other exceptions raised by the hook are wrapped in `ValidationError`.
 
 ```python
 from binal import BinaryModel, UInt8, ValidationError

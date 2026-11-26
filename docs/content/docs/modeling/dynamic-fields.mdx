@@ -21,11 +21,34 @@ packet.length  # 5
 packet.encode()  # b'\x00\x05Hello'
 ```
 
-`CountOf` is the same idea for the element count of a list, paired with `Array(count="n")`. See [Field Markers](../api/fields) for the full list of length, count, and framing markers.
+`CountOf` is the same idea for the element count of a list, paired with `Array(count="n")`.
+
+## Computed sizes, counts, and offsets
+
+A size, count, offset, bit width, or alignment may be a literal, a field name, or a plain Python callable over the evaluation scope — the values decoded (or constructed) so far, in declaration order, plus context. `Sized`, `Array(count=...)`, `Offset`, `Align`, `Exact` / `Padded` length, and `Bits` width all accept `int | str | Callable[[EvalScope], int]`, and `When` predicates are unified onto the same scope. There is no separate expression language.
+
+```python
+from typing import Annotated
+
+from binal import Array, BinaryModel, Sized, UInt8, UInt16
+
+
+class Frame(BinaryModel, byte_order="big"):
+    length: UInt16
+    body: Annotated[bytes, Sized(lambda v: v["length"] - 4)]
+    tail: Annotated[list[UInt8], Array(count=lambda v: v["length"] % 3)]
+
+
+Frame(length=7, body=b"abc", tail=[1]).encode()  # b'\x00\x07abc\x01'
+```
+
+Evaluation order is declaration order: an expression may only read fields declared before the field that uses it, plus context fields (available from the start). The computed value is validated before anything acts on it: it must be a non-negative `int` (rejecting `bool`, `float`, `str`, `None`) and satisfy the resource limits (`max_collection_size` for counts, `max_field_length` for lengths) before allocation or looping. A computed count that disagrees with the list length on encode raises `ValidationError`. A computed offset is verified against the wire on decode and the target's actual position on encode.
+
+A callable may declare what it reads via a `depends_on` attribute, so the compiler checks the reference at class definition; cycles among derived and computed values are rejected with the cycle path. Without the hint, reading a missing key raises a structured error naming the field, never a bare `KeyError`. A computed size is dynamic: `fixed_size()` is `None` when any expression is present.
 
 ## Conditional fields
 
-`When` includes a field only when a condition holds. The field-equality form names an earlier field; the predicate form takes a callable over the already-decoded values, which is how multi-field, compound, and custom conditions are written — in plain Python, with no separate expression language. A field whose condition is false is absent on the wire.
+`When` includes a field only when a condition holds. The field-equality form names an earlier field; the predicate form takes a callable over the evaluation scope — decoded values so far plus context — which is how multi-field, compound, and custom conditions are written — in plain Python, with no separate expression language. A field whose condition is false is absent on the wire.
 
 ```python
 from typing import Annotated
@@ -70,7 +93,7 @@ File(body=b"data").encode()  # b'BINA\x01\x00\x04data'
 
 ## Offsets
 
-`Offset("payload")` on an integer field makes it a pointer to another field: its value is the byte position of the target, measured from the start of the model (`base="start"`) or from the offset field's own position (`base="self"`). On decode the target is read from the recorded offset, so data that lives elsewhere in the input still decodes.
+`Offset("payload")` on an integer field makes it a pointer to another field: its value is the byte position of the target, measured from the start of the model (`base="start"`) or from the offset field's own position (`base="self"`). On decode the target is read from the recorded offset, so data that lives elsewhere in the input still decodes. The target may also be computed: `Offset(16)` is a fixed byte position, and `Offset(lambda scope: ...)` computes the position from the evaluation scope; with a computed target the field it points at is the field declared immediately after the offset field, and `base` must be `"start"`. A backward target — pointing at bytes the sequential reader already passed — decodes, and the reader continues from the sequential position afterwards.
 
 ```python
 from typing import Annotated
@@ -135,7 +158,7 @@ Shape(kind=2, shape=Square(side=5)).encode()  # b'\x02\x00\x05'
 
 ## Model-level validation
 
-A model may define `__binal_validate__(self)` to check invariants spanning several fields. It runs after construction and after decode, and raises `ValidationError`. See [Schema and Layout](../api/schema) and [Validation](../validation).
+A model may define `__binal_validate__(self)` to check invariants spanning several fields. It runs after construction, after decode, and at the start of `encode()` — before any byte is written — and raises `ValidationError`. A model mutated into an invalid state after construction can no longer be encoded: a failed `encode()` writes nothing.
 
 ```python
 from binal import BinaryModel, UInt8, ValidationError
@@ -152,5 +175,3 @@ class Range(BinaryModel, byte_order="big"):
 
 Range(lo=5, hi=2)  # ValidationError
 ```
-
-The full reference for every marker is in [Field Markers](../api/fields); checksums are in [Checksums](../api/checksums), constraints in [Constraints](../api/constraints), and custom codecs in [Custom Codecs](../advanced/custom-codecs).

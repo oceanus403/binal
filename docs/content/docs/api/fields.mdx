@@ -34,6 +34,8 @@ packet.encode()  # b'\x00\x05Hello'
 
 Derived fields take no constructor argument. A derived value is computed when the instance is built, so a length that does not fit its integer type is stored as-is and only fails at encode, with `ValidationError`.
 
+`Sized` also accepts a literal size (`Sized(4)`) and a callable over the evaluation scope (`Sized(lambda scope: scope["length"] - 4)`). The computed size is validated before any byte is read or written, and `fixed_size()` is `None` when any expression is present.
+
 `Sized` (or an `Array(count="n")`) whose length field was skipped by a `When` condition reads to the end of the input instead, when it is the last field.
 
 ## Framing
@@ -94,7 +96,7 @@ Record.decode(b"AB\x00\x00").tag  # b'AB'
 
 ### `Array`
 
-`Array(count=16)` is a fixed-length collection, `Array(count_prefix=UInt16)` prefixes the element count, and `Array(count="n")` reads the count from an earlier field named `n`.
+`Array(count=16)` is a fixed-length collection, `Array(count_prefix=UInt16)` prefixes the element count, and `Array(count="n")` reads the count from an earlier field named `n`. The count may also be a callable over the evaluation scope (`Array(count=lambda v: sum(v["mask"]))`), validated against the collection size limit before any element is read or written.
 
 ```python
 from typing import Annotated
@@ -172,7 +174,7 @@ File(body=b"data").encode()  # b'BINA\x01\x00\x04data'
 
 ### `Align`
 
-`Align(4)` aligns the next field to a multiple of 4 bytes. The alignment is relative to the start of the model, and the pad bytes are validated as zeros on decode.
+`Align(4)` aligns the next field to a multiple of 4 bytes. The alignment is relative to the start of the model, and the pad bytes are validated as zeros on decode. The alignment may also be a field name or a callable over the evaluation scope.
 
 ```python
 from typing import Annotated
@@ -213,7 +215,7 @@ Mixed(a=1, b=2).encode()  # b'\x00\x01\x02\x00\x00\x00'
 
 `Offset("payload")` on an integer field makes it a pointer: its value is the byte position of the named target field. `base="start"` (default) measures from the start of the model; `base="self"` measures from the offset field's own position. The field is derived (computed on encode, no constructor argument) and must be declared before its target. The target must not be a bit field and must not be conditional; the offset field itself must not be conditional. The offset value points at the target field's start — for a `Prefixed` target, that includes its length prefix.
 
-On decode, the target is read from the recorded offset and the reader position is restored, so data that lives elsewhere in the input (a gap, an out-of-order section) still decodes.
+On decode, the target is read from the recorded offset and the reader position is restored, so data that lives elsewhere in the input (a gap, an out-of-order section) still decodes. The target may also be computed: `Offset(16)` is a fixed byte position, and `Offset(lambda scope: ...)` computes the position from the evaluation scope; with a computed target the field it points at is the field declared immediately after the offset field, and `base` must be `"start"`.
 
 ```python
 from typing import Annotated
@@ -235,7 +237,7 @@ Packet.decode(b"\x00\x08\x00\x00\x00\x00\x00\x00\x00\x02AB").payload  # b'AB'
 
 ### `When`
 
-`When("has_extra", equals=1)` includes the field only when the named field equals the given value. `When(predicate)` takes a callable receiving the already-decoded values (a dict of field name to value) and returning whether the field is present — this is how multi-field, compound, and custom conditions are written, in plain Python, with no separate expression language. A predicate may only read fields declared before the conditional field. A field whose condition is false is absent on the wire; its value is stored but not validated.
+`When("has_extra", equals=1)` includes the field only when the named field equals the given value. `When(predicate)` takes a callable receiving the evaluation scope — the already-decoded values plus context, a mapping (not a `dict`), so `values["flag"]` and `values.get("flag")` keep working — and returning whether the field is present. This is how multi-field, compound, and custom conditions are written, in plain Python, with no separate expression language. A predicate may only read fields declared before the conditional field. A field whose condition is false is absent on the wire; its value is stored but not validated.
 
 ```python
 from typing import Annotated
@@ -313,11 +315,47 @@ Pixel(color=Color.RED).encode()  # b'\x01'
 Pixel.decode(b"\x07").color  # 7
 ```
 
+## Context
+
+### `Context`
+
+`Context()` on a field declares it as external context: it takes a constructor argument, occupies zero bytes on the wire, and is not derived. Its value is supplied to the entry point as `context={...}` or as keyword arguments named after the field (keyword arguments win on a duplicate name). A missing required context field raises `ValidationError` before any byte is read or written. A context field is required unless the annotation is `Optional` or a default is given — `Context(default=...)` is a runtime-only default, while a class-level default is what makes it optional in the statically-checked constructor.
+
+Context is passed down the nesting tree by default; a nested model may declare its own context fields, satisfied from the same context by name. Precedence for one nested context field: an explicitly supplied value beats a value inherited from the enclosing model's values, which beats the field's default. The context object lives for exactly one `decode` / `encode` / `read` / `feed`-record call, with no global or thread-local state.
+
+```python
+from enum import IntFlag
+from typing import Annotated
+
+from binal import BinaryModel, Context, Sized, UInt8, When
+
+
+class RecordFlags(IntFlag):
+    HAS_PAYLOAD = 1
+
+
+class Record(BinaryModel):
+    flags: Annotated[RecordFlags, Context()]
+    kind: UInt8
+    payload: Annotated[
+        bytes | None,
+        When(lambda values: values["flags"] & RecordFlags.HAS_PAYLOAD),
+        Sized(4),
+    ]
+
+
+Record.decode(b"\x01abcd", flags=RecordFlags.HAS_PAYLOAD)
+Record.decode(b"\x01", flags=RecordFlags(0))
+Record.decode(b"\x01abcd")  # ValidationError: missing context 'flags'
+```
+
+Context is visible to `When` predicates, computed expressions, `LengthOf` / `CountOf` targets, validators (as `self.<field>`), and codecs (via an optional `context` parameter).
+
 ## Bit fields
 
 ### `Bits`
 
-`Bits(3)` is a bit field of 3 bits, for use in `BitModel`. `int` bit fields are unsigned by default (range `0 .. 2**width-1`); pass `signed=True` for a two's-complement field (range `-2**(width-1) .. 2**(width-1)-1`), which sign-extends on decode. Bit arrays — `list[Annotated[int, Bits(3)]]` — pack elements across byte boundaries.
+`Bits(3)` is a bit field of 3 bits, for use in `BitModel`. `int` bit fields are unsigned by default (range `0 .. 2**width-1`); pass `signed=True` for a two's-complement field (range `-2**(width-1) .. 2**(width-1)-1`), which sign-extends on decode. The width may also be a field name or a callable over the evaluation scope. Bit arrays — `list[Annotated[int, Bits(3)]]` — pack elements across byte boundaries.
 
 ```python
 from typing import Annotated

@@ -3,7 +3,7 @@ title: Constraints
 description: Value constraints checked at construction and decode
 ---
 
-Constraints are used inside `Annotated` metadata. They are checked when an instance is constructed and when data is decoded; a violation raises `ValidationError` with the field path, the expected constraint, and the received value. A field whose `When` condition is false is not validated.
+Constraints are used inside `Annotated` metadata. They are checked when an instance is constructed, when data is decoded, and at the start of `encode()`; a violation raises `ValidationError` with the field path, the expected constraint, and the received value. A field whose `When` condition is false is not validated.
 
 ## `Range`
 

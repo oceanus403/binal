@@ -17,7 +17,7 @@ class Point(BinaryModel, byte_order="big"):
 
 
 point = Point(id=1, x=1.0, y=2.0, z=3.0)
-point.encode()
+data = point.encode()
 Point.decode(data)
 Point.fixed_size()  # 16
 point.encoded_size()  # 16
@@ -26,3 +26,42 @@ point.encoded_size()  # 16
 Models are independently usable and naturally composable: a model can contain other models as fields.
 
 Byte order is declared per model with `byte_order="big"` or `byte_order="little"`.
+
+## The constructor
+
+The constructor is synthesized from the field declarations: every declared field is a constructor parameter of its declared type, in declaration order, usable positionally or by keyword. A field with a class-level default is optional. Type checkers see the synthesized signature, so a wrong argument type, an unknown keyword, or a missing required field is a static error, and IDEs complete parameter names.
+
+Derived fields (`Const`, `LengthOf`, `CountOf`, `Checksum`, `Offset`, `Padding`) take no constructor argument; mark them `= field(init=False)` (from `dataclasses`) so the synthesized constructor excludes them. A `When`-guarded or `Optional` field defaults to `None` at runtime; give it an explicit `= None` default so the constructor treats it as optional too.
+
+```python
+from dataclasses import field
+from typing import Annotated
+
+from binal import BinaryModel, Const, LengthOf, Sized, UInt8, UInt16, When
+
+
+class Packet(BinaryModel, byte_order="big"):
+    magic: Annotated[bytes, Const(b"BINA")] = field(init=False)
+    length: Annotated[UInt16, LengthOf("payload")] = field(init=False)
+    payload: Annotated[bytes, Sized("length")]
+
+
+Packet(payload=b"hi")  # length is derived, magic is constant
+Packet(payload="hi")  # type error: payload is bytes
+Packet(payload=b"hi", unknown=1)  # type error: unknown parameter
+Packet()  # type error: payload is required
+
+
+class Maybe(BinaryModel, byte_order="big"):
+    has_extra: UInt8
+    extra: Annotated[UInt16 | None, When("has_extra", equals=1)] = None
+
+
+Maybe(has_extra=0)  # extra defaults to None, absent on the wire
+```
+
+## Nested models and order precedence
+
+A nested model keeps its own configuration: a nested model's own class-level `byte_order` / `bit_order` win over its parent's, and a field-level `ByteOrder` marker on the field that holds the nested model wins over both. A model encodes identically standalone and nested under equivalent configuration.
+
+Models are hashable, consistently with `__eq__` over the init fields. They stay mutable, so a hash is only stable while the instance is not mutated — do not mutate a model while it is a dict key or a set member.

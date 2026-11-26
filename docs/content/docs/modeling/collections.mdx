@@ -19,6 +19,27 @@ class Matrix(BinaryModel, byte_order="big"):
 
 `Array(count=16)` is a fixed-length collection, `Array(count_prefix=UInt16)` prefixes the element count, and `Array(count="n")` reads the count from an earlier field named `n` (paired with `CountOf` on that field).
 
+## Computed counts
+
+The count may also be a plain Python callable over the evaluation scope — the values decoded (or constructed) so far, plus context. The callable may only read fields declared before the collection, and the computed count is validated against the collection size limit before any element is read or written.
+
+```python
+from typing import Annotated
+
+from binal import Array, BinaryModel, UInt8, UInt16
+
+
+class Masked(BinaryModel, byte_order="big"):
+    bits: Annotated[list[UInt8], Array(count=3)]
+    items: Annotated[list[UInt16], Array(count=lambda v: sum(v["bits"]))]
+
+
+Masked(bits=[1, 0, 1], items=[10, 20]).encode()
+# b'\x01\x00\x01\x00\x0a\x00\x14'
+```
+
+The same callable spelling works for sizes (`Sized`), offsets (`Offset`), alignments (`Align`), lengths (`Exact` / `Padded`), and bit widths (`Bits`). A callable may declare what it reads via a `depends_on` attribute, so the compiler can check the reference at class definition; without it, reading a missing key raises a structured error naming the field, never a bare `KeyError`.
+
 ## Terminated collections
 
 `Terminated(0xFFFF)` reads elements until one equals the sentinel value. The terminator is consumed but not included in the result, unless `include=True`. If the input ends without the terminator, decoding fails with `DecodeError`. A callable sentinel is a predicate: reading stops at the first element for which it returns `True`.
@@ -53,5 +74,3 @@ class Tail(BinaryModel, byte_order="big"):
 
 Tail.decode(b"\x09\x01\x02\x03").rest  # [1, 2, 3]
 ```
-
-The full reference is in [Field Markers](../api/fields); the size limits that bound collections are in [Limits](../api/limits).

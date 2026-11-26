@@ -1,0 +1,99 @@
+---
+title: External Context
+description: Values supplied from outside the wire
+---
+
+Some binary structures depend on information that is not stored in the structure itself: flags in an index entry, a protocol version set by a parent structure, a file header's configuration, dimensions decided by the caller. A context field declares that dependency instead of hiding it in a global or a closure.
+
+```python
+from enum import IntFlag
+from typing import Annotated
+
+from binal import BinaryModel, Context, Sized, UInt8, When
+
+
+class RecordFlags(IntFlag):
+    HAS_PAYLOAD = 1
+
+
+class Record(BinaryModel):
+    flags: Annotated[RecordFlags, Context()]
+    kind: UInt8
+    payload: Annotated[
+        bytes | None,
+        When(lambda values: values["flags"] & RecordFlags.HAS_PAYLOAD),
+        Sized(4),
+    ]
+
+
+Record.decode(b"\x01abcd", flags=RecordFlags.HAS_PAYLOAD)
+# Record(flags=<RecordFlags.HAS_PAYLOAD: 1>, kind=1, payload=b'abcd')
+Record.decode(b"\x01", flags=RecordFlags(0))
+# Record(flags=<RecordFlags: 0>, kind=1, payload=None)
+```
+
+A missing context field raises `ValidationError` before any byte is read or written:
+
+```python
+Record.decode(b"\x01abcd")  # ValidationError: missing context 'flags'
+```
+
+A context field takes a constructor argument, occupies zero bytes on the wire, and is not derived. It is an ordinary instance attribute, so validators read it as `self.flags` and `When` predicates read it from the scope like any other field.
+
+## Supplying context
+
+Context is one flat mapping of field names to values, supplied to every entry point — `decode`, `decode_partial`, `read`, `iter_read`, `read_async`, `iter_read_async`, `incremental_parser`, `read_file`, `encode`, `write`, `write_file`, `write_async`, and `BinaryReader.read_at` — as `context={...}` or as keyword arguments named after the fields. Both spellings feed the same channel; keyword arguments win on a duplicate name.
+
+```python
+record = Record.decode(b"\x01abcd", context={"flags": RecordFlags.HAS_PAYLOAD})
+record = Record.decode(b"\x01abcd", flags=RecordFlags.HAS_PAYLOAD)
+record = Record(flags=RecordFlags.HAS_PAYLOAD, kind=1, payload=b"abcd")
+```
+
+A supplied value is checked against the declared type the same way a constructed value is.
+
+A context field is required unless the annotation is `Optional` or a default is given. There are two kinds of default: `Context(default=...)` is a runtime-only default, so the field is still a required constructor argument to the type checker; a class-level default (`flags: ... = RecordFlags(0)`) is what makes the field optional in the statically-checked constructor.
+
+Extra keys are allowed: they are passed down the nesting tree for nested models' context fields, so a typo'd name is not an error — check the field name when a value seems to be ignored.
+
+## Propagation
+
+Context is passed down the nesting tree by default. A nested model may declare its own context fields, satisfied from the same context by name. It is not passed sideways (sibling fields do not see each other's context except through the scope) and not passed up (a nested model's context never mutates the parent's).
+
+For one nested context field, the precedence is: an explicitly supplied value (present in the context mapping) beats a value inherited from the enclosing model's values (a parent field with the same name), which beats the field's default.
+
+```python
+from typing import Annotated
+
+from binal import BinaryModel, Context, UInt8, UInt16, When
+
+
+class Inner(BinaryModel):
+    flags: Annotated[RecordFlags, Context()]
+    value: Annotated[
+        UInt16 | None, When(lambda v: v["flags"] & RecordFlags.HAS_PAYLOAD)
+    ]
+
+
+class Outer(BinaryModel):
+    flags: Annotated[RecordFlags, Context()]
+    inner: Inner
+    tail: UInt8
+
+
+Outer.decode(b"\x00\x05\x07", flags=RecordFlags.HAS_PAYLOAD)
+# Outer(flags=<RecordFlags.HAS_PAYLOAD: 1>,
+#       inner=Inner(flags=<RecordFlags.HAS_PAYLOAD: 1>, value=5), tail=7)
+```
+
+The context object lives for exactly one `decode` / `encode` / `read` / `feed`-record call. There is no global or thread-local state anywhere.
+
+## Where context is visible
+
+Context is visible everywhere a field's shape or value can depend on something already known:
+
+- `When` predicates read context fields from the scope like any other field.
+- Computed expressions (`Sized`, `Array(count=...)`, `Offset`, `Align`, `Exact` / `Padded` length, `Bits` width) read context from the same scope.
+- `LengthOf` / `CountOf` targets may name a context field.
+- Validators read context fields as instance attributes (`self.flags`).
+- Codecs receive the context mapping when they declare a `context` parameter: `def encode(self, value, context=None)` and `def decode(self, value, context=None)`. A codec written without it keeps working and is called without context.

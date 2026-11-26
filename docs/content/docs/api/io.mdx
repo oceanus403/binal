@@ -21,7 +21,7 @@ instance, consumed = Packet.decode_partial(b"\x07\x08\x09", offset=1)
 
 ## `IncrementalParser`
 
-`Model.incremental_parser()` returns a parser that decodes records from chunks fed over time. `feed(data)` appends to a buffer and returns the records completed by that chunk; bytes after a record's end are retained for the next record. A decode failure with reason `"Unexpected end of input"` means the record is incomplete, so the bytes are kept; any other decode error means the input is invalid and is raised immediately. `close()` signals end of input and returns the final record, or `None` if the buffer is empty; it raises `DecodeError` on a truncated leftover or trailing data. `feed` after `close` raises. A model with a greedy bytes field only ends at EOF, so its record is produced by `close()`.
+`Model.incremental_parser()` returns a parser typed for the model: `IncrementalParser[Packet]`, so `feed()` returns `list[Packet]`. `feed(data)` appends to a buffer and returns the records completed by that chunk; bytes after a record's end are retained for the next record. A decode failure whose error has `is_incomplete` set means the record is incomplete, so the bytes are kept; any other decode error means the input is invalid and is raised immediately. `close()` signals end of input and returns the final record, or `None` if the buffer is empty; it raises `DecodeError` on a truncated leftover or trailing data. `feed` after `close` raises. A model with a greedy bytes field only ends at EOF, so its record is produced by `close()`.
 
 ```python
 from binal import BinaryModel, UInt8
@@ -39,7 +39,7 @@ final = parser.close()  # the last record, or None
 
 ## `iter_read` / `iter_read_async`
 
-`Packet.iter_read(stream)` yields records from a binary stream until end of stream, buffering only the current record. `Packet.iter_read_async(reader)` is the async equivalent, for any async reader such as `asyncio.StreamReader`. Use the iterators (not repeated `read()` / `read_async()` calls) to read several records from one stream, so bytes buffered past one record's end are kept for the next. A record that makes no progress raises `DecodeError` instead of looping forever. See [I/O](../io) for the stream semantics.
+`Packet.iter_read(stream)` yields records from a binary stream until end of stream, buffering only the current record. `Packet.iter_read_async(reader)` is the async equivalent, for any async reader such as `asyncio.StreamReader`. Use the iterators (not repeated `read()` / `read_async()` calls) to read several records from one stream, so bytes buffered past one record's end are kept for the next. A record that makes no progress raises `DecodeError` instead of looping forever.
 
 ## `BinaryReader` / `BinaryWriter`
 
@@ -63,3 +63,22 @@ reader.read_bits(3)  # 0b101
 ```
 
 `StreamReader` and `AsyncRecordReader` are the internal stream readers behind `read()` / `iter_read()` / `read_async()` / `iter_read_async()`; they are not part of the public API.
+
+## Random access
+
+`BinaryReader.open(path)` opens a file for random-access reading without loading it: reads go through `os.pread`, and the reader owns the file (closed by the context manager or `close()`). `read_at(model, offset, size=None, context=None)` decodes one record at an absolute offset — reading exactly `size` bytes, or, for `size=None`, a self-delimiting record bounded by `Limits.max_model_size` and end of file. Bounds are validated before reading, as a structured `DecodeError`, and the reader's position is restored afterwards, on success and on failure. A record in a sized window must consume exactly `size` bytes: trailing bytes inside the window are an error, and needing more is a truncation error.
+
+`BinaryWriter.open(path, "wb" / "r+b")` and `write_at(instance | bytes, offset)` are the symmetric write side: pending sequential bytes are flushed before an out-of-order write lands, and the logical position is restored afterwards.
+
+```python
+from binal import BinaryReader, BinaryWriter
+
+with BinaryReader.open("dataset.bin") as reader:
+    record = reader.read_at(Record, offset=entry.offset, size=entry.size)
+    record = reader.read_at(
+        Record, offset=entry.offset, size=entry.size, flags=entry.flags
+    )
+
+with BinaryWriter.open("dataset.bin", "r+b") as writer:
+    writer.write_at(record, offset=entry.offset)
+```
