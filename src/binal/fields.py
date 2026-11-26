@@ -125,16 +125,32 @@ class Bits:
     ``int`` bit fields are unsigned by default (range ``0 .. 2**width-1``);
     pass ``signed=True`` for a two's-complement field (range
     ``-2**(width-1) .. 2**(width-1)-1``), which sign-extends on decode.
+    On an enum/flag field, ``Bits`` is the representation and the enum
+    is the value: the field is ``width`` bits on the wire, converting
+    via the enum on decode and via ``int(value.value)`` on encode.
+    ``on_unknown`` controls decoding of values not in the enum, as
+    with ``EnumField``: ``"raise"`` (default) raises a decode error,
+    ``"keep"`` keeps the raw integer value.
     """
 
-    def __init__(self, width: int, signed: bool = False) -> None:
+    def __init__(
+        self, width: int, signed: bool = False, on_unknown: str = "raise"
+    ) -> None:
+        if on_unknown not in ("raise", "keep"):
+            raise ValueError(
+                f"Bits on_unknown must be 'raise' or 'keep', got {on_unknown!r}"
+            )
         self.width = width
         self.signed = signed
+        self.on_unknown = on_unknown
 
     def __repr__(self) -> str:
+        parts = [repr(self.width)]
         if self.signed:
-            return f"Bits({self.width!r}, signed=True)"
-        return f"Bits({self.width!r})"
+            parts.append("signed=True")
+        if self.on_unknown != "raise":
+            parts.append(f"on_unknown={self.on_unknown!r}")
+        return f"Bits({', '.join(parts)})"
 
 
 class EnumField:

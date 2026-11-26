@@ -452,9 +452,23 @@ def decode_value(
             # bool bit fields decode to bool.
             if t.is_bool:
                 return bool(raw)
+            value = raw
             if t.signed and raw & (1 << (t.width - 1)):
-                return raw - (1 << t.width)
-            return raw
+                value = raw - (1 << t.width)
+            if t.enum_cls is not None:
+                try:
+                    return t.enum_cls(value)
+                except ValueError:
+                    if t.on_unknown == "keep":
+                        return value
+                    raise DecodeError(
+                        f"Unknown enum value {value} for {t.enum_cls.__name__}",
+                        path=path,
+                        expected=f"a value of {t.enum_cls.__name__}",
+                        received=value,
+                        reason="Unknown enum value",
+                    ) from None
+            return value
         case BytesType(frame=frame):
             match frame:
                 case PrefixedFrame(prefix=prefix):

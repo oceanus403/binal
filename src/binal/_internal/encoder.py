@@ -125,6 +125,22 @@ def _write_prefix(
     writer.write_varint(length, codec.kind, codec.zigzag, bits=codec.bits)
 
 
+def _enum_raw_bit(btype: BitType, value: Any, path: str) -> int:
+    """Resolve an enum bit-field value to its raw integer.
+
+    Members of the declared enum are accepted, as are raw integers
+    in range -- decode with ``on_unknown="keep"`` produces raw ints,
+    and those must round-trip.
+    """
+    enum_cls = btype.enum_cls
+    assert enum_cls is not None
+    if isinstance(value, enum_cls):
+        return int(value.value)
+    if type(value) is int:
+        return value
+    raise _wrong_type(path, f"a {enum_cls.__name__} member or integer", value)
+
+
 def _enum_raw(btype: EnumType, value: Any, path: str) -> int:
     """Resolve an enum field value to its underlying integer.
 
@@ -259,6 +275,10 @@ def encode_value(
                 if type(value) is not bool:
                     raise _wrong_type(path, "a bool", value)
                 writer.write_bits(1 if value else 0, t.width)
+            elif t.enum_cls is not None:
+                raw = _enum_raw_bit(t, value, path)
+                check_bit_range(t, raw, path)
+                writer.write_bits(raw, t.width)
             else:
                 if type(value) is not int:
                     raise _wrong_type(path, "an integer", value)

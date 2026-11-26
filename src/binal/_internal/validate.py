@@ -311,6 +311,19 @@ def _check_type_inner(
                         received=value,
                         offset=offset,
                     )
+            elif t.enum_cls is not None:
+                if isinstance(value, t.enum_cls):
+                    return
+                if type(value) is int:
+                    check_bit_range(t, value, path)
+                    return
+                raise ValidationError(
+                    "",
+                    path=path,
+                    expected=f"a {t.enum_cls.__name__} member or integer",
+                    received=value,
+                    offset=offset,
+                )
             else:
                 if type(value) is not int:
                     raise ValidationError(

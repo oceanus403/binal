@@ -678,29 +678,47 @@ def compile_binary_type(
         except (ImportError, TypeError):
             pass
         if issubclass(base, enum.Enum):
-            # An enum is a value type; Bits/IntegerCodec markers on
-            # the field are ignored, as before (the enum+Bits
-            # degradation is a later phase's fix, D1): the underlying
-            # comes from EnumField alone, defaulting to UInt8.
-            underlying_ann = (
-                markers.enum_field.underlying
-                if markers.enum_field is not None
-                else _default_int_for_enum()
-            )
-            _underlying_base, underlying_meta = split_annotated(underlying_ann)
-            underlying_codec: IntegerCodec | None = None
-            for m in underlying_meta:
-                if isinstance(m, IntegerCodec):
-                    underlying_codec = m
-            if underlying_codec is None:
+            # An enum is a value type; Bits/IntegerCodec is the
+            # representation. Bits gives a bit field carrying the
+            # enum (D1: never silently widen to 8 bits); an
+            # IntegerCodec gives the underlying integer type;
+            # EnumField gives the underlying type plus on_unknown.
+            if bits is not None:
+                if markers.enum_field is not None:
+                    raise SchemaError(
+                        f"Field '{name}': Bits and EnumField conflict; "
+                        "a field has one representation"
+                    )
+                return _finish(
+                    BitType(
+                        bits.width,
+                        bits.signed,
+                        enum_cls=base,
+                        on_unknown=bits.on_unknown,
+                    ),
+                    markers,
+                    name,
+                    wrap_constraints,
+                )
+            if markers.enum_field is not None:
+                _ef_base, ef_meta = split_annotated(markers.enum_field.underlying)
+                underlying_codec: IntegerCodec | None = None
+                for m in ef_meta:
+                    if isinstance(m, IntegerCodec):
+                        underlying_codec = m
+                if underlying_codec is None:
+                    underlying_codec = IntegerCodec(bits=8, signed=False)
+                on_unknown = markers.enum_field.on_unknown
+            elif int_spec is not None:
+                underlying_codec = int_spec
+                on_unknown = "raise"
+            else:
                 underlying_codec = IntegerCodec(bits=8, signed=False)
+                on_unknown = "raise"
             underlying = IntType(
                 underlying_codec.bits,
                 underlying_codec.signed,
                 markers.byte_order or underlying_codec.byte_order,
-            )
-            on_unknown = (
-                markers.enum_field.on_unknown if markers.enum_field else "raise"
             )
             return _finish(
                 EnumType(base, underlying, on_unknown),
@@ -712,6 +730,10 @@ def compile_binary_type(
     # Primitive types.
     if base is int:
         if bits is not None:
+            if bits.on_unknown != "raise":
+                raise SchemaError(
+                    f"Field '{name}': Bits on_unknown only applies to enum bit fields"
+                )
             btype: BinaryType = BitType(bits.width, bits.signed)
         elif varint_spec is not None:
             btype = VarIntType(varint_spec.kind, varint_spec.zigzag, varint_spec.bits)
@@ -778,6 +800,10 @@ def compile_binary_type(
         return _finish(btype, markers, name, wrap_constraints)
     if base is bool:
         if bits is not None:
+            if bits.on_unknown != "raise":
+                raise SchemaError(
+                    f"Field '{name}': Bits on_unknown only applies to enum bit fields"
+                )
             btype = BitType(bits.width, bits.signed, is_bool=True)
         else:
             btype = BoolType()
@@ -874,12 +900,6 @@ def _compile_storage(
         default_frame=default_frame,
         default_repr=default_repr,
     )
-
-
-def _default_int_for_enum() -> Any:
-    from ..types import UInt8
-
-    return UInt8
 
 
 def _validate_dataclass_field_values(cls: Any, specs: list[FieldSpec]) -> None:

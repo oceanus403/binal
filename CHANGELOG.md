@@ -17,6 +17,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pad bytes when `strip` is True). The same marker means the same
   thing for `bytes` and `str`. `Const` now infers `Exact`, so a
   constant such as `Const(b"\x01\x00")` round-trips.
+- Parameterised bit models: `BitModel(storage=UInt16)` (or
+  `storage=UInt64`, or any integer type) declares the model's
+  storage width. The sum of the fields' bit widths must equal the
+  storage width, or class definition fails with `SchemaError`;
+  trailing padding bits must be an explicitly named field (e.g. a
+  `Const(0)` bit field, zero on encode and verified zero on
+  decode). Multi-byte storage layout: the fields pack into one
+  integer of the storage width (first field most significant for
+  `bit_order="msb"`, least significant for `"lsb"`) serialized with
+  the storage byte order. A `BitModel` without `storage` keeps the
+  open-ended packing.
+- Enum and flag bit fields: `Annotated[TraceOp, Bits(2)]` now
+  compiles to a 2-bit field carrying the enum (converting via the
+  enum on decode and via `int(value.value)` on encode, with the
+  `EnumField` `on_unknown` semantics), instead of silently widening
+  to an 8-bit `UInt8` field. The same separation applies to plain
+  enums: an `IntegerCodec` representation on an enum field
+  (e.g. `Annotated[Color, UInt16]`) is now its underlying type
+  instead of being ignored in favour of the default `UInt8`.
 - Static typing for model constructors: `BinaryModel` is decorated
   with `typing.dataclass_transform`, so type checkers synthesize the
   constructor from the field declarations -- accurate parameter names,

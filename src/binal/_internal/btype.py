@@ -176,11 +176,21 @@ class VarIntType:
 
 @dataclass(frozen=True)
 class BitType:
-    """A bit field of ``width`` bits; ``is_bool`` decodes to ``bool``."""
+    """A bit field of ``width`` bits; ``is_bool`` decodes to ``bool``.
+
+    ``enum_cls`` carries an enum/flag payload: the field is still
+    ``width`` bits on the wire -- an enum is a *value* type, ``Bits``
+    is the *representation* -- converting via the enum on decode and
+    via ``int(value.value)`` on encode, with ``on_unknown`` shared
+    with :class:`EnumType` (``"raise"`` by default, ``"keep"`` keeps
+    the raw integer).
+    """
 
     width: int
     signed: bool = False
     is_bool: bool = False
+    enum_cls: type[enum.Enum] | None = None
+    on_unknown: str = "raise"
 
 
 @dataclass(frozen=True)
