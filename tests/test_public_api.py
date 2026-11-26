@@ -51,6 +51,7 @@ EXPECTED_ALL = [
     "DecodeError",
     "EncodeError",
     "EnumField",
+    "EvalScope",
     "Exact",
     "FieldInfo",
     "FieldLayout",
@@ -132,7 +133,7 @@ MODULE_ONLY = {
 #: are public top-level API by design: ``IncrementalParser`` is
 #: implemented in ``_internal/stream.py`` (the streaming machinery)
 #: and re-exported from ``binal``.
-INTERNAL_IMPLEMENTED = {"IncrementalParser"}
+INTERNAL_IMPLEMENTED = {"IncrementalParser", "EvalScope"}
 REMOVED_NAMES = [
     "IntegerCodec",
     "FloatCodec",

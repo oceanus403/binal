@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (e.g. `Float(24)`), mirroring `Integer(bits, signed=...)`: the
   replacement for constructing a `FloatCodec` directly, which is
   no longer public.
+- `EvalScope` is exported from the top level
+  (`from binal import EvalScope`): the scope type seen by computed
+  expressions (`Sized`, `Array(count=...)`, `Offset`, `Align`,
+  `Bits` width) and `When` predicates, so a named function can
+  annotate its parameter instead of using an inline lambda or
+  importing from `binal._internal`.
 - `layout_of(instance)` is now exported from the top level
   (`from binal import layout_of`): it was already public in
   `binal.layout` but missing from `binal.__all__`.
