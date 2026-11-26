@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `layout_of(instance)` is now exported from the top level
   (`from binal import layout_of`): it was already public in
   `binal.layout` but missing from `binal.__all__`.
+- Migration guide for 0.3.0 → 0.4.0 in the docs (Advanced /
+  Migrating from 0.3.0 to 0.4.0), with before/after code for every
+  breaking change in this release.
 - Random-access I/O: `BinaryReader.open(path)` returns a reader
   that owns its file (closed by the context manager or `close()`)
   and reads through `os.pread` without loading the file, and
