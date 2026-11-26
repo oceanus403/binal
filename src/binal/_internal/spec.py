@@ -10,11 +10,15 @@ each other.
 
 from __future__ import annotations
 
+import enum
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ..constraints import Custom, MaxLength, MinLength, Pattern, Range
+
 if TYPE_CHECKING:
     from ..checksum import Checksum
+    from ..codecs import Codec
     from ..fields import (
         Align,
         Array,
@@ -34,6 +38,7 @@ if TYPE_CHECKING:
         Terminated,
         When,
     )
+    from ..model import BinaryModel
     from ..types import FloatCodec, IntegerCodec, VarIntCodec
 
 MISSING = object()
@@ -55,10 +60,12 @@ class FieldSpec:
     varint_spec: VarIntCodec | None = None
     element: Any = None  # annotation of list element
     element_spec: FieldSpec | None = None
-    nested: Any = None  # nested model class
-    enum_type: Any = None
+    nested: type[BinaryModel] | None = None  # nested model class
+    enum_type: type[enum.Enum] | None = None
     union_types: tuple[Any, ...] = ()
-    codec: Any = None  # Codec instance or class
+    codec: Codec[Any, Any] | type[Codec[Any, Any]] | None = (
+        None  # Codec instance or class
+    )
     codec_storage_spec: FieldSpec | None = None
     prefixed: Prefixed | None = None
     fixed: Fixed | None = None
@@ -82,7 +89,9 @@ class FieldSpec:
     checksum: Checksum | None = None
     align: Align | None = None
     tagged_union: TaggedUnion | None = None
-    constraints: list[Any] = field(default_factory=list[Any])
+    constraints: list[Range | MaxLength | MinLength | Pattern | Custom] = field(
+        default_factory=list[Range | MaxLength | MinLength | Pattern | Custom]
+    )
     fixed_size: int | None = None
     is_derived: bool = False
 

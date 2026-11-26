@@ -5,8 +5,9 @@ from __future__ import annotations
 import copy
 import typing
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import field as dataclass_field
 from pathlib import Path
-from typing import Any, BinaryIO, Self, cast
+from typing import Any, BinaryIO, Self, cast, dataclass_transform
 
 from ._internal.buffer import Reader, Writer
 from ._internal.compiler import compile_fields
@@ -135,6 +136,13 @@ def _validate_value(spec: FieldSpec, value: Any, path: str) -> None:
         return
 
 
+@dataclass_transform(
+    eq_default=False,
+    order_default=False,
+    kw_only_default=False,
+    frozen_default=False,
+    field_specifiers=(dataclass_field,),
+)
 class BinaryModel:
     """Base class for binary models.
 
@@ -143,6 +151,18 @@ class BinaryModel:
         class Packet(BinaryModel, byte_order="big"):
             version: UInt8
             payload: Annotated[bytes, Prefixed(UInt16)]
+
+    The constructor is synthesized from the field declarations: every
+    declared field is a constructor parameter of its declared type,
+    in declaration order, usable positionally or by keyword. A field
+    with a class-level default is optional. Fields derived by the
+    schema -- ``Const``, ``LengthOf``, ``CountOf``, ``Checksum``,
+    ``Offset``, ``Padding`` -- take no constructor argument; mark
+    them ``= field(init=False)`` (from ``dataclasses``) so the
+    synthesized constructor excludes them. A ``When``-guarded or
+    ``Optional`` field defaults to ``None`` at runtime; give it an
+    explicit ``= None`` default so the constructor treats it as
+    optional too.
     """
 
     _binal_byte_order: str = "big"
@@ -330,7 +350,7 @@ class BinaryModel:
                 available=remaining,
                 reason="Unexpected trailing data",
             )
-        return instance  # type: ignore[return-value]
+        return instance
 
     @classmethod
     def decode_partial(
@@ -370,10 +390,10 @@ class BinaryModel:
             if exc.offset is not None:
                 exc.offset += offset
             raise
-        return instance, reader.bytes_consumed()  # type: ignore[return-value]
+        return instance, reader.bytes_consumed()
 
     @classmethod
-    def incremental_parser(cls) -> Any:
+    def incremental_parser(cls) -> IncrementalParser[Self]:
         """A parser that decodes records from chunks fed over time."""
         return IncrementalParser(
             cls,
@@ -460,7 +480,7 @@ class BinaryModel:
                 reason="Unexpected end of input",
             )
         try:
-            return decode_into(cls, reader, cls._binal_byte_order, cls.__name__)  # type: ignore[return-value]
+            return decode_into(cls, reader, cls._binal_byte_order, cls.__name__)
         except RecursionError as exc:
             raise DecodeError(
                 "Maximum nesting depth exceeded (recursion limit reached)",
@@ -494,7 +514,7 @@ class BinaryModel:
             if consumed <= 0:
                 raise DecodeError("No progress reading stream", path=cls.__name__)
             reader.compact()
-            yield instance  # type: ignore[misc]
+            yield instance
 
     @classmethod
     async def read_async(cls, reader: AsyncReader) -> Self:
@@ -516,9 +536,9 @@ class BinaryModel:
         writer.write(self.encode())
         drain = getattr(writer, "drain", None)
         if callable(drain):
-            result = drain()
+            result: Any = drain()
             if result is not None:
-                await result  # type: ignore[misc]
+                await result
 
     @classmethod
     async def iter_read_async(cls, reader: AsyncReader) -> AsyncIterator[Self]:
@@ -531,7 +551,7 @@ class BinaryModel:
             instance = await record_reader.read_record(cls, cls._binal_byte_order)
             if instance is None:
                 return
-            yield instance  # type: ignore[misc]
+            yield instance
 
 
 def _type_name(spec: FieldSpec) -> str:

@@ -19,24 +19,27 @@ such a record.
 
 from __future__ import annotations
 
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 from ..errors import DecodeError
 from ..limits import Limits
 from .buffer import Reader
 from .decoder import decode_into
 
+if TYPE_CHECKING:
+    from ..model import AsyncReader, BinaryModel
+
 _INITIAL_CHUNK = 4096
 _MAX_CHUNK = 1 << 16
 
 
-def has_greedy_bytes(cls: Any) -> bool:
+def has_greedy_bytes(cls: type[BinaryModel]) -> bool:
     """True if the model has a bytes field with no length mechanism.
 
     Such a field reads to the end of the input, so the record only ends
     at EOF.
     """
-    for spec in cls._binal_specs():  # type: ignore[attr-defined]
+    for spec in cls._binal_specs():  # type: ignore[reportPrivateUsage]
         if (
             spec.kind == "bytes"
             and spec.fixed is None
@@ -175,7 +178,7 @@ class AsyncRecordReader:
 
     def __init__(
         self,
-        stream: Any,
+        stream: AsyncReader,
         bit_order: str = "msb",
         limits: Limits | None = None,
     ) -> None:
@@ -206,7 +209,9 @@ class AsyncRecordReader:
         while await self._fill_more():
             pass
 
-    async def read_record(self, cls: Any, byte_order: str) -> Any | None:
+    async def read_record[ModelT: "BinaryModel"](
+        self, cls: type[ModelT], byte_order: str
+    ) -> ModelT | None:
         """Decode one record, or None at a clean end of stream.
 
         Raises DecodeError for truncated or invalid input, and for a
@@ -250,7 +255,7 @@ class AsyncRecordReader:
             return instance
 
 
-class IncrementalParser:
+class IncrementalParser[ModelT: "BinaryModel"]:
     """Feeds a model records a chunk at a time.
 
     Bytes are appended to a buffer and complete records are decoded
@@ -264,7 +269,7 @@ class IncrementalParser:
 
     def __init__(
         self,
-        cls: Any,
+        cls: type[ModelT],
         byte_order: str,
         bit_order: str = "msb",
         limits: Limits | None = None,
@@ -277,7 +282,7 @@ class IncrementalParser:
         self.closed = False
         self._greedy = has_greedy_bytes(cls)
 
-    def feed(self, data: bytes | bytearray | memoryview) -> list[Any]:
+    def feed(self, data: bytes | bytearray | memoryview) -> list[ModelT]:
         """Feed a chunk; return the records completed by it."""
         if self.closed:
             raise DecodeError(
@@ -293,7 +298,7 @@ class IncrementalParser:
         if self._greedy:
             # A greedy record only ends at EOF.
             return []
-        records: list[Any] = []
+        records: list[ModelT] = []
         while self.buffer:
             reader = Reader(
                 bytes(self.buffer),
@@ -321,7 +326,7 @@ class IncrementalParser:
             records.append(instance)
         return records
 
-    def close(self) -> Any | None:
+    def close(self) -> ModelT | None:
         """Signal end of input; return the final record, if any.
 
         Raises DecodeError if the buffered bytes are a truncated

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..errors import BinalError, DecodeError, ValidationError
 from ..types import IntegerCodec
@@ -10,6 +10,9 @@ from .buffer import Reader
 from .compiler import effective_byte_order, prefix_spec
 from .encoder import check_constraints, derived_length
 from .spec import FieldSpec
+
+if TYPE_CHECKING:
+    from ..model import BinaryModel
 
 
 def _read_prefix(reader: Reader, prefix_type: Any, byte_order: str, path: str) -> int:
@@ -222,12 +225,12 @@ def _decode_terminated_array(
         items.append(item)
 
 
-def decode_into(
-    cls: Any,
+def decode_into[ModelT: "BinaryModel"](
+    cls: type[ModelT],
     reader: Reader,
     byte_order: str,
     path: str = "",
-) -> Any:
+) -> ModelT:
     if reader.depth >= reader.limits.max_nesting_depth:
         raise DecodeError(
             "Maximum nesting depth exceeded",
@@ -241,13 +244,13 @@ def decode_into(
         reader.depth -= 1
 
 
-def _decode_into_inner(
-    cls: Any,
+def _decode_into_inner[ModelT: "BinaryModel"](
+    cls: type[ModelT],
     reader: Reader,
     byte_order: str,
     path: str = "",
-) -> Any:
-    specs = cls._binal_specs()  # type: ignore[attr-defined]
+) -> ModelT:
+    specs = cls._binal_specs()  # type: ignore[reportPrivateUsage]
     specs_by_name = {s.name: s for s in specs}
     values: dict[str, Any] = {}
     offsets: dict[str, tuple[int, int]] = {}
@@ -477,6 +480,7 @@ def _decode_model(
     consume all of them; an unframed model decodes directly from the
     reader.
     """
+    assert spec.nested is not None
     if spec.prefixed is None and spec.sized is None and spec.fixed is None:
         return decode_into(
             spec.nested, reader, effective_byte_order(spec, byte_order), path

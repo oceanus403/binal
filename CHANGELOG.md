@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Static typing for model constructors: `BinaryModel` is decorated
+  with `typing.dataclass_transform`, so type checkers synthesize the
+  constructor from the field declarations -- accurate parameter names,
+  types, defaults, and required fields, with IDE autocompletion.
+  Derived fields (`Const`, `LengthOf`, `CountOf`, `Checksum`,
+  `Offset`, `Padding`) take no constructor argument; mark them
+  `= field(init=False)` (from `dataclasses`). `When`-guarded and
+  `Optional` fields default to `None` at runtime; give them an
+  explicit `= None` default to make them optional in the constructor.
+- `IncrementalParser` is generic over its model type:
+  `Packet.incremental_parser()` infers `IncrementalParser[Packet]`
+  and `feed()` infers `list[Packet]`. Decoding (`decode`,
+  `decode_partial`, `read`, `iter_read`, and the async variants)
+  preserves the concrete model type.
+- Consumer-facing static typing tests (`tests/test_typing.py`) run
+  Pyright over fixture files using only the public API and assert the
+  expected errors and inferred types.
+
 ## [0.3.0] - 2026-11-26
 
 ### Changed

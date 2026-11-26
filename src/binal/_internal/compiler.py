@@ -11,6 +11,7 @@ from __future__ import annotations
 import enum
 import sys
 import typing
+from dataclasses import Field as DataclassField
 from types import UnionType
 from typing import Annotated, Any, cast, get_args, get_origin
 
@@ -461,6 +462,32 @@ def _default_int_for_enum() -> Any:
     return UInt8
 
 
+def _validate_dataclass_field_values(cls: Any, specs: list[FieldSpec]) -> None:
+    """A ``dataclasses.field(...)`` value only marks a derived field.
+
+    On an init field it would disagree with the type checker: the
+    synthesized constructor treats ``field(...)`` as a field specifier
+    (``field(default=...)`` makes the parameter optional,
+    ``field(init=False)`` removes it), while the runtime constructor
+    only understands plain default values. Reject it instead of
+    silently building a model whose static and runtime constructors
+    differ.
+    """
+    for spec in specs:
+        if spec.is_derived:
+            continue
+        for klass in cls.__mro__:
+            if spec.name in klass.__dict__:
+                if isinstance(klass.__dict__[spec.name], DataclassField):
+                    raise SchemaError(
+                        f"Field '{spec.name}': dataclasses.field(...) is only "
+                        "for derived fields (Const, LengthOf, CountOf, "
+                        "Checksum, Offset, Padding); use a plain default "
+                        "value for other fields"
+                    )
+                break
+
+
 def _validate_offsets(cls: Any, specs: list[FieldSpec]) -> None:
     """An Offset's target must exist, come after the offset field, and
     be a byte-aligned, unconditional field (offsets are byte positions).
@@ -539,6 +566,7 @@ def _compile_fields_inner(cls: Any, hints: dict[str, Any]) -> list[FieldSpec]:
         spec = _compile_one(cls, name, ann)
         specs.append(spec)
 
+    _validate_dataclass_field_values(cls, specs)
     _validate_dependencies(cls, specs)
     _validate_offsets(cls, specs)
     for spec in specs:
@@ -645,10 +673,15 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
     base, metadata = split_annotated(ann)
     spec = FieldSpec(name=name, annotation=ann, origin=base, metadata=metadata)
 
-    # Class-level default.
+    # Class-level default. A ``dataclasses.field(...)`` value is a
+    # static-typing aid, not a default: derived fields are declared
+    # ``= field(init=False)`` so the synthesized constructor excludes
+    # them, and the marker in the annotation still carries the schema.
     if name in getattr(cls, "__dict__", {}):
-        spec.default = cls.__dict__[name]
-        spec.has_default = True
+        default = cls.__dict__[name]
+        if not isinstance(default, DataclassField):
+            spec.default = default
+            spec.has_default = True
 
     # Collect markers first.
     for meta in metadata:

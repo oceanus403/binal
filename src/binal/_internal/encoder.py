@@ -409,11 +409,13 @@ def _enum_raw(spec: FieldSpec, value: Any, path: str) -> int:
     range -- decode with ``on_unknown="keep"`` produces raw ints, and
     those must round-trip. Members of a different enum are rejected.
     """
-    if isinstance(value, spec.enum_type):
+    enum_type = spec.enum_type
+    assert enum_type is not None
+    if isinstance(value, enum_type):
         return int(value.value)
     if type(value) is int:
         return value
-    raise _wrong_type(path, f"a {spec.enum_type.__name__} member or integer", value)
+    raise _wrong_type(path, f"a {enum_type.__name__} member or integer", value)
 
 
 def encode_into(
