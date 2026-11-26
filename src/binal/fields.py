@@ -328,9 +328,10 @@ class ByteOrder:
     """Per-field byte order: ``ByteOrder("little")`` or ``ByteOrder("big")``.
 
     Overrides the model's byte order for this field only. Applies to
-    int, float, enum, and nested-model fields. It is the unified
-    spelling; the older ``IntegerCodec(byte_order=...)`` override still
-    works and means the same thing.
+    int, float, enum, and nested-model fields. It is the only
+    per-field spelling: byte order is set by the model's
+    ``byte_order`` class argument and overridden per field by this
+    marker.
     """
 
     def __init__(self, order: str) -> None:

@@ -88,7 +88,7 @@ Packet(payload=b"AB").encode()  # b'\x00\x02\x00\x02AB'
 
 ## Per-field byte order
 
-`ByteOrder("little")` overrides the model's byte order for one field. It applies to int, float, enum, and nested-model fields, and is the unified spelling for what `IntegerCodec(byte_order=...)` also does.
+`ByteOrder("little")` overrides the model's byte order for one field. It applies to int, float, enum, and nested-model fields, and is the only per-field spelling.
 
 ```python
 from typing import Annotated

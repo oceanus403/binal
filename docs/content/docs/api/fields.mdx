@@ -191,7 +191,7 @@ Aligned(a=1, b=2).encode()  # b'\x01\x00\x00\x00\x00\x00\x00\x02'
 
 ### `ByteOrder`
 
-`ByteOrder("little")` overrides the model's byte order for one field. It applies to int, float, enum, and nested-model fields. It is the unified spelling; the older `IntegerCodec(byte_order=...)` override still works and means the same thing. It does not apply to length prefixes — the prefix codec's own byte order governs those.
+`ByteOrder("little")` overrides the model's byte order for one field. It applies to int, float, enum, and nested-model fields. It is the only per-field spelling. It does not apply to length prefixes — the prefix codec's own byte order governs those.
 
 ```python
 from typing import Annotated

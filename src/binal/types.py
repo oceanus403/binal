@@ -72,7 +72,12 @@ class VarIntCodec:
 
 
 def Integer(bits: int, signed: bool = False) -> Annotated[int, IntegerCodec]:
-    """Custom-width integer type, e.g. ``Integer(24, signed=False)``."""
+    """Custom-width integer type, e.g. ``Integer(24, signed=False)``.
+
+    This is the one spelling for a custom-width integer: pass
+    ``signed=True`` for a signed value instead of a separate
+    ``Signed``/``Unsigned`` helper.
+    """
     # The returned object is the annotation itself, not an int value; the
     # cast tells the type checker the field it annotates is an int.
     return cast(
@@ -81,17 +86,15 @@ def Integer(bits: int, signed: bool = False) -> Annotated[int, IntegerCodec]:
     )
 
 
-def Signed(bits: int) -> Annotated[int, IntegerCodec]:
-    return cast(
-        Annotated[int, IntegerCodec],
-        Annotated[int, IntegerCodec(bits=bits, signed=True)],
-    )
+def Float(bits: int) -> Annotated[float, FloatCodec]:
+    """Custom-width floating-point type, e.g. ``Float(24)``.
 
-
-def Unsigned(bits: int) -> Annotated[int, IntegerCodec]:
+    Only 16, 32, and 64 bits are supported; any other width is a
+    ``SchemaError`` at class definition.
+    """
     return cast(
-        Annotated[int, IntegerCodec],
-        Annotated[int, IntegerCodec(bits=bits, signed=False)],
+        Annotated[float, FloatCodec],
+        Annotated[float, FloatCodec(bits=bits)],
     )
 
 
@@ -115,8 +118,6 @@ Bool8 = Annotated[bool, BoolCodec()]
 # Variable-length integers.
 ULEB128 = Annotated[int, VarIntCodec(kind="uleb128")]
 SLEB128 = Annotated[int, VarIntCodec(kind="sleb128")]
-VarUInt = Annotated[int, VarIntCodec(kind="uleb128")]
-VarInt = Annotated[int, VarIntCodec(kind="sleb128")]
 ZigZag32 = Annotated[int, VarIntCodec(kind="uleb128", zigzag=True, bits=32)]
 ZigZag64 = Annotated[int, VarIntCodec(kind="uleb128", zigzag=True, bits=64)]
 
@@ -124,28 +125,21 @@ __all__ = [
     "SLEB128",
     "ULEB128",
     "Bool8",
-    "BoolCodec",
+    "Float",
     "Float16",
     "Float32",
     "Float64",
-    "FloatCodec",
     "Int8",
     "Int16",
     "Int24",
     "Int32",
     "Int64",
     "Integer",
-    "IntegerCodec",
-    "Signed",
     "UInt8",
     "UInt16",
     "UInt24",
     "UInt32",
     "UInt64",
-    "Unsigned",
-    "VarInt",
-    "VarIntCodec",
-    "VarUInt",
     "ZigZag32",
     "ZigZag64",
 ]

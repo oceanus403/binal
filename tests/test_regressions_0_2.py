@@ -23,6 +23,7 @@ from binal import (
     CountOf,
     EnumField,
     Exact,
+    Float,
     Float16,
     Float32,
     Int8,
@@ -300,12 +301,10 @@ def test_m2_degenerate_widths_are_schema_errors():
         class BadAlign(BinaryModel):
             x: Annotated[int, Align(0)]
 
-    from binal.types import FloatCodec
-
     with pytest.raises(SchemaError):
 
         class BadFloat(BinaryModel):
-            f: Annotated[float, FloatCodec(24)]
+            f: Annotated[float, Float(24)]
 
 
 # -- M3 / C3 / C4: checksum schema validation ---------------------------------
@@ -776,17 +775,34 @@ def test_a8_exports():
     import binal
 
     for name in (
-        "Signed",
-        "Unsigned",
-        "FloatCodec",
-        "BoolCodec",
-        "VarIntCodec",
         "ChecksumAlgorithm",
         "Limits",
         "AsyncReader",
         "AsyncWriter",
+        "Float",
+        "layout_of",
     ):
         assert hasattr(binal, name), name
+
+    # 0.4.0 removals: the codec classes are no longer top-level
+    # exports, and the varint/signedness aliases are gone. The
+    # classes still exist in binal.types (the compiler's
+    # representation objects), but they are not public API.
+    for name in (
+        "IntegerCodec",
+        "FloatCodec",
+        "BoolCodec",
+        "VarIntCodec",
+        "VarUInt",
+        "VarInt",
+        "Signed",
+        "Unsigned",
+    ):
+        assert not hasattr(binal, name), name
+        with pytest.raises(ImportError):
+            # The test asserts the import fails; exec is the direct
+            # way to spell a dynamic from-import.
+            exec(f"from binal import {name}")  # noqa: S102
 
 
 # -- m3: Range.describe -----------------------------------------------------------------

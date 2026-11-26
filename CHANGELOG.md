@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Float(bits)` factory for custom-width floating-point types
+  (e.g. `Float(24)`), mirroring `Integer(bits, signed=...)`: the
+  replacement for constructing a `FloatCodec` directly, which is
+  no longer public.
+- `layout_of(instance)` is now exported from the top level
+  (`from binal import layout_of`): it was already public in
+  `binal.layout` but missing from `binal.__all__`.
 - Random-access I/O: `BinaryReader.open(path)` returns a reader
   that owns its file (closed by the context manager or `close()`)
   and reads through `os.pread` without loading the file, and
@@ -191,6 +198,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- The codec representation classes are no longer public exports:
+  `IntegerCodec`, `FloatCodec`, `BoolCodec`, and `VarIntCodec`
+  are removed from `binal.__all__` (and from `binal.types.__all__`).
+  They were the representation objects inside the `Annotated`
+  aliases, not a user-facing spelling: write `UInt8` / `Integer(24)`
+  / `Float(32)` / `Bool8` / `ULEB128` instead. The classes still exist
+  in `binal.types` for the compiler and for `typing.get_args`
+  introspection. The `IntegerCodec(byte_order=...)` per-field byte
+  order spelling goes with them; `ByteOrder("little")` is the only
+  public per-field spelling.
+- `VarUInt` and `VarInt` are removed; they were exact duplicates of
+  `ULEB128` and `SLEB128`. Use the precise names.
+- `Signed` and `Unsigned` are removed; they were sugar over
+  `Integer(bits, signed=...)`. Use `Integer(bits, signed=True)` and
+  `Integer(bits, signed=False)`.
 - `Fixed` is removed; use `Exact` for exact-length data and
   `Padded` for explicitly padded data. `Fixed` previously padded
   with NULs on encode and stripped them on decode, so a `bytes`
