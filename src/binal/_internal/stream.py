@@ -74,7 +74,7 @@ class StreamReader(Reader):
         self.stream = stream
         # The buffer is the reader's _data: it grows as bytes arrive and
         # is compacted between records.
-        self._data: bytes | bytearray = bytearray()
+        self._data: bytes | bytearray | memoryview = bytearray()
         self.pos = 0
         self.bit_order = bit_order
         self.limits = limits if limits is not None else Limits()

@@ -1006,10 +1006,21 @@ def _decode_into_inner[ModelT: "BinaryModel"](
                 else offsets[offset_spec.name][0]
             )
             target_pos = base_pos + off_value
-            reader.seek(target_pos, field_path)
-            value = decode_value(spec.btype, reader, byte_order, field_path, scope)
-            target_size = reader.bytes_consumed() - target_pos
-            reader.seek(max(start + target_size, target_pos + target_size), field_path)
+            # Save/restore is one mechanism (Reader.checkpoint),
+            # shared with BinaryReader.read_at: on any failure the
+            # reader is back where it was before the seek, not
+            # wherever the failed decode left it.
+            checkpoint = reader.checkpoint()
+            try:
+                reader.seek(target_pos, field_path)
+                value = decode_value(spec.btype, reader, byte_order, field_path, scope)
+                target_size = reader.bytes_consumed() - target_pos
+                reader.seek(
+                    max(start + target_size, target_pos + target_size), field_path
+                )
+            except Exception:
+                reader.restore(checkpoint)
+                raise
         else:
             value = decode_value(spec.btype, reader, byte_order, field_path, scope)
         if spec.const is not None and value != spec.const.value:

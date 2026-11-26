@@ -191,7 +191,11 @@ class Reader:
         # The input bytes. A streaming reader replaces this with its
         # growing bytearray buffer; internal reads use _data directly
         # so they never copy, while `data` returns a bytes snapshot.
-        self._data: bytes | bytearray = bytes(data)
+        # A memoryview is kept as-is (no copy): streaming readers
+        # decode from a memoryview over their buffer.
+        self._data: bytes | bytearray | memoryview = (
+            data if isinstance(data, memoryview) else bytes(data)
+        )
         self.pos = 0
         self.bit_order = bit_order
         self.limits = limits if limits is not None else Limits()
@@ -240,6 +244,21 @@ class Reader:
     def bits_consumed(self) -> int:
         """Bits consumed so far, including a partial byte."""
         return self.pos * 8 + self._bit_pos
+
+    def checkpoint(self) -> tuple[int, int, int, str]:
+        """Save the reader's position for later restoration.
+
+        One mechanism for "restore on failure", used by
+        ``Offset`` decoding and by ``BinaryReader.read_at`` alike:
+        save the checkpoint, do the seek/decode, and restore it in
+        a ``finally`` (or on error) so the position is where it was
+        before the call, whether the decode succeeded or not.
+        """
+        return (self.pos, self._bit_pos, self._bit_byte, self.bit_order)
+
+    def restore(self, checkpoint: tuple[int, int, int, str]) -> None:
+        """Restore a position saved by :meth:`checkpoint`."""
+        self.pos, self._bit_pos, self._bit_byte, self.bit_order = checkpoint
 
     def _fill(self, n: int) -> None:
         """Ensure ``n`` bytes are buffered from the current position.
