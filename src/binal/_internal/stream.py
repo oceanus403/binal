@@ -62,6 +62,22 @@ def has_greedy_bytes(cls: type[BinaryModel]) -> bool:
     )
 
 
+def ensure_progress(consumed: int, path: str) -> None:
+    """One zero-progress guard for every streaming entry point.
+
+    A record that consumes zero bytes can never advance a stream,
+    so a caller looping on it would loop forever. ``read``,
+    ``iter_read``, ``read_async``, ``iter_read_async``,
+    ``IncrementalParser.feed`` and ``IncrementalParser.close``
+    all raise through this helper. Returning ``consumed == 0``
+    from ``decode_partial`` is legitimate for a single call --
+    looping on it is the caller's bug, and ``iter_read``/``feed``
+    are the safe looping APIs.
+    """
+    if consumed <= 0:
+        raise DecodeError("No progress reading stream", path=path)
+
+
 class StreamReader(Reader):
     """A reader that pulls bytes from a binary stream on demand."""
 
@@ -72,9 +88,13 @@ class StreamReader(Reader):
         limits: Limits | None = None,
     ) -> None:
         self.stream = stream
-        # The buffer is the reader's _data: it grows as bytes arrive and
-        # is compacted between records.
+        # The buffer is the reader's _data: it grows as bytes arrive
+        # and is compacted between records. Compaction is an offset,
+        # not a memmove: _start is the index of the first unconsumed
+        # byte, and the consumed prefix is only deleted once it
+        # grows past 64 KiB (see compact()).
         self._data: bytes | bytearray | memoryview = bytearray()
+        self._start = 0
         self.pos = 0
         self.bit_order = bit_order
         self.limits = limits if limits is not None else Limits()
@@ -135,7 +155,7 @@ class StreamReader(Reader):
             if not chunk:
                 return
             self._data.extend(chunk)  # type: ignore[union-attr]
-            check_buffered_input(len(self._data), self.limits)
+            check_buffered_input(len(self._data) - self._start, self.limits)
 
     def read_to_end(self, path: str = "") -> bytes:
         """Read all remaining bytes (greedy fields drain to EOF)."""
@@ -164,12 +184,24 @@ class StreamReader(Reader):
 
         Called between records so the buffer stays proportional to one
         record. The consumed count includes a final partial byte.
+        Compaction advances a start offset instead of memmoving the
+        buffer on every record; the consumed prefix is deleted only
+        once it passes 64 KiB, so a long stream of small records
+        does not pay a memmove per record. The bit position is reset
+        here: each record is byte-aligned on the wire (the encoder
+        flushes bits at the end of a record), so a partial byte left
+        over from a bit-model record is padding, not the next
+        record's first bits.
         """
         consumed = self.bytes_consumed()
-        del self._data[:consumed]  # type: ignore[index]
-        self.pos = 0
+        self._start = consumed
+        self.pos = consumed
         self._bit_byte = 0
         self._bit_pos = 0
+        if self._start > 65536:
+            del self._data[: self._start]  # type: ignore[index]
+            self.pos = 0
+            self._start = 0
 
 
 class AsyncRecordReader:
@@ -179,6 +211,14 @@ class AsyncRecordReader:
     record's end are kept for the next. A single-record read may pull
     extra bytes into the buffer; use an iterator (``iter_read_async``)
     to read several records from one stream without losing them.
+
+    Cancellation: if the ``await`` inside ``_fill_more`` is
+    cancelled (``asyncio.CancelledError``), the buffer is
+    untouched -- a chunk is appended only after its read returns --
+    so the reader stays usable: the next ``read_record`` resumes
+    from the buffered bytes. A record already decoded is never
+    lost. There is no atomicity guarantee for ``write_async`` on
+    the write side; see :meth:`BinaryModel.write_async`.
     """
 
     def __init__(
@@ -191,8 +231,61 @@ class AsyncRecordReader:
         self.bit_order = bit_order
         self.limits = limits if limits is not None else Limits()
         self.buffer = bytearray()
+        # Offset into the buffer of the first unconsumed byte:
+        # consuming a record advances _start instead of memmoving
+        # the buffer (see _reclaim). The buffer is a bytearray so
+        # _fill_more can extend it in place.
+        self._start = 0
         self.chunk_size = _INITIAL_CHUNK
         self.eof = False
+
+    def _remaining(self) -> int:
+        """Unconsumed bytes in the buffer."""
+        return len(self.buffer) - self._start
+
+    def _reclaim(self) -> None:
+        """Drop the consumed prefix once it is worth doing.
+
+        Called only when no decode is in flight (no live
+        memoryview over the buffer), so the deletion cannot race
+        a reader. An empty buffer resets the offset; a prefix
+        past 64 KiB is deleted in one go.
+        """
+        if self._start == len(self.buffer):
+            self.buffer.clear()
+            self._start = 0
+        elif self._start > 65536:
+            del self.buffer[: self._start]
+            self._start = 0
+
+    def _decode[ModelT: "BinaryModel"](
+        self,
+        cls: type[ModelT],
+        byte_order: str,
+        context: Mapping[str, Any] | None,
+    ) -> tuple[ModelT, int]:
+        """Decode one record from the unconsumed buffer.
+
+        The decode runs over a ``memoryview`` of the buffer -- no
+        copy -- and the view is released when this returns, so the
+        caller may reclaim the consumed prefix afterwards.
+        """
+        reader = Reader(
+            memoryview(self.buffer)[self._start :],
+            bit_order=self.bit_order,
+            limits=self.limits,
+        )
+        try:
+            instance = decode_into(
+                cls, reader, byte_order, cls.__name__, context=context
+            )
+        except RecursionError as exc:
+            raise DecodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=cls.__name__,
+                reason="Maximum nesting depth exceeded",
+            ) from exc
+        return instance, reader.bytes_consumed()
 
     async def _fill_more(self) -> bool:
         """Read one more chunk; False if the stream is at EOF."""
@@ -201,7 +294,7 @@ class AsyncRecordReader:
             self.eof = True
             return False
         self.buffer.extend(bytes(chunk))
-        check_buffered_input(len(self.buffer), self.limits)
+        check_buffered_input(self._remaining(), self.limits)
         self.chunk_size = min(self.chunk_size * 2, _MAX_CHUNK)
         return True
 
@@ -227,20 +320,13 @@ class AsyncRecordReader:
             # A greedy field only ends at EOF.
             await self._drain()
         while True:
-            if not self.buffer:
+            if not self._remaining():
                 if self.eof:
                     return None
                 if not await self._fill_more():
                     return None
-            reader = Reader(
-                bytes(self.buffer),
-                bit_order=self.bit_order,
-                limits=self.limits,
-            )
             try:
-                instance = decode_into(
-                    cls, reader, byte_order, cls.__name__, context=context
-                )
+                instance, consumed = self._decode(cls, byte_order, context)
             except DecodeError as exc:
                 # Truncation means "needs more data" while the stream
                 # is still open; any other error is invalid input.
@@ -255,22 +341,15 @@ class AsyncRecordReader:
                     # The buffer is the prefix of one incomplete
                     # record: a record larger than max_model_size
                     # fails now, even under max_buffered_input.
-                    check_input_size(len(self.buffer), self.limits, path=cls.__name__)
+                    check_input_size(self._remaining(), self.limits, path=cls.__name__)
                     if not await self._fill_more():
                         raise
                     continue
                 raise
-            except RecursionError as exc:
-                raise DecodeError(
-                    "Maximum nesting depth exceeded (recursion limit reached)",
-                    path=cls.__name__,
-                    reason="Maximum nesting depth exceeded",
-                ) from exc
-            consumed = reader.bytes_consumed()
             check_input_size(consumed, self.limits, path=cls.__name__)
-            if consumed <= 0:
-                raise DecodeError("No progress reading stream", path=cls.__name__)
-            del self.buffer[:consumed]
+            ensure_progress(consumed, cls.__name__)
+            self._start += consumed
+            self._reclaim()
             return instance
 
 
@@ -300,6 +379,11 @@ class IncrementalParser[ModelT: "BinaryModel"]:
         self.bit_order = bit_order
         self.limits = limits if limits is not None else Limits()
         self.buffer = bytearray()
+        # Offset into the buffer of the first unconsumed byte (see
+        # AsyncRecordReader): consuming a record advances _start
+        # instead of memmoving the buffer, and decoding runs over a
+        # memoryview of the unconsumed bytes, not a copy.
+        self._start = 0
         self.closed = False
         self._greedy = has_greedy_bytes(cls)
         # Parser-level context: every record this parser produces is
@@ -307,74 +391,31 @@ class IncrementalParser[ModelT: "BinaryModel"]:
         # the caller's dict cannot mutate a running parser.
         self.context: dict[str, Any] = dict(context) if context is not None else {}
 
-    def feed(self, data: bytes | bytearray | memoryview) -> list[ModelT]:
-        """Feed a chunk; return the records completed by it."""
-        if self.closed:
-            raise DecodeError(
-                "Parser is closed", path=self.cls.__name__, reason="Parser closed"
-            )
-        self.buffer.extend(bytes(data))
-        check_buffered_input(len(self.buffer), self.limits)
-        if self._greedy:
-            # The buffer is one greedy record: it is already bounded
-            # by max_model_size, not only by max_buffered_input.
-            check_input_size(len(self.buffer), self.limits, path=self.cls.__name__)
-            # A greedy record only ends at EOF.
-            return []
-        records: list[ModelT] = []
-        while self.buffer:
-            reader = Reader(
-                bytes(self.buffer),
-                bit_order=self.bit_order,
-                limits=self.limits,
-            )
-            try:
-                instance = decode_into(
-                    self.cls,
-                    reader,
-                    self.byte_order,
-                    self.cls.__name__,
-                    context=self.context,
-                )
-            except DecodeError as exc:
-                if exc.is_incomplete:
-                    if (
-                        exc.claimed is not None
-                        and exc.claimed > self.limits.max_field_length
-                    ):
-                        raise
-                    break
-                raise
-            except RecursionError as exc:
-                raise DecodeError(
-                    "Maximum nesting depth exceeded (recursion limit reached)",
-                    path=self.cls.__name__,
-                    reason="Maximum nesting depth exceeded",
-                ) from exc
-            consumed = reader.bytes_consumed()
-            check_input_size(consumed, self.limits, path=self.cls.__name__)
-            if consumed <= 0:
-                raise DecodeError("No progress reading stream", path=self.cls.__name__)
-            del self.buffer[:consumed]
-            records.append(instance)
-        if self.buffer:
-            # What is left is the prefix of one incomplete record:
-            # a record larger than max_model_size fails now, even
-            # though the buffer is under max_buffered_input.
-            check_input_size(len(self.buffer), self.limits, path=self.cls.__name__)
-        return records
+    def _remaining(self) -> int:
+        """Unconsumed bytes in the buffer."""
+        return len(self.buffer) - self._start
 
-    def close(self) -> ModelT | None:
-        """Signal end of input; return the final record, if any.
+    def _reclaim(self) -> None:
+        """Drop the consumed prefix once it is worth doing.
 
-        Raises DecodeError if the buffered bytes are a truncated
-        record.
+        Called only when no decode is in flight (no live
+        memoryview over the buffer).
         """
-        self.closed = True
-        if not self.buffer:
-            return None
+        if self._start == len(self.buffer):
+            self.buffer.clear()
+            self._start = 0
+        elif self._start > 65536:
+            del self.buffer[: self._start]
+            self._start = 0
+
+    def _decode(self) -> tuple[ModelT, int]:
+        """Decode one record from the unconsumed buffer.
+
+        The decode runs over a ``memoryview`` of the buffer -- no
+        copy -- and the view is released when this returns.
+        """
         reader = Reader(
-            bytes(self.buffer),
+            memoryview(self.buffer)[self._start :],
             bit_order=self.bit_order,
             limits=self.limits,
         )
@@ -392,20 +433,70 @@ class IncrementalParser[ModelT: "BinaryModel"]:
                 path=self.cls.__name__,
                 reason="Maximum nesting depth exceeded",
             ) from exc
-        consumed = reader.bytes_consumed()
+        return instance, reader.bytes_consumed()
+
+    def feed(self, data: bytes | bytearray | memoryview) -> list[ModelT]:
+        """Feed a chunk; return the records completed by it."""
+        if self.closed:
+            raise DecodeError(
+                "Parser is closed", path=self.cls.__name__, reason="Parser closed"
+            )
+        self.buffer.extend(bytes(data))
+        check_buffered_input(self._remaining(), self.limits)
+        if self._greedy:
+            # The buffer is one greedy record: it is already bounded
+            # by max_model_size, not only by max_buffered_input.
+            check_input_size(self._remaining(), self.limits, path=self.cls.__name__)
+            # A greedy record only ends at EOF.
+            return []
+        records: list[ModelT] = []
+        while self._remaining():
+            try:
+                instance, consumed = self._decode()
+            except DecodeError as exc:
+                if exc.is_incomplete:
+                    if (
+                        exc.claimed is not None
+                        and exc.claimed > self.limits.max_field_length
+                    ):
+                        raise
+                    break
+                raise
+            check_input_size(consumed, self.limits, path=self.cls.__name__)
+            ensure_progress(consumed, self.cls.__name__)
+            self._start += consumed
+            records.append(instance)
+        self._reclaim()
+        if self._remaining():
+            # What is left is the prefix of one incomplete record:
+            # a record larger than max_model_size fails now, even
+            # though the buffer is under max_buffered_input.
+            check_input_size(self._remaining(), self.limits, path=self.cls.__name__)
+        return records
+
+    def close(self) -> ModelT | None:
+        """Signal end of input; return the final record, if any.
+
+        Raises DecodeError if the buffered bytes are a truncated
+        record.
+        """
+        self.closed = True
+        if not self._remaining():
+            return None
+        instance, consumed = self._decode()
         check_input_size(consumed, self.limits, path=self.cls.__name__)
-        if consumed <= 0:
-            raise DecodeError("No progress reading stream", path=self.cls.__name__)
-        if consumed < len(self.buffer):
+        ensure_progress(consumed, self.cls.__name__)
+        if consumed < self._remaining():
             raise DecodeError(
                 "Unexpected trailing data",
                 path=self.cls.__name__,
                 offset=consumed,
                 expected=0,
-                available=len(self.buffer) - consumed,
+                available=self._remaining() - consumed,
                 reason="Unexpected trailing data",
             )
         self.buffer.clear()
+        self._start = 0
         return instance
 
 
@@ -413,5 +504,6 @@ __all__ = [
     "AsyncRecordReader",
     "IncrementalParser",
     "StreamReader",
+    "ensure_progress",
     "has_greedy_bytes",
 ]

@@ -21,7 +21,12 @@ from ._internal.sizes import (
     derived_length,
 )
 from ._internal.spec import FieldSpec
-from ._internal.stream import AsyncRecordReader, IncrementalParser, StreamReader
+from ._internal.stream import (
+    AsyncRecordReader,
+    IncrementalParser,
+    StreamReader,
+    ensure_progress,
+)
 from ._internal.validate import validate_model
 from .context import merge_context
 from .errors import DecodeError, EncodeError, SchemaError, ValidationError
@@ -496,6 +501,14 @@ class BinaryModel:
         context: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
+        """Read one record from a stream.
+
+        A zero-size record raises ``DecodeError`` ("No progress"):
+        in a streaming context a record that consumes no bytes can
+        never advance the stream, so the safe single-call API for
+        a zero-size model is :meth:`decode_partial`, which returns
+        ``consumed == 0`` legitimately.
+        """
         reader = StreamReader(
             stream,
             bit_order=cls._binal_bit_order,
@@ -525,6 +538,7 @@ class BinaryModel:
         # consumed. A greedy record drains the stream, so its size
         # is checked in StreamReader.read_to_end as it drains.
         check_input_size(reader.bytes_consumed(), cls._binal_limits, path=cls.__name__)
+        ensure_progress(reader.bytes_consumed(), cls.__name__)
         return instance
 
     def write(
@@ -534,7 +548,27 @@ class BinaryModel:
         context: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        stream.write(self.encode(context=merge_context(context, kwargs)))
+        """Write this instance to a stream, then flush it.
+
+        A short write is retried until the whole record is out:
+        the loop keeps writing the unwritten tail while
+        ``stream.write`` reports a positive count. A stream whose
+        ``write`` returns ``None`` is assumed to have taken the
+        whole buffer (the ``io`` contract for such streams); a
+        ``write`` that returns 0 without writing raises
+        ``OSError`` instead of spinning. The record is encoded
+        fully before any byte is written, so an encoding failure
+        writes nothing.
+        """
+        payload = self.encode(context=merge_context(context, kwargs))
+        view = memoryview(payload)
+        while view:
+            written = cast("int | None", stream.write(view))
+            if written is None:
+                break
+            if written == 0:
+                raise OSError("stream.write returned 0 without writing data")
+            view = view[written:]
         flush = getattr(stream, "flush", None)
         if callable(flush):
             flush()
@@ -566,8 +600,7 @@ class BinaryModel:
                 ) from exc
             consumed = reader.bytes_consumed()
             check_input_size(consumed, cls._binal_limits, path=cls.__name__)
-            if consumed <= 0:
-                raise DecodeError("No progress reading stream", path=cls.__name__)
+            ensure_progress(consumed, cls.__name__)
             reader.compact()
             yield instance
 
@@ -579,6 +612,12 @@ class BinaryModel:
         context: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
+        """Read one record from an async reader.
+
+        If the read is cancelled (``asyncio.CancelledError``), the
+        underlying ``AsyncRecordReader`` keeps its buffer and stays
+        usable -- a later read resumes from the buffered bytes.
+        """
         record_reader = AsyncRecordReader(
             reader,
             bit_order=cls._binal_bit_order,
@@ -602,6 +641,14 @@ class BinaryModel:
         context: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
+        """Write this instance to an async writer, then drain it.
+
+        Cancellation is not atomic: if the ``await drain()`` is
+        cancelled, the record may already be partly on the wire,
+        and there is no way to take it back. The record is encoded
+        fully before any byte is written, so an encoding failure
+        writes nothing.
+        """
         writer.write(self.encode(context=merge_context(context, kwargs)))
         drain = getattr(writer, "drain", None)
         if callable(drain):
