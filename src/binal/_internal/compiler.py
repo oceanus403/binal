@@ -462,6 +462,22 @@ def _finish(
                 f"Field '{name}': ByteOrder only applies to int, float, "
                 f"enum, and nested-model fields, not {kind_name(btype)}"
             )
+    # A dangling Sized/Array marker -- one that no framing or count
+    # mechanism consumes -- is a schema error, not a silent no-op.
+    if markers.array is not None and not isinstance(
+        unwrap(btype), (ListType, CodecType)
+    ):
+        raise SchemaError(
+            f"Field '{name}': Array only applies to list fields, not "
+            f"{kind_name(btype)} fields"
+        )
+    if markers.sized is not None and not isinstance(
+        unwrap(btype), (BytesType, StrType, ModelType, CodecType)
+    ):
+        raise SchemaError(
+            f"Field '{name}': Sized only applies to bytes, str, or "
+            f"nested-model fields, not {kind_name(btype)} fields"
+        )
     if wrap_constraints and markers.constraints:
         return ConstrainedType(btype, tuple(markers.constraints))
     return btype
@@ -574,6 +590,20 @@ def compile_binary_type(
             default_frame=own_frame if own_frame is not None else default_frame,
             default_repr=own_repr if own_repr else default_repr,
         )
+        # A codec field's own framing/count markers only mean
+        # something when the storage can carry them.
+        if markers.array is not None:
+            raise SchemaError(
+                f"Field '{name}': Array only applies to list fields; a "
+                "codec field's storage list needs its own Array metadata"
+            )
+        if markers.sized is not None and not isinstance(
+            unwrap(storage), (BytesType, StrType, ModelType)
+        ):
+            raise SchemaError(
+                f"Field '{name}': Sized only applies to bytes, str, or "
+                "nested-model fields, not codec storage of this type"
+            )
         return _finish(CodecType(codec, storage), markers, name, wrap_constraints)
 
     # Unions are handled by _compile_one (TaggedUnion/Optional); an
@@ -1056,6 +1086,21 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
     _validate_markers(markers, name)
     _validate_framing(markers, base, name)
 
+    # A dangling Sized/Array marker on a derived role field (padding,
+    # checksum, length/count, offset) is a schema error: those fields
+    # have no wire value for a size or count mechanism to govern.
+    if (
+        markers.padding is not None
+        or markers.checksum is not None
+        or markers.length_of is not None
+        or markers.count_of is not None
+        or markers.offset is not None
+    ) and (markers.sized is not None or markers.array is not None):
+        raise SchemaError(
+            f"Field '{name}': Sized/Array only apply to bytes, str, "
+            "nested-model, and list fields, not derived fields"
+        )
+
     # Derived role fields: their wire type is the integer they are
     # written as (padding is zero bytes of its length). They take no
     # constructor argument.
@@ -1170,6 +1215,11 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
                 f"Field '{name}': union field needs TaggedUnion metadata, "
                 'e.g. Annotated[A | B, TaggedUnion(discriminator="kind", '
                 "variants={...})]"
+            )
+        if markers.sized is not None or markers.array is not None:
+            raise SchemaError(
+                f"Field '{name}': Sized/Array only apply to bytes, str, "
+                "nested-model, and list fields, not union fields"
             )
         return _make_spec(
             name,
