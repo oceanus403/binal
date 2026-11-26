@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-26
+
+### Changed
+
+- Minimum supported Python is now 3.12 (3.12–3.15 tested); Python 3.11 is no longer supported.
+- `Codec` now uses PEP 695 type parameters (`class Codec[PyT, StorageT]`); the module-level `PyT` and `StorageT` names are removed.
+- `ChecksumAlgorithm` is now a PEP 695 type alias (`type ChecksumAlgorithm = Callable[[bytes], int]`).
+- The compiler internals are split into focused modules (`spec` for the field spec data model, `sizes` for fixed-size and layout computation); the public API is unchanged by this split.
+- Error message formatting is shared across `ValidationError`, `EncodeError`, and `DecodeError`; messages are unchanged.
+
+### Removed
+
+- `Magic` is removed; use `Const` for constant fields of any type, including bytes (`Const(b"BINA")` behaves exactly like the old `Magic(b"BINA")`).
+- `PyT` and `StorageT` top-level exports, superseded by the PEP 695 type parameters on `Codec`.
+
 ## [0.2.0] - 2026-11-25
 
 ### Added

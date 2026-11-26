@@ -1,11 +1,11 @@
 [project]
 name = "binal"
-version = "0.2.0"
+version = "0.3.0"
 description = "Declarative, type-safe binary modeling for Python."
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Oceanus", email = "295322314+oceanus403@users.noreply.github.com" }]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = []
 
 [project.urls]
@@ -26,7 +26,7 @@ testpaths = ["tests"]
 target-version = "py311"
 
 [tool.pyright]
-pythonVersion = "3.11"
+pythonVersion = "3.12"
 typeCheckingMode = "strict"
 # Pyright covers the library source only. Tests exercise runtime behavior
 # and are intentionally excluded from strict checking.

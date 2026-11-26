@@ -11,7 +11,7 @@ decoding, validation, and layout from the same declaration.
 
 <p>
 <a href="https://pypi.org/project/binal/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/binal"></a>
-<a href="pyproject.toml"><img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-blue"></a>
+<a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-blue"></a>
 <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
@@ -44,7 +44,7 @@ decoding, validation, and layout from the same declaration.
 
 ## Installation
 
-binal supports Python 3.11 and newer, with zero runtime dependencies.
+binal supports Python 3.12 and newer, with zero runtime dependencies.
 
 Add it to a uv project:
 

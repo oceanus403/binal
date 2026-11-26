@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Sync dependencies
         run: uv sync --locked
       - name: Check tag matches package version
@@ -58,7 +58,7 @@ jobs:
         run: uv run python scripts/verify_dist.py "$TAG_VERSION"
       - name: Install wheel in an isolated environment and smoke test
         run: |
-          uv venv /tmp/wheel-venv --python 3.11
+          uv venv /tmp/wheel-venv --python 3.12
           uv pip install --python /tmp/wheel-venv/bin/python "dist/binal-$TAG_VERSION-py3-none-any.whl"
           /tmp/wheel-venv/bin/python scripts/smoke_test_wheel.py "$TAG_VERSION"
       - name: Upload verified distributions
