@@ -108,3 +108,35 @@ def test_offset_decode_partial_reports_consumed():
     inst, consumed = Gap.decode_partial(crafted)
     assert inst.data == b"AB"
     assert consumed == 10
+
+
+class Back(BinaryModel):
+    head: Annotated[bytes, Exact(4)]
+    off: Annotated[UInt16, Offset("data")]
+    data: Annotated[bytes, Exact(4)]
+    tail: UInt8
+
+
+def test_offset_target_pointing_backwards():
+    # The target re-reads bytes the sequential reader already passed
+    # (head, at 0); the fields after the target still read from the
+    # sequential position (byte 6), not from start + target size.
+    wire = b"ABCD" + (0).to_bytes(2, "big") + b"\xee"
+    m = Back.decode(wire)
+    assert m.head == b"ABCD"
+    assert m.data == b"ABCD"
+    assert m.tail == 0xEE
+    # Encoding lays the target out sequentially (at 6), so the
+    # re-encoded bytes differ from the backward-pointing wire -- but
+    # decoding the re-encoded form gives the same values.
+    assert Back.decode(Back(head=b"ABCD", data=b"ABCD", tail=0xEE).encode()) == m
+
+
+def test_offset_target_overlapping_sequential_position():
+    # Target at 1 overlaps the already-read head (bytes 1-5); the
+    # reader restores to the furthest consumed byte (5), and the
+    # field after the target reads from the sequential position (6).
+    wire = b"ABCD" + (1).to_bytes(2, "big") + b"\xee"
+    m = Back.decode(wire)
+    assert m.data == b"BCD\x00"
+    assert m.tail == 0xEE

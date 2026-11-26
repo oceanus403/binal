@@ -988,8 +988,9 @@ def _decode_into_inner[ModelT: "BinaryModel"](
         # then the reader position is restored to the furthest of the
         # sequential position and the target's end, so the model's
         # consumed bytes cover both the sequential layout and data
-        # placed ahead of it (overlap reads restore to the sequential
-        # position, since that is further).
+        # placed ahead of it. A backward target (data already passed)
+        # restores to the sequential position, since that is further;
+        # the target's size is not added to the sequential position.
         offset_spec = offset_by_target.get(spec.name)
         if offset_spec is not None:
             assert offset_spec.offset is not None
@@ -1015,9 +1016,7 @@ def _decode_into_inner[ModelT: "BinaryModel"](
                 reader.seek(target_pos, field_path)
                 value = decode_value(spec.btype, reader, byte_order, field_path, scope)
                 target_size = reader.bytes_consumed() - target_pos
-                reader.seek(
-                    max(start + target_size, target_pos + target_size), field_path
-                )
+                reader.seek(max(start, target_pos + target_size), field_path)
             except Exception:
                 reader.restore(checkpoint)
                 raise

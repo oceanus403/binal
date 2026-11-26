@@ -248,6 +248,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   positioned wherever the failure happened; the position is now
   restored to where it was before the seek, on failure as on
   success.
+- An `Offset` target pointing backwards -- to bytes the sequential
+  reader already passed -- was unreadable: after the target the
+  decoder restored to `start + target size`, overshooting the
+  input (e.g. offset 10 in a 7-byte input). It now restores to
+  `max(sequential position, target end)`, so backward and
+  overlapping targets decode and the fields after them read from
+  the sequential position.
 - Best-effort `ValidationError` offsets after bit fields were
   wrong: a byte field after a bit field was reported a byte
   early, and a sub-byte integer (e.g. a 12-bit `int`) was treated

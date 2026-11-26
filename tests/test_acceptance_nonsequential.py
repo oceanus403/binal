@@ -7,17 +7,9 @@ bytes, then the data section. Decoding seeks to ``data_off`` for the
 data and restores the position, so the section's location is
 directory-driven rather than implied by the layout. The same offset
 also drives ``read_at`` access to the data section on its own.
-
-Limitation found while writing this fixture (recorded, not worked
-around): an ``Offset`` target that points *backwards* -- to bytes
-the sequential reader already passed -- is not supported by the
-library's end-position accounting. After an offset target the reader
-advances to ``max(sequential_end, target_end)``; for a backward
-target that overshoots the input (``decoder.py``, offset-target
-seek). The supported shape is the one used here and in
-``test_offset.py``: the target sits at or ahead of the sequential
-position, possibly past a gap. A backward-pointing directory entry
-is a real format shape the library cannot read today.
+Backward-pointing offset targets (re-reading bytes the sequential
+reader already passed) are supported too: the reader restores to
+the sequential position, not to start + target size.
 
 Evaluation: 3 models, ~20 lines. The manual equivalent is explicit
 ``seek`` calls plus a hand-rolled directory parse (~20 lines), and
