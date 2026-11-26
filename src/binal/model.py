@@ -26,6 +26,7 @@ from .errors import DecodeError, EncodeError, SchemaError, ValidationError
 from .layout import ModelLayout
 from .limits import Limits
 from .schema import FieldInfo, Schema
+from .types import IntegerCodec
 
 
 class AsyncReader(typing.Protocol):
@@ -103,6 +104,11 @@ class BinaryModel:
     _binal_bit_order: str = "msb"
     _binal_limits: Limits = Limits()
     _binal_specs_cache: list[FieldSpec] | None = None
+    # BitModel storage (set only by BitModel.__init_subclass__):
+    # the storage width in bits, and the storage codec's own byte
+    # order when it declares one. None on every other model.
+    _binal_bit_storage_bits: int | None = None
+    _binal_bit_storage_order: str | None = None
 
     def __init_subclass__(
         cls,
@@ -506,11 +512,86 @@ def _type_name(spec: FieldSpec) -> str:
     return kind_name(spec.btype)
 
 
+def _resolve_bit_storage(storage: Any) -> IntegerCodec:
+    """Resolve a ``BitModel`` storage declaration to its integer codec.
+
+    ``storage`` is an integer type (``UInt16``, ``UInt64``, or an
+    ``Annotated`` int type carrying an ``IntegerCodec``); the codec's
+    ``byte_order``, when given, is the storage byte order. The width
+    must be a whole number of bytes -- a storage is written and read
+    as whole bytes.
+    """
+    codec: IntegerCodec | None = None
+    if isinstance(storage, IntegerCodec):
+        codec = storage
+    else:
+        from ._internal.compiler import split_annotated
+
+        _base, meta = split_annotated(storage)
+        for m in meta:
+            if isinstance(m, IntegerCodec):
+                codec = m
+                break
+    if codec is None:
+        raise SchemaError(
+            f"BitModel storage must be an integer type (e.g. UInt16), got {storage!r}"
+        )
+    if codec.bits < 1 or codec.bits % 8 != 0:
+        raise SchemaError(
+            "BitModel storage width must be a whole number of bytes, "
+            f"got {codec.bits} bits"
+        )
+    if codec.byte_order is not None and codec.byte_order not in ("big", "little"):
+        raise SchemaError(
+            f"BitModel storage byte_order must be 'big' or 'little', "
+            f"got {codec.byte_order!r}"
+        )
+    return codec
+
+
 class BitModel(BinaryModel):
     """Base class for bit-level models.
 
     Fields use ``Annotated[int, Bits(n)]`` or ``Annotated[bool, Bits(1)]``.
+
+    ``storage`` declares the model's storage width: a bit model *is*
+    its storage, so the sum of its fields' bit widths must equal the
+    storage width -- ``storage=UInt16`` with 20 bits of fields is a
+    ``SchemaError`` at class definition. A model without ``storage``
+    keeps the open-ended packing: its fields pack contiguously and
+    the encoding is padded to a whole number of bytes. Trailing
+    padding bits are never implicit: if the fields sum to fewer bits
+    than the storage, name the padding explicitly -- e.g. a
+    ``Const(0)`` bit field, which writes zero on encode and verifies
+    zero on decode.
+
+    Multi-byte storage layout: the fields pack into one integer of
+    the storage width (the first field most significant for
+    ``bit_order="msb"``, least significant for ``"lsb"``) and that
+    integer is serialized with the storage byte order. For a
+    little-endian ``UInt16`` storage the two bytes are swapped
+    relative to the msb-first packing, and the bits within each
+    resulting byte stay msb-first. A storage model is byte-aligned
+    wherever it appears: nested in a parent it starts at the next
+    byte boundary and ends at one.
     """
+
+    def __init_subclass__(
+        cls,
+        *,
+        storage: Any = None,
+        byte_order: str = "big",
+        bit_order: str = "msb",
+        limits: Limits | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if storage is not None:
+            codec = _resolve_bit_storage(storage)
+            cls._binal_bit_storage_bits = codec.bits
+            cls._binal_bit_storage_order = codec.byte_order
+        super().__init_subclass__(
+            byte_order=byte_order, bit_order=bit_order, limits=limits, **kwargs
+        )
 
 
 __all__ = ["AsyncReader", "AsyncWriter", "BinaryModel", "BitModel"]

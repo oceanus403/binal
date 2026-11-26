@@ -609,9 +609,53 @@ def decode_into[ModelT: "BinaryModel"](
         )
     reader.depth += 1
     try:
+        if getattr(cls, "_binal_bit_storage_bits", None) is not None:
+            return _decode_storage_model(cls, reader, byte_order, path)
         return _decode_into_inner(cls, reader, byte_order, path)
     finally:
         reader.depth -= 1
+
+
+def _decode_storage_model[ModelT: "BinaryModel"](
+    cls: type[ModelT],
+    reader: Reader,
+    byte_order: str,
+    path: str = "",
+) -> ModelT:
+    """Decode a ``BitModel`` with storage.
+
+    The mirror of :func:`encoder._encode_storage_model`: the storage
+    bytes are read whole (``read_bytes`` aligns to the next byte
+    boundary first), the storage byte order is undone, and the fields
+    are decoded from a sub-reader carrying the model's bit order.
+    Validation error offsets inside the model are relative to the
+    start of the storage, since the fields were decoded from the
+    sub-reader.
+    """
+    storage_bits = getattr(cls, "_binal_bit_storage_bits", None)
+    assert storage_bits is not None
+    nbytes = storage_bits // 8
+    raw = reader.read_bytes(nbytes, path)
+    storage_order = getattr(cls, "_binal_bit_storage_order", None) or byte_order
+    bit_order = getattr(cls, "_binal_bit_order", "msb")
+    if (bit_order == "msb") != (storage_order == "big"):
+        raw = raw[::-1]
+    sub = Reader(
+        raw,
+        bit_order=bit_order,
+        limits=reader.limits,
+    )
+    sub.depth = reader.depth
+    instance = _decode_into_inner(cls, sub, byte_order, path)
+    if sub.bytes_consumed() != nbytes:
+        raise DecodeError(
+            f"BitModel {cls.__name__} storage not fully consumed",
+            path=path or cls.__name__,
+            expected=f"{nbytes} bytes",
+            received=sub.bytes_consumed(),
+            reason="BitModel storage not fully consumed",
+        )
+    return instance
 
 
 def _decode_into_inner[ModelT: "BinaryModel"](

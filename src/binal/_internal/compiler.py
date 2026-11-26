@@ -989,7 +989,47 @@ def _compile_fields_inner(cls: Any, hints: dict[str, Any]) -> list[FieldSpec]:
     _validate_dataclass_field_values(cls, specs)
     _validate_dependencies(cls, specs)
     _validate_offsets(cls, specs)
+    _validate_bit_storage(cls, specs)
     return specs
+
+
+def _validate_bit_storage(cls: Any, specs: list[FieldSpec]) -> None:
+    """A ``BitModel`` with storage must be exactly its storage width.
+
+    The sum of the fields' bit widths must equal the storage width;
+    every field must have a known fixed bit width, be unconditional,
+    and carry no ``Align`` (an alignment gap is not bits of the
+    model). Trailing padding is never implicit: it must be an
+    explicitly named field (e.g. a ``Const(0)`` bit field), so a
+    model whose fields sum to fewer bits than its storage is a
+    schema error, not a silently zero-padded one.
+    """
+    storage_bits = cls._binal_bit_storage_bits
+    if storage_bits is None:
+        return
+    total = 0
+    for spec in specs:
+        if spec.when is not None:
+            raise SchemaError(
+                f"Field '{spec.name}': a BitModel with storage cannot have "
+                "conditional fields (the storage width is exact)"
+            )
+        if spec.align is not None:
+            raise SchemaError(
+                f"Field '{spec.name}': a BitModel with storage cannot use Align"
+            )
+        size_bits = fixed_bits(spec.btype)
+        if size_bits is None:
+            raise SchemaError(
+                f"Field '{spec.name}': a BitModel with storage needs every "
+                "field to have a fixed bit width"
+            )
+        total += size_bits
+    if total != storage_bits:
+        raise SchemaError(
+            f"BitModel {cls.__name__}: bit fields total {total} bits, "
+            f"but storage is {storage_bits} bits; the widths must be equal"
+        )
 
 
 def _spec_fixed_size(btype: BinaryType) -> int | None:

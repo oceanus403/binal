@@ -12,7 +12,7 @@ old field/element/storage tables were three copies of the same dispatch.
 
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..errors import EncodeError, ValidationError
 from ..types import IntegerCodec
@@ -53,6 +53,9 @@ from .ranges import (
 from .sizes import derived_length
 from .spec import FieldSpec
 from .validate import validate_model
+
+if TYPE_CHECKING:
+    from ..model import BinaryModel
 
 
 def _pad_bytes(pad: bytes, n: int) -> bytes:
@@ -468,11 +471,75 @@ def encode_into(
                 phase="encode",
                 offset=writer.tell(),
             )
+        cls = cast("type[BinaryModel]", type(instance))
+        if getattr(cls, "_binal_bit_storage_bits", None) is not None:
+            return _encode_storage_model(
+                instance, writer, byte_order, path, offsets, bit_offsets
+            )
         return _encode_into_inner(
             instance, writer, byte_order, path, offsets, bit_offsets
         )
     finally:
         writer.depth -= 1
+
+
+def _encode_storage_model(
+    instance: Any,
+    writer: Writer,
+    byte_order: str,
+    path: str = "",
+    offsets: dict[str, tuple[int, int]] | None = None,
+    bit_offsets: dict[str, tuple[int, int]] | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Encode a ``BitModel`` with storage.
+
+    The fields pack with the model's bit order into a temporary
+    writer -- one integer of the storage width -- and the storage
+    bytes are then written to the parent writer. The storage byte
+    order is the storage codec's own order, else the model's
+    effective byte order: when the bit order's natural byte order
+    disagrees with the storage byte order, the bytes are reversed
+    (msb-first packing is big-endian by nature, lsb-first packing
+    little-endian). A storage model is byte-aligned on entry (the
+    write flushes any pending parent bits) and on exit (its storage
+    is whole bytes). Field offsets are shifted from the temporary
+    writer to the parent writer's position.
+    """
+    cls = cast("type[BinaryModel]", type(instance))
+    storage_bits = getattr(cls, "_binal_bit_storage_bits", None)
+    assert storage_bits is not None
+    bit_order = getattr(cls, "_binal_bit_order", "msb")
+    sub = Writer(bit_order=bit_order, limits=writer.limits)
+    sub.depth = writer.depth
+    sub_offsets: dict[str, tuple[int, int]] = {}
+    sub_bit_offsets: dict[str, tuple[int, int]] = {}
+    _encode_into_inner(instance, sub, byte_order, path, sub_offsets, sub_bit_offsets)
+    raw = sub.bytes()
+    if len(raw) * 8 != storage_bits:
+        raise EncodeError(
+            f"BitModel {cls.__name__} packed to {len(raw) * 8} bits, "
+            f"but storage is {storage_bits} bits",
+            path=path or cls.__name__,
+        )
+    storage_order = getattr(cls, "_binal_bit_storage_order", None) or byte_order
+    if (bit_order == "msb") != (storage_order == "big"):
+        raw = raw[::-1]
+    writer.flush_bits()
+    base = len(writer.data)
+    writer.write_bytes(raw)
+    result: dict[str, tuple[int, int]] = {
+        name: (s + base, e + base) for name, (s, e) in sub_offsets.items()
+    }
+    if offsets is not None:
+        offsets.update(result)
+    if bit_offsets is not None:
+        bit_offsets.update(
+            {
+                name: (s + base * 8, e + base * 8)
+                for name, (s, e) in sub_bit_offsets.items()
+            }
+        )
+    return offsets if offsets is not None else result
 
 
 def _encode_into_inner(
