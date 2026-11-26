@@ -134,19 +134,6 @@ class When:
         return f"When({self.field!r}, equals={self.equals!r})"
 
 
-def same_when(a: When | None, b: When | None) -> bool:
-    """True if two When conditions are the same condition.
-
-    Field-reference conditions match by (field, equals); predicate
-    conditions match only by identity (the same callable object).
-    """
-    if a is None or b is None:
-        return False
-    if a.predicate is not None or b.predicate is not None:
-        return a.predicate is not None and a.predicate is b.predicate
-    return a.field == b.field and a.equals == b.equals
-
-
 class LengthOf:
     """Derived length field: its value is the length of another field."""
 

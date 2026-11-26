@@ -56,7 +56,7 @@ def _range_error(spec: FieldSpec, value: Any, path: str, lo: int, hi: int) -> No
     )
 
 
-def checkint_range(spec: FieldSpec, value: Any, path: str) -> None:
+def check_int_range(spec: FieldSpec, value: Any, path: str) -> None:
     if spec.int_spec is None:
         return
     lo, hi = int_range(spec)
@@ -212,7 +212,7 @@ def _encode_storage(
         if storage_spec.int_spec is not None:
             if type(value) is not int:
                 raise _wrong_type(path, "an integer", value)
-            checkint_range(storage_spec, value, path)
+            check_int_range(storage_spec, value, path)
             writer.write_int(
                 value,
                 storage_spec.int_spec.bits,
@@ -276,7 +276,7 @@ def _encode_element(
     if elem_spec.kind == "enum" and elem_spec.enum_type is not None:
         raw = _enum_raw(elem_spec, value, path)
         underlying = elem_spec.int_spec or IntegerCodec(bits=8, signed=False)
-        checkint_range(elem_spec, raw, path)
+        check_int_range(elem_spec, raw, path)
         writer.write_int(
             raw,
             underlying.bits,
@@ -298,7 +298,7 @@ def _encode_element(
     if elem_spec.int_spec is not None:
         if type(value) is not int:
             raise _wrong_type(path, "an integer", value)
-        checkint_range(elem_spec, value, path)
+        check_int_range(elem_spec, value, path)
         writer.write_int(
             value,
             elem_spec.int_spec.bits,
@@ -507,7 +507,7 @@ def _encode_into_inner(
             # never mutated by encoding.
             values[spec.name] = derived
             if spec.int_spec is not None:
-                checkint_range(spec, derived, field_path)
+                check_int_range(spec, derived, field_path)
                 writer.write_int(
                     derived,
                     spec.int_spec.bits,
@@ -554,7 +554,7 @@ def _encode_into_inner(
             value = target_start - own_start
         else:
             value = target_start
-        checkint_range(spec, value, spec.name)
+        check_int_range(spec, value, spec.name)
         order = effective_byte_order(spec, byte_order)
         data[pos : pos + size] = int(value).to_bytes(
             size, cast(Literal["big", "little"], order), signed=False
@@ -670,7 +670,7 @@ def _encode_field(
     if spec.kind == "int" and spec.int_spec is not None:
         if type(value) is not int:
             raise _wrong_type(path, "an integer", value)
-        checkint_range(spec, value, path)
+        check_int_range(spec, value, path)
         writer.write_int(
             value,
             spec.int_spec.bits,
@@ -842,7 +842,7 @@ def _encode_field(
     if spec.kind == "enum" and spec.enum_type is not None:
         raw = _enum_raw(spec, value, path)
         underlying = spec.int_spec or IntegerCodec(bits=8, signed=False)
-        checkint_range(spec, raw, path)
+        check_int_range(spec, raw, path)
         writer.write_int(
             raw,
             underlying.bits,

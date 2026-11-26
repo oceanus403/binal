@@ -37,7 +37,6 @@ from ..fields import (
     TaggedUnion,
     Terminated,
     When,
-    same_when,
 )
 from ..types import BoolCodec, FloatCodec, IntegerCodec, VarIntCodec
 from .sizes import field_fixed_bits
@@ -905,6 +904,19 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
     raise SchemaError(f"Field '{name}': unsupported type {ann!r}")
 
 
+def _same_when(a: When | None, b: When | None) -> bool:
+    """True if two When conditions are the same condition.
+
+    Field-reference conditions match by (field, equals); predicate
+    conditions match only by identity (the same callable object).
+    """
+    if a is None or b is None:
+        return False
+    if a.predicate is not None or b.predicate is not None:
+        return a.predicate is not None and a.predicate is b.predicate
+    return a.field == b.field and a.equals == b.equals
+
+
 def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     specs_by_name = {s.name: s for s in specs}
     order = {s.name: i for i, s in enumerate(specs)}
@@ -1041,7 +1053,7 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                     f"checksum field '{ref}'"
                 )
             if target.when is not None:
-                same_condition = same_when(spec.when, target.when)
+                same_condition = _same_when(spec.when, target.when)
                 if not same_condition:
                     raise SchemaError(
                         f"Field '{spec.name}': Checksum cannot cover "
@@ -1068,7 +1080,7 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
                 continue
             target = specs_by_name[ref]
             if target.when is not None:
-                same_condition = same_when(spec.when, target.when)
+                same_condition = _same_when(spec.when, target.when)
                 if not same_condition and i != len(specs) - 1:
                     raise SchemaError(
                         f"Field '{spec.name}': size depends on conditional "
