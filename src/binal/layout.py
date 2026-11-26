@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from ._internal.buffer import Writer
-from ._internal.compiler import FieldSpec
+from ._internal.spec import FieldSpec
 
 if TYPE_CHECKING:
     from .model import BinaryModel

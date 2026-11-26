@@ -13,7 +13,8 @@ from typing import Any, Literal, cast
 from ..errors import BinalError, EncodeError, ValidationError
 from ..types import IntegerCodec
 from .buffer import Writer
-from .compiler import FieldSpec, effective_byte_order, prefix_spec
+from .compiler import effective_byte_order, prefix_spec
+from .spec import FieldSpec
 
 
 def check_constraints(spec: FieldSpec, value: Any, path: str) -> None:

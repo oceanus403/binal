@@ -9,12 +9,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Self, cast
 
 from ._internal.buffer import Reader, Writer
-from ._internal.compiler import (
-    FieldSpec,
-    compile_fields,
-    compute_field_layout,
-    compute_fixed_size,
-)
+from ._internal.compiler import compile_fields
 from ._internal.decoder import decode_into, run_model_validators
 from ._internal.encoder import (
     check_bit_range,
@@ -25,6 +20,8 @@ from ._internal.encoder import (
     encode_into,
     int_range,
 )
+from ._internal.sizes import compute_field_layout, compute_fixed_size
+from ._internal.spec import FieldSpec
 from ._internal.stream import AsyncRecordReader, IncrementalParser, StreamReader
 from .errors import DecodeError, EncodeError, SchemaError, ValidationError
 from .layout import ModelLayout

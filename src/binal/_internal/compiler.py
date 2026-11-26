@@ -11,7 +11,6 @@ from __future__ import annotations
 import enum
 import sys
 import typing
-from dataclasses import dataclass, field
 from types import UnionType
 from typing import Annotated, Any, cast, get_args, get_origin
 
@@ -41,60 +40,8 @@ from ..fields import (
     same_when,
 )
 from ..types import BoolCodec, FloatCodec, IntegerCodec, VarIntCodec
-
-_MISSING = object()
-
-
-@dataclass
-class FieldSpec:
-    name: str
-    annotation: Any = None
-    origin: Any = None
-    metadata: tuple[Any, ...] = ()
-    default: Any = _MISSING
-    has_default: bool = False
-    # Kind: int, float, bool, bytes, str, list, model, bitmodel, enum,
-    # union, codec, varint
-    kind: str = ""
-    int_spec: IntegerCodec | None = None
-    float_spec: FloatCodec | None = None
-    varint_spec: VarIntCodec | None = None
-    element: Any = None  # annotation of list element
-    element_spec: FieldSpec | None = None
-    nested: Any = None  # nested model class
-    enum_type: Any = None
-    union_types: tuple[Any, ...] = ()
-    codec: Any = None  # Codec instance or class
-    codec_storage_spec: FieldSpec | None = None
-    prefixed: Prefixed | None = None
-    fixed: Fixed | None = None
-    null_terminated: NullTerminated | None = None
-    array: Array | None = None
-    bits: Bits | None = None
-    enum_field: EnumField | None = None
-    when: When | None = None
-    length_of: LengthOf | None = None
-    count_of: CountOf | None = None
-    sized: Sized | None = None
-    const: Const | None = None
-    offset: Offset | None = None
-    terminated: Terminated | None = None
-    greedy: Greedy | None = None
-    # Field-level byte order ("big"/"little"), or None to use the
-    # model's byte order. Normalized at compile time from a ByteOrder
-    # marker or an IntegerCodec(byte_order=...) override.
-    byte_order: str | None = None
-    padding: Padding | None = None
-    checksum: Checksum | None = None
-    align: Align | None = None
-    tagged_union: TaggedUnion | None = None
-    constraints: list[Any] = field(default_factory=list[Any])
-    fixed_size: int | None = None
-    is_derived: bool = False
-
-    @property
-    def is_init_field(self) -> bool:
-        return not self.is_derived
+from .sizes import field_fixed_bits
+from .spec import MISSING, FieldSpec
 
 
 def _flatten_metadata(metadata: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -836,7 +783,7 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
             inner.constraints = spec.constraints + inner.constraints
             inner.default = spec.default
             inner.has_default = spec.has_default
-            if inner.default is _MISSING and not inner.has_default:
+            if inner.default is MISSING and not inner.has_default:
                 inner.has_default = True
                 inner.default = None
             return inner
@@ -875,7 +822,7 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
                     "count_prefix; pick one"
                 )
             if isinstance(spec.array.count, int):
-                elem_bits = _field_fixed_bits(spec.element_spec)
+                elem_bits = field_fixed_bits(spec.element_spec)
                 if elem_bits is not None and elem_bits % 8 == 0:
                     spec.fixed_size = spec.array.count * (elem_bits // 8)
         return spec
@@ -1154,120 +1101,8 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
             )
 
 
-def _field_fixed_bits(spec: FieldSpec) -> int | None:
-    """Fixed size of a field in bits, or None if it is dynamic."""
-    if spec.kind == "bit":
-        return spec.bits.width if spec.bits else 1
-    if spec.kind == "int" and spec.int_spec is not None:
-        return spec.int_spec.bits
-    if spec.kind == "varint":
-        return None
-    if spec.kind == "float" and spec.float_spec is not None:
-        return spec.float_spec.bits
-    if spec.kind == "bool":
-        return 8
-    if spec.kind in ("bytes", "str"):
-        if spec.fixed is not None:
-            return spec.fixed.length * 8
-        return None
-    if spec.kind == "list":
-        if spec.array is not None and isinstance(spec.array.count, int):
-            if spec.element_spec is None:
-                return None
-            elem_bits = _field_fixed_bits(spec.element_spec)
-            if elem_bits is None:
-                return None
-            return spec.array.count * elem_bits
-        return None
-    if spec.kind == "model" and spec.nested is not None:
-        nested_size = spec.nested.fixed_size()
-        return None if nested_size is None else nested_size * 8
-    if spec.kind == "enum" and spec.int_spec is not None:
-        return spec.int_spec.bits
-    if spec.kind == "codec" and spec.codec_storage_spec is not None:
-        return _field_fixed_bits(spec.codec_storage_spec)
-    if spec.kind == "padding" and spec.padding is not None:
-        return spec.padding.length * 8
-    if spec.fixed_size is not None:
-        return spec.fixed_size * 8
-    return None
-
-
-def _round_up(value: int, multiple: int) -> int:
-    return ((value + multiple - 1) // multiple) * multiple
-
-
-def compute_fixed_size(specs: list[FieldSpec]) -> int | None:
-    """Total fixed size in bytes, or None if any field is dynamic.
-
-    Simulates the writer: bit fields accumulate, byte-aligned fields
-    flush pending bits, and Align rounds the position up.
-    """
-    pos_bits = 0
-    for spec in specs:
-        if spec.when is not None:
-            return None
-        if spec.align is not None:
-            pos_bits = _round_up(pos_bits, 8)
-            pos_bits = _round_up(pos_bits, spec.align.alignment * 8)
-        size_bits = _field_fixed_bits(spec)
-        if size_bits is None:
-            return None
-        if spec.kind != "bit":
-            pos_bits = _round_up(pos_bits, 8)
-        pos_bits += size_bits
-    return (pos_bits + 7) // 8
-
-
-def compute_field_layout(
-    specs: list[FieldSpec],
-) -> list[tuple[int | None, int | None]]:
-    """Byte offset and byte size per field, or None where not statically known.
-
-    Bit fields report the byte offset of their first bit and a size of
-    None (they share bytes with their neighbours). Once a field is
-    dynamic or conditional, every later offset is unknown.
-    """
-    layout: list[tuple[int | None, int | None]] = []
-    pos_bits = 0
-    dynamic = False
-    for spec in specs:
-        if dynamic or spec.when is not None:
-            layout.append((None, _field_size_bytes(spec)))
-            dynamic = True
-            continue
-        if spec.align is not None:
-            pos_bits = _round_up(pos_bits, 8)
-            pos_bits = _round_up(pos_bits, spec.align.alignment * 8)
-        if spec.kind == "bit":
-            offset = pos_bits // 8
-        else:
-            offset = (pos_bits + 7) // 8
-        layout.append((offset, _field_size_bytes(spec)))
-        size_bits = _field_fixed_bits(spec)
-        if size_bits is None:
-            dynamic = True
-            continue
-        if spec.kind != "bit":
-            pos_bits = _round_up(pos_bits, 8)
-        pos_bits += size_bits
-    return layout
-
-
-def _field_size_bytes(spec: FieldSpec) -> int | None:
-    """Fixed size of a field in whole bytes, or None if not byte-sized."""
-    if spec.kind == "bit":
-        return None
-    bits = _field_fixed_bits(spec)
-    if bits is None or bits % 8 != 0:
-        return None
-    return bits // 8
-
-
 __all__ = [
-    "FieldSpec",
     "compile_fields",
-    "compute_field_layout",
-    "compute_fixed_size",
+    "effective_byte_order",
     "prefix_spec",
 ]

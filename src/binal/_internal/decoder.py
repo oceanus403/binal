@@ -7,8 +7,9 @@ from typing import Any
 from ..errors import BinalError, DecodeError, ValidationError
 from ..types import IntegerCodec
 from .buffer import Reader
-from .compiler import FieldSpec, effective_byte_order, prefix_spec
+from .compiler import effective_byte_order, prefix_spec
 from .encoder import check_constraints, derived_length
+from .spec import FieldSpec
 
 
 def _read_prefix(reader: Reader, prefix_type: Any, byte_order: str, path: str) -> int:
