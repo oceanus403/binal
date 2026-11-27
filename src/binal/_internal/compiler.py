@@ -564,6 +564,7 @@ def compile_binary_type(
     default_frame: Frame | None = None,
     default_repr: tuple[Any, ...] = (),
     wrap_constraints: bool = True,
+    extra_metadata: tuple[Any, ...] = (),
 ) -> BinaryType:
     """Compile one binary type: a field, an element, or a codec storage.
 
@@ -581,6 +582,7 @@ def compile_binary_type(
     ``FieldSpec`` instead.
     """
     base, metadata = split_annotated(ann)
+    metadata = metadata + extra_metadata
     markers = _collect_markers(metadata)
     _validate_framing(markers, base, name)
 
@@ -1396,8 +1398,11 @@ def _compile_context_field(
     )
 
 
-def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
+def _compile_one(
+    cls: Any, name: str, ann: Any, extra_metadata: tuple[Any, ...] = ()
+) -> FieldSpec:
     base, metadata = split_annotated(ann)
+    metadata = metadata + extra_metadata
     markers = _collect_markers(metadata)
 
     # Class-level default. A ``dataclasses.field(...)`` value is a
@@ -1560,10 +1565,7 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
                     ),
                 )
             )
-            inner_ann: Any = (
-                Annotated[non_none[0], *framing] if framing else non_none[0]
-            )
-            inner = _compile_one(cls, name, inner_ann)
+            inner = _compile_one(cls, name, non_none[0], extra_metadata=framing)
             # Preserve outer markers.
             merged_default = default
             merged_has_default = has_default
@@ -1615,7 +1617,12 @@ def _compile_one(cls: Any, name: str, ann: Any) -> FieldSpec:
                 len(const_value.encode("utf-8")), encoding="utf-8", exact=True
             )
     btype = compile_binary_type(
-        ann, name, role="field", default_frame=default_frame, wrap_constraints=False
+        ann,
+        name,
+        role="field",
+        default_frame=default_frame,
+        wrap_constraints=False,
+        extra_metadata=extra_metadata,
     )
     is_derived = False
     if markers.const is not None:
@@ -1825,19 +1832,19 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
         if not spec.checksum.fields:
             raise SchemaError(f"Field '{spec.name}': Checksum needs at least one field")
         for ref in spec.checksum.fields:
-            target = specs_by_name[ref]
-            if target.checksum is not None:
+            target_spec = specs_by_name[ref]
+            if target_spec.checksum is not None:
                 raise SchemaError(
                     f"Field '{spec.name}': Checksum cannot cover another "
                     f"checksum field '{ref}'"
                 )
-            if target.is_context:
+            if target_spec.is_context:
                 raise SchemaError(
                     f"Field '{spec.name}': Checksum cannot cover context "
                     f"field '{ref}' (it takes no bytes)"
                 )
-            if target.when is not None:
-                same_condition = _same_when(spec.when, target.when)
+            if target_spec.when is not None:
+                same_condition = _same_when(spec.when, target_spec.when)
                 if not same_condition:
                     raise SchemaError(
                         f"Field '{spec.name}': Checksum cannot cover "
@@ -1854,9 +1861,9 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     # data, not the following fields' bytes).
     for i, spec in enumerate(specs):
         for ref in size_references(spec.btype):
-            target = specs_by_name[ref]
-            if target.when is not None:
-                same_condition = _same_when(spec.when, target.when)
+            target_spec = specs_by_name[ref]
+            if target_spec.when is not None:
+                same_condition = _same_when(spec.when, target_spec.when)
                 if not same_condition and i != len(specs) - 1:
                     raise SchemaError(
                         f"Field '{spec.name}': size depends on conditional "

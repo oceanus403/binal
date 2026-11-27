@@ -1,15 +1,73 @@
 [project]
 name = "binal"
 version = "0.4.0"
-description = "Declarative, type-safe binary modeling for Python."
+description = "Declarative binary modeling for Python. Define a format once. Get encoding, decoding, validation, and layout from the same declaration."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Oceanus", email = "295322314+oceanus403@users.noreply.github.com" }]
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 dependencies = []
+keywords = [
+    "binary",
+    "binary-format",
+    "bit-level",
+    "bitfield",
+    "checksum",
+    "codec",
+    "crc",
+    "data-format",
+    "decode",
+    "decoding",
+    "deserialization",
+    "encode",
+    "encoding",
+    "endian",
+    "file-format",
+    "marshalling",
+    "packet",
+    "parser",
+    "protocol",
+    "schema",
+    "serialization",
+    "sleb128",
+    "struct",
+    "uleb128",
+    "unmarshalling",
+    "validation",
+    "varint",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Telecommunications Industry",
+    "Natural Language :: English",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: OS Independent",
+    "Operating System :: POSIX",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Communications",
+    "Topic :: Software Development",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Archiving",
+    "Topic :: Utilities",
+]
 
 [project.urls]
+Homepage = "https://oceanus403.github.io/binal/"
+Documentation = "https://oceanus403.github.io/binal/"
 Repository = "https://github.com/oceanus403/binal"
+Issues = "https://github.com/oceanus403/binal/issues"
+Changelog = "https://github.com/oceanus403/binal/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
@@ -23,10 +81,10 @@ module-root = "src"
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py313"
 
 [tool.pyright]
-pythonVersion = "3.12"
+pythonVersion = "3.13"
 typeCheckingMode = "strict"
 # Pyright covers the library source only. Tests exercise runtime behavior
 # and are intentionally excluded from strict checking.
@@ -35,8 +93,11 @@ include = ["src/binal"]
 [dependency-groups]
 dev = [
     "hypothesis>=6.170.17",
+    "mypy>=1.18.2",
+    "pyrefly>=0.44.1",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
+    "ty>=0.0.1a1",
 ]

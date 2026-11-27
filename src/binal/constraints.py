@@ -95,7 +95,7 @@ class Custom:
         return self.description
 
     def check(self, value: Any) -> bool:
-        return bool(self.validator(value))
+        return self.validator(value)
 
 
 __all__ = ["Custom", "MaxLength", "MinLength", "Pattern", "Range"]

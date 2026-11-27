@@ -2,7 +2,7 @@
 
 <h1>binal</h1>
 
-<p><strong>Declarative, type-safe binary modeling for Python</strong></p>
+<p><strong>Declarative binary modeling for Python</strong></p>
 
 <p>
 Define a binary format once, as a Python class, and get encoding,<br>
@@ -11,19 +11,19 @@ decoding, validation, and layout from the same declaration.
 
 <p>
 <a href="https://pypi.org/project/binal/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/binal"></a>
-<a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-blue"></a>
+<a href="pyproject.toml"><img alt="Python 3.13+" src="https://img.shields.io/badge/python-3.13%2B-blue"></a>
 <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
 <p>
 <a href="https://oceanus403.github.io/binal/"><b>Documentation</b></a>
-&nbsp;&middot;&nbsp;
+·
 <a href="#capabilities"><b>Capabilities</b></a>
-&nbsp;&middot;&nbsp;
+·
 <a href="#installation"><b>Installation</b></a>
-&nbsp;&middot;&nbsp;
+·
 <a href="#usage"><b>Usage</b></a>
-&nbsp;&middot;&nbsp;
+·
 <a href="https://oceanus403.github.io/binal/docs/contributing"><b>Contributing</b></a>
 </p>
 
@@ -35,16 +35,16 @@ decoding, validation, and layout from the same declaration.
 
 | Area | What it covers |
 |:--|:--|
-| [Binary types](docs/content/docs/binary-types/integers.mdx) | Integers (including custom widths), floats, booleans, bytes, strings, and bit fields; ULEB128, SLEB128, ZigZag32, ZigZag64 |
+| [Binary types](docs/content/docs/binary-types/integers.mdx) | Integers (including custom widths), floats, booleans, bytes, strings, and bit fields, ULEB128, SLEB128, ZigZag32, ZigZag64 |
 | [Modeling](docs/content/docs/modeling/collections.mdx) | Nested models, collections, enums, tagged unions, conditional and dependent fields, derived lengths, counts, and checksums (CRC32, CRC16, Adler32) |
-| [I/O](docs/content/docs/io.mdx) | File, buffer, stream, and asynchronous I/O; incremental parsing and partial decoding |
+| [I/O](docs/content/docs/io.mdx) | File, buffer, stream, and asynchronous I/O, incremental parsing and partial decoding |
 | [Validation](docs/content/docs/validation.mdx) | Field constraints, cross-field validation, and structured errors with field paths and byte offsets |
 | [Introspection](docs/content/docs/advanced/schema.mdx) | Static schema and runtime layout with field offsets and sizes |
 | [Low-level I/O](docs/content/docs/api/io.mdx) | `BinaryReader` and `BinaryWriter` for ad-hoc formats and custom codecs |
 
 ## Installation
 
-binal supports Python 3.12 and newer, with zero runtime dependencies.
+binal supports Python 3.13 and newer, with zero runtime dependencies.
 
 Add it to a uv project:
 

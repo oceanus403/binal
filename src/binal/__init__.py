@@ -1,4 +1,4 @@
-"""Binal: declarative, type-safe binary modeling for Python."""
+"""Binal: declarative binary modeling for Python."""
 
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ except PackageNotFoundError:  # source checkout without installed metadata
     __version__ = "0.0.0+unknown"
 
 # `from __future__ import annotations` binds the name `annotations` in this
-# module's namespace; remove it so it does not leak into the public API.
+# module's namespace, remove it so it does not leak into the public API.
 del annotations
 
 __all__ = [

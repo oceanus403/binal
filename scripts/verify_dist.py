@@ -57,8 +57,8 @@ def main(version: str) -> None:
             f"wheel METADATA Version is {fields.get('Version')!r}, expected {version!r}"
         )
     requires_python = fields.get("Requires-Python", "")
-    if "3.12" not in requires_python:
-        fail(f"wheel METADATA Requires-Python is {requires_python!r}, expected >=3.12")
+    if "3.13" not in requires_python:
+        fail(f"wheel METADATA Requires-Python is {requires_python!r}, expected >=3.13")
     # Metadata 2.4 expresses the license as License-Expression (PEP 639);
     # older metadata uses License. Accept either spelling.
     license_value = fields.get("License") or fields.get("License-Expression")

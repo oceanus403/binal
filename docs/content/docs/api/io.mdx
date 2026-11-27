@@ -43,7 +43,7 @@ final = parser.close()  # the last record, or None
 
 ## `BinaryReader` / `BinaryWriter`
 
-The low-level primitives `BinaryModel` is built on, for code that needs to read or write a binary format without declaring a model: custom codecs, ad-hoc parsers, and formats whose shape is only known at runtime. For declarative, type-safe modeling, use `BinaryModel` instead.
+The low-level primitives `BinaryModel` is built on, for code that needs to read or write a binary format without declaring a model: custom codecs, ad-hoc parsers, and formats whose shape is only known at runtime. For declarative modeling, use `BinaryModel` instead.
 
 `BinaryReader(data)` reads from bytes, bytearray, or memoryview. `read_int(bits, signed, byte_order)`, `read_float(bits, byte_order)`, `read_varint(kind, zigzag, bits=None)`, `read_bits(width)`, `read_bytes(n)`, and `read_byte()` consume input and raise `DecodeError` on truncation or an overlong varint. `seek(pos)` moves to an absolute byte position; `remaining()`, `at_eof()`, `bytes_consumed()`, and `bits_consumed()` report position. Limits (`max_field_length`, `max_varint_bytes`, ...) come from `Limits` and are checked before allocation.
 

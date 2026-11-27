@@ -1,6 +1,16 @@
 from typing import Annotated
 
-from binal import BinaryModel, NullTerminated, Padded, Prefixed, UInt16
+import pytest
+
+from binal import (
+    BinaryModel,
+    DecodeError,
+    Limits,
+    NullTerminated,
+    Padded,
+    Prefixed,
+    UInt16,
+)
 
 
 def test_strings():
@@ -20,3 +30,11 @@ def test_fixed_string_padding():
 
     assert Record(name="ab").encode() == b"ab\x00\x00"
     assert Record.decode(b"ab\x00\x00").name == "ab"
+
+
+def test_null_terminated_string_checks_field_length_incrementally():
+    class Record(BinaryModel, limits=Limits(max_field_length=3)):
+        name: Annotated[str, NullTerminated()]
+
+    with pytest.raises(DecodeError):
+        Record.decode(b"abcd\x00")

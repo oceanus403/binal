@@ -8,18 +8,26 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        python-version: ["3.12", "3.13", "3.14", "3.15"]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
       - run: uv run ruff format --check
       - run: uv run ruff check
-      - run: uv run pyright
-      - run: uv run pytest --cov=binal
+      - name: Type check Python 3.13
+        run: |
+          uv run --python 3.13 pyright
+          uv run --python 3.13 mypy src/binal
+          uv run --python 3.13 pyrefly check src/binal
+          uv run --python 3.13 ty check src/binal
+      - name: Test Python 3.13
+        run: uv run --python 3.13 pytest --cov=binal
+      - name: Test Python 3.14
+        run: uv run --python 3.14 pytest --cov=binal
+      - name: Test Python 3.15
+        run: uv run --python 3.15 pytest --cov=binal
       - run: uv build

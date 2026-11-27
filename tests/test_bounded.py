@@ -6,13 +6,16 @@ import pytest
 
 from binal import (
     BinaryModel,
+    EncodeError,
     Exact,
     LengthOf,
+    Limits,
     Prefixed,
     Sized,
     UInt8,
     UInt16,
 )
+from binal._internal.buffer import Writer
 from binal.errors import DecodeError, ValidationError
 
 
@@ -79,3 +82,10 @@ def test_exact_nested_model_wrong_size_rejected():
 
     with pytest.raises(ValidationError):
         Bad(inner=Inner(x=1, y=2)).encode()
+
+
+def test_writer_output_size_limit_checked_before_append():
+    writer = Writer(limits=Limits(max_model_size=3))
+    with pytest.raises(EncodeError):
+        writer.write_bytes(b"abcd")
+    assert len(writer.data) == 0

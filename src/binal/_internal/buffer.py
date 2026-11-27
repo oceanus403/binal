@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import builtins
 import struct
 from typing import Literal, cast
 
 from ..errors import DecodeError
 from ..limits import Limits
+from .limits_check import check_output_size
 
 
 class Writer:
@@ -21,6 +23,17 @@ class Writer:
         self.depth = 0
         self._bits = 0
         self._nbits = 0
+
+    def _check_output_size(self, n: int) -> None:
+        check_output_size(n, self.limits)
+
+    def _append_byte(self, byte: int) -> None:
+        self._check_output_size(len(self.data) + 1)
+        self.data.append(byte)
+
+    def _append_bytes(self, data: builtins.bytes) -> None:
+        self._check_output_size(len(self.data) + len(data))
+        self.data.extend(data)
 
     def tell(self) -> int:
         # A pending partial byte already occupies a byte position on the
@@ -54,18 +67,18 @@ class Writer:
             byte = (self._bits << (8 - self._nbits)) & 0xFF
         else:
             byte = self._bits & 0xFF
-        self.data.append(byte)
+        self._append_byte(byte)
         self._bits = 0
         self._nbits = 0
 
     def align(self, alignment: int) -> None:
         self.flush_bits()
         while len(self.data) % alignment != 0:
-            self.data.append(0)
+            self._append_byte(0)
 
-    def write_bytes(self, value: bytes) -> None:
+    def write_bytes(self, value: builtins.bytes) -> None:
         self.flush_bits()
-        self.data.extend(value)
+        self._append_bytes(value)
 
     def write_bits(self, value: int, width: int) -> None:
         if width == 0:
@@ -77,14 +90,14 @@ class Writer:
             self._nbits += width
             while self._nbits >= 8:
                 shift = self._nbits - 8
-                self.data.append((self._bits >> shift) & 0xFF)
+                self._append_byte((self._bits >> shift) & 0xFF)
                 self._bits &= (1 << shift) - 1 if shift else 0
                 self._nbits -= 8
         else:
             self._bits |= value << self._nbits
             self._nbits += width
             while self._nbits >= 8:
-                self.data.append(self._bits & 0xFF)
+                self._append_byte(self._bits & 0xFF)
                 self._bits >>= 8
                 self._nbits -= 8
 
@@ -95,7 +108,7 @@ class Writer:
             self.flush_bits()
             nbytes = bits // 8
             try:
-                self.data.extend(
+                self._append_bytes(
                     value.to_bytes(
                         nbytes,
                         cast(Literal["big", "little"], byte_order),
@@ -116,7 +129,7 @@ class Writer:
             raise ValueError(f"float width must be 16, 32, or 64 bits, got {bits}")
         prefix = ">" if byte_order == "big" else "<"
         try:
-            self.data.extend(struct.pack(f"{prefix}{fmt_char}", value))
+            self._append_bytes(struct.pack(f"{prefix}{fmt_char}", value))
         except (struct.error, OverflowError) as exc:
             raise ValueError(f"float {value} does not fit in {bits} bits") from exc
 
@@ -150,7 +163,7 @@ class Writer:
                 written += 1
                 if written > max_bytes:
                     raise ValueError("varint exceeds maximum encoded length")
-                self.data.append(byte)
+                self._append_byte(byte)
             return
         # ULEB128 (unsigned, also used for zigzag-encoded values).
         if value < 0:
@@ -163,9 +176,9 @@ class Writer:
             if written > max_bytes:
                 raise ValueError("varint exceeds maximum encoded length")
             if v:
-                self.data.append(byte | 0x80)
+                self._append_byte(byte | 0x80)
             else:
-                self.data.append(byte)
+                self._append_byte(byte)
                 break
 
     def _varint_cap(self, zigzag: bool, bits: int | None) -> int:
@@ -174,7 +187,7 @@ class Writer:
             return (bits + 1 + 6) // 7
         return self.limits.max_varint_bytes
 
-    def bytes(self) -> bytes:
+    def bytes(self) -> builtins.bytes:
         self.flush_bits()
         return bytes(self.data)
 

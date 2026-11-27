@@ -169,13 +169,14 @@ class StreamReader(Reader):
             chunk = self.stream.read(needed)
             if not chunk:
                 return
-            self._data.extend(chunk)  # type: ignore[union-attr]
+            if isinstance(self._data, bytearray):
+                self._data.extend(chunk)
             check_buffered_input(len(self._data) - self._start, self.limits)
 
     def read_to_end(self, path: str = "") -> bytes:
         """Read all remaining bytes (greedy fields drain to EOF)."""
         self.align_byte()
-        out = bytearray(self._data[self.pos :])  # type: ignore[index]
+        out = bytearray(bytes(self._data[self.pos :]))
         self.pos = len(self._data)
         while True:
             chunk = self.stream.read(8192)
@@ -214,7 +215,8 @@ class StreamReader(Reader):
         self._bit_byte = 0
         self._bit_pos = 0
         if self._start > 65536:
-            del self._data[: self._start]  # type: ignore[index]
+            if isinstance(self._data, bytearray):
+                del self._data[: self._start]
             self.pos = 0
             self._start = 0
 
@@ -308,7 +310,7 @@ class AsyncRecordReader:
         if not chunk:
             self.eof = True
             return False
-        self.buffer.extend(bytes(chunk))
+        self.buffer.extend(chunk)
         check_buffered_input(self._remaining(), self.limits)
         self.chunk_size = min(self.chunk_size * 2, _MAX_CHUNK)
         return True

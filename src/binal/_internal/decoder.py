@@ -365,7 +365,7 @@ def _decode_model_value(
     belongs to the parent field); the framed content uses the nested
     model's orders.
     """
-    order = btype.byte_order or getattr(btype.cls, "_binal_byte_order", "big")
+    order = btype.byte_order or getattr(btype.cls, "_binal_byte_order", "big") or "big"
     # The compiler only builds ModelType for BinaryModel subclasses;
     # the Protocol type exists to keep btype free of the model import.
     cls = cast("type[BinaryModel]", btype.cls)
@@ -535,13 +535,13 @@ def decode_value(
                     phase="decode",
                 )
             )
-            raw = reader.read_bits(width, path)
+            bit_value = reader.read_bits(width, path)
             # bool bit fields decode to bool.
             if t.is_bool:
-                return bool(raw)
-            value = raw
-            if t.signed and raw & (1 << (width - 1)):
-                value = raw - (1 << width)
+                return bool(bit_value)
+            value = bit_value
+            if t.signed and bit_value & (1 << (width - 1)):
+                value = bit_value - (1 << width)
             if t.enum_cls is not None:
                 try:
                     return t.enum_cls(value)
@@ -583,8 +583,8 @@ def decode_value(
                     return raw.rstrip(pad) if strip else raw
                 case SizedFrame(field=field_name):
                     if isinstance(field_name, str):
-                        length = scope.values_dict.get(field_name)
-                        if length is None:
+                        sized_len = scope.values_dict.get(field_name)
+                        if sized_len is None:
                             # The length field was skipped by its When
                             # condition, so there is no size to read: the
                             # field takes the rest of the input (it is the
@@ -618,12 +618,12 @@ def decode_value(
                     _check_field_length(reader, length, path)
                     raw = reader.read_bytes(length, path)
                     return _decode_str(raw, encoding, path)
-                case FixedFrame(length=length, exact=exact, pad=pad, strip=strip):
+                case FixedFrame(length=fixed_length, exact=exact, pad=pad, strip=strip):
                     length = (
-                        length
-                        if isinstance(length, int)
+                        fixed_length
+                        if isinstance(fixed_length, int)
                         else evaluate_int(
-                            length,
+                            fixed_length,
                             scope,
                             path=path,
                             limits=reader.limits,
@@ -676,11 +676,12 @@ def decode_value(
                         if byte == b"\x00":
                             break
                         buf.extend(byte)
+                        _check_field_length(reader, len(buf), path)
                     return _decode_str(bytes(buf), encoding, path)
                 case SizedFrame(field=field_name):
                     if isinstance(field_name, str):
-                        length = scope.values_dict.get(field_name)
-                        if length is None:
+                        sized_len = scope.values_dict.get(field_name)
+                        if sized_len is None:
                             # The length field was skipped by its When
                             # condition: the field takes the rest of the
                             # input.
@@ -707,22 +708,22 @@ def decode_value(
         case ModelType() as t:
             return _decode_model_value(t, reader, byte_order, path, scope)
         case EnumType() as t:
-            raw = reader.read_int(
+            enum_raw = reader.read_int(
                 t.underlying.bits,
                 t.underlying.signed,
                 t.underlying.byte_order or byte_order,
                 path,
             )
             try:
-                return t.enum_cls(raw)
+                return t.enum_cls(enum_raw)
             except ValueError:
                 if t.on_unknown == "keep":
-                    return raw
+                    return enum_raw
                 raise DecodeError(
-                    f"Unknown enum value {raw} for {t.enum_cls.__name__}",
+                    f"Unknown enum value {enum_raw} for {t.enum_cls.__name__}",
                     path=path,
                     expected=f"a value of {t.enum_cls.__name__}",
-                    received=raw,
+                    received=enum_raw,
                     reason="Unknown enum value",
                 ) from None
         case UnionType() as t:

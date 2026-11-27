@@ -7,7 +7,7 @@ ad-hoc parsers, and formats whose shape is only known at runtime.
 
 They are deliberately small: sequential reads and writes of integers,
 floats, varints, bits, and bytes, with the same resource limits a
-model enforces. For declarative, type-safe modeling, use
+model enforces. For declarative modeling, use
 :class:`~binal.BinaryModel` instead.
 
 Random access: :meth:`BinaryReader.open` opens a file the reader
@@ -31,7 +31,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Self, cast
+from typing import IO, TYPE_CHECKING, Any, BinaryIO, Self, cast
 
 from ._internal.buffer import Reader, Writer
 from ._internal.decoder import decode_into
@@ -47,13 +47,28 @@ __all__ = ["BinaryReader", "BinaryWriter"]
 
 
 def _pread_all(fileno: int, n: int, offset: int) -> bytes:
-    """Read exactly ``n`` bytes at ``offset`` (``os.pread`` loop)."""
+    """Read exactly ``n`` bytes at ``offset`` without moving the file position."""
     out = bytearray()
-    while len(out) < n:
-        chunk = os.pread(fileno, n - len(out), offset + len(out))
-        if not chunk:
-            break
-        out.extend(chunk)
+    pread = getattr(os, "pread", None)
+    if pread is not None:
+        while len(out) < n:
+            chunk = pread(fileno, n - len(out), offset + len(out))
+            if not chunk:
+                break
+            out.extend(chunk)
+        return bytes(out)
+    # Portable fallback for platforms without os.pread (e.g. Windows):
+    # lseek + read, restoring the original file position afterwards.
+    saved = os.lseek(fileno, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fileno, offset, os.SEEK_SET)
+        while len(out) < n:
+            chunk = os.read(fileno, n - len(out))
+            if not chunk:
+                break
+            out.extend(chunk)
+    finally:
+        os.lseek(fileno, saved, os.SEEK_SET)
     return bytes(out)
 
 
@@ -63,14 +78,29 @@ def _is_int(value: object) -> bool:
 
 
 def _pwrite_all(fileno: int, data: bytes, offset: int) -> None:
-    """Write all of ``data`` at ``offset`` (``os.pwrite`` loop)."""
+    """Write all of ``data`` at ``offset`` without moving the file position."""
     view = memoryview(data)
-    while view:
-        written = os.pwrite(fileno, view, offset)
-        if written <= 0:
-            raise OSError("short write to file")
-        offset += written
-        view = view[written:]
+    pwrite = getattr(os, "pwrite", None)
+    if pwrite is not None:
+        while view:
+            written = pwrite(fileno, view, offset)
+            if written <= 0:
+                raise OSError("short write to file")
+            offset += written
+            view = view[written:]
+        return
+    # Portable fallback for platforms without os.pwrite (e.g. Windows):
+    # lseek + write, restoring the original file position afterwards.
+    saved = os.lseek(fileno, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fileno, offset, os.SEEK_SET)
+        while view:
+            written = os.write(fileno, view)
+            if written <= 0:
+                raise OSError("short write to file")
+            view = view[written:]
+    finally:
+        os.lseek(fileno, saved, os.SEEK_SET)
 
 
 class BinaryReader(Reader):
@@ -117,7 +147,8 @@ class BinaryReader(Reader):
 
         Returns a reader that owns the file object: it is closed by
         the context manager or by :meth:`close`. The file is not
-        loaded into memory; reads go through ``os.pread``.
+        loaded into memory; reads go through ``os.pread`` when
+        available, with a portable fallback.
         """
         file = open(path, "rb")  # noqa: SIM115 - ownership transfers to the reader
         try:
@@ -495,7 +526,7 @@ class BinaryWriter(Writer):
         bit_order: str = "msb",
         limits: Limits | None = None,
         *,
-        _file: BinaryIO | None = None,
+        _file: IO[bytes] | None = None,
     ) -> None:
         super().__init__(bit_order, limits)
         self._file = _file

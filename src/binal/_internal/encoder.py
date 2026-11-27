@@ -218,7 +218,7 @@ def _encode_model_value(
     """
     if not isinstance(value, btype.cls):
         raise _wrong_type(path, btype.cls.__name__, value)
-    order = btype.byte_order or getattr(btype.cls, "_binal_byte_order", "big")
+    order = btype.byte_order or getattr(btype.cls, "_binal_byte_order", "big") or "big"
     if btype.frame is None:
         # Fast path: the nested model's bit order agrees with the
         # writer's, so no switch is needed -- and no extra stack
@@ -394,9 +394,9 @@ def encode_value(
                     raise _wrong_type(path, "a bool", value)
                 writer.write_bits(1 if value else 0, width)
             elif t.enum_cls is not None:
-                raw = _enum_raw_bit(t, value, path)
-                check_bit_range(resolved, raw, path)
-                writer.write_bits(raw, width)
+                enum_raw = _enum_raw_bit(t, value, path)
+                check_bit_range(resolved, enum_raw, path)
+                writer.write_bits(enum_raw, width)
             else:
                 if type(value) is not int:
                     raise _wrong_type(path, "an integer", value)
@@ -596,10 +596,10 @@ def encode_value(
         case ModelType() as t:
             return _encode_model_value(t, value, writer, byte_order, path, scope)
         case EnumType() as t:
-            raw = _enum_raw(t, value, path)
-            check_int_range(t.underlying, raw, path)
+            enum_raw = _enum_raw(t, value, path)
+            check_int_range(t.underlying, enum_raw, path)
             writer.write_int(
-                raw,
+                enum_raw,
                 t.underlying.bits,
                 t.underlying.signed,
                 t.underlying.byte_order or byte_order,
@@ -929,7 +929,7 @@ def _encode_into_inner(
                 )
         check_int_range(btype, value, spec.name)
         order = btype.byte_order or byte_order
-        data[pos : pos + size] = int(value).to_bytes(
+        data[pos : pos + size] = value.to_bytes(
             size, cast(Literal["big", "little"], order), signed=False
         )
         values[spec.name] = value
@@ -950,7 +950,7 @@ def _encode_into_inner(
         btype = unwrap(spec.btype)
         assert isinstance(btype, IntType)
         order = btype.byte_order or byte_order
-        digest_bytes = int(digest).to_bytes(
+        digest_bytes = digest.to_bytes(
             size, cast(Literal["big", "little"], order), signed=False
         )
         data[pos : pos + size] = digest_bytes

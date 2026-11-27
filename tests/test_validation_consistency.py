@@ -283,25 +283,24 @@ class Blob(BinaryModel):
     data: Annotated[bytes, Exact(2)]
 
 
-def test_hash_consistent_with_eq():
+def test_mutable_models_not_hashable():
     a = Point(v=1, xs=[1, 2])
     b = Point(v=1, xs=[1, 2])
     c = Point(v=2, xs=[1, 2])
     assert a == b
-    assert hash(a) == hash(b)
     assert a != c
-    assert len({a, b}) == 1
-    by_point = {a: "first"}
-    assert by_point[b] == "first"
-    # List fields hash via tuple conversion.
-    a.xs = [3, 4]
-    assert hash(a) != hash(b)
-    assert a not in {b}
-    # Bytearray values hash as their bytes.
+    # Mutable models are not hashable: a key would break if a field changes.
+    with pytest.raises(TypeError):
+        hash(a)
+    with pytest.raises(TypeError):
+        _ = {a, b}
+    with pytest.raises(TypeError):
+        _ = {a: "first"}
+    # Equality stays by value even though hashing is rejected.
     blob = Blob(data=bytearray(b"ab"))
     assert blob == Blob(data=b"ab")
-    assert hash(blob) == hash(Blob(data=b"ab"))
-    assert len({blob, Blob(data=b"ab")}) == 1
+    with pytest.raises(TypeError):
+        hash(blob)
 
 
 def test_dangling_sized_and_array_are_schema_errors():

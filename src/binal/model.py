@@ -50,34 +50,6 @@ class AsyncWriter(typing.Protocol):
     def drain(self) -> Any: ...
 
 
-def _hashable_value(value: Any) -> Any:
-    """A hashable stand-in for a field value, for ``__hash__``.
-
-    Lists and tuples hash as tuples (recursively), bytearrays as
-    bytes, dicts as tuples of their items, sets as frozensets. Any
-    other unhashable value falls back to its repr, so hashing never
-    raises for a value ``__eq__`` can compare.
-    """
-    if isinstance(value, list):
-        return tuple(_hashable_value(item) for item in cast(list[Any], value))
-    if isinstance(value, tuple):
-        return tuple(_hashable_value(item) for item in cast(tuple[Any, ...], value))
-    if isinstance(value, bytearray):
-        return bytes(value)
-    if isinstance(value, dict):
-        return tuple(
-            (key, _hashable_value(item))
-            for key, item in cast(dict[Any, Any], value).items()
-        )
-    if isinstance(value, (set, frozenset)):
-        return frozenset(_hashable_value(item) for item in cast(set[Any], value))
-    try:
-        hash(value)
-    except TypeError:
-        return repr(value)
-    return value
-
-
 @dataclass_transform(
     eq_default=False,
     order_default=False,
@@ -116,6 +88,7 @@ class BinaryModel:
     # order when it declares one. None on every other model.
     _binal_bit_storage_bits: int | None = None
     _binal_bit_storage_order: str | None = None
+    _binal_compiling: bool = False
 
     def __init_subclass__(
         cls,
@@ -232,18 +205,10 @@ class BinaryModel:
                 return False
         return True
 
+    # Mutable models are not hashable: mutating a field would break any
+    # set or dict keyed by the instance. __eq__ remains by value.
     def __hash__(self) -> int:
-        # Consistent with __eq__: the init-field values tuple. Models
-        # stay mutable, so a hash is only stable while the instance
-        # is not mutated -- do not mutate a model while it is a dict
-        # key or a set member.
-        return hash(
-            tuple(
-                _hashable_value(getattr(self, spec.name, None))
-                for spec in self.__class__._binal_specs()
-                if spec.is_init_field
-            )
-        )
+        raise TypeError(f"unhashable type: {type(self).__name__!r}")
 
     def __repr__(self) -> str:
         specs = self.__class__._binal_specs()
