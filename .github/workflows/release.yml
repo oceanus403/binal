@@ -65,7 +65,7 @@ jobs:
           uv pip install --python /tmp/wheel-venv/bin/python "dist/binal-$TAG_VERSION-py3-none-any.whl"
           /tmp/wheel-venv/bin/python scripts/smoke_test_wheel.py "$TAG_VERSION"
       - name: Upload verified distributions
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: |
