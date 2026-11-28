@@ -35,8 +35,10 @@ decoding, validation, and layout from the same declaration.
 
 | Area | What it covers |
 |:--|:--|
-| [Binary types](docs/content/docs/binary-types/integers.mdx) | Integers (including custom widths), floats, booleans, bytes, strings, and bit fields, ULEB128, SLEB128, ZigZag32, ZigZag64 |
-| [Modeling](docs/content/docs/modeling/collections.mdx) | Nested models, collections, enums, tagged unions, conditional and dependent fields, derived lengths, counts, and checksums (CRC32, CRC16, Adler32) |
+| [Binary types](docs/content/docs/binary-types/index.mdx) | Integers of any width up to 128 bits, varints (LEB128, zigzag, VLQ), binary floats from 8-bit to binary128, decimal floats (BID and DPD), fixed point, BCD, bytes, and strings (sized, prefixed, terminated, greedy) |
+| [Semantic types](docs/content/docs/binary-types/semantic.mdx) | UUIDs, IP and MAC addresses, timestamps, dates, times, durations, complex and rational numbers |
+| [Modeling](docs/content/docs/modeling/collections.mdx) | Nested and recursive models, bit fields, lists, tuples, enums and flags, tagged and untagged unions, conditional and dependent fields, derived lengths and counts |
+| [Checksums](docs/content/docs/api/checksums.mdx) | CRC-8, CRC-16, CRC-32, CRC-32C, CRC-64, and Adler-32, verified on decode |
 | [I/O](docs/content/docs/io.mdx) | File, buffer, stream, and asynchronous I/O, incremental parsing and partial decoding |
 | [Validation](docs/content/docs/validation.mdx) | Field constraints, cross-field validation, and structured errors with field paths and byte offsets |
 | [Introspection](docs/content/docs/advanced/schema.mdx) | Static schema and runtime layout with field offsets and sizes |
@@ -96,7 +98,7 @@ print(packet.layout().total_bytes)  # 8
 
 ## Project status
 
-binal 0.2.0 is released. The API may change before 1.0.
+binal 0.5.0 is released. The API may change before 1.0.
 
 ## License
 
