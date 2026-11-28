@@ -12,6 +12,7 @@ revalidate at the start of ``encode_into``).
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 from ..errors import ValidationError
@@ -23,6 +24,17 @@ def int_range(btype: IntType) -> tuple[int, int]:
     if btype.signed:
         return -(1 << (btype.bits - 1)), (1 << (btype.bits - 1)) - 1
     return 0, (1 << btype.bits) - 1
+
+
+def ints_in_range(values: Sequence[Any], lo: int, hi: int) -> bool:
+    """True if every item is an exact ``int`` within ``[lo, hi]``.
+
+    Runs as C-level passes over the items (types, then the extremes),
+    for list fast paths that fall back to per-item checks on False.
+    """
+    return set(map(type, values)) <= {int} and (
+        not values or (lo <= min(values) and max(values) <= hi)
+    )
 
 
 def _range_error(value: Any, path: str, lo: int, hi: int) -> None:
@@ -96,4 +108,5 @@ __all__ = [
     "check_int_range",
     "check_varint_range",
     "int_range",
+    "ints_in_range",
 ]

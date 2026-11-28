@@ -43,10 +43,10 @@ from .btype import (
 from .buffer import Reader
 from .compiler import prefix_spec, resolve_offset_target
 from .context import resolve_context_field
-from .encoder import check_int_range, derived_length
+from .encoder import derived_length
 from .expr import EvalScope, evaluate_int
 from .limits_check import check_collection_size, check_field_length
-from .spec import FieldSpec, config_of, specs_of
+from .spec import FieldSpec, class_info, config_of
 from .text import decode_str, unpad_str
 from .validate import validate_model, validate_value
 
@@ -295,11 +295,16 @@ def _decode_list(
             available=total,
             reason="Collection too large for input",
         )
+    element = btype.element
+    if type(element) is IntType and element.bits % 8 == 0:
+        bulk = reader.read_int_array(
+            count, element.bits, element.signed, element.byte_order or byte_order
+        )
+        if bulk is not None:
+            return bulk
     items: list[Any] = []
     for i in range(count):
-        items.append(
-            decode_value(btype.element, reader, byte_order, f"{path}[{i}]", scope)
-        )
+        items.append(decode_value(element, reader, byte_order, f"{path}[{i}]", scope))
     return items
 
 
@@ -508,9 +513,8 @@ def decode_value(
                     path=path,
                 ) from exc
         case IntType() as t:
-            value = reader.read_int(t.bits, t.signed, t.byte_order or byte_order, path)
-            check_int_range(t, value, path)
-            return value
+            # Always in range: read_int decodes exactly t.bits bits.
+            return reader.read_int(t.bits, t.signed, t.byte_order or byte_order, path)
         case VarIntType() as t:
             return reader.read_varint(t.kind, t.zigzag, bits=t.bits, path=path)
         case FloatType() as t:
@@ -763,8 +767,9 @@ def _decode_into_inner[ModelT: "BinaryModel"](
     context: Mapping[str, Any] | None = None,
     enclosing_scope: EvalScope | None = None,
 ) -> ModelT:
-    specs = specs_of(cls)
-    specs_by_name = {s.name: s for s in specs}
+    info = class_info(cls)
+    specs = info.specs
+    specs_by_name = info.by_name
     values: dict[str, Any] = {}
     scope = EvalScope(values, context if context is not None else {})
     # Context fields are satisfied before any byte is read: from the

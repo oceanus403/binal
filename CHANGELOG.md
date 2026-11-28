@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-11-28
+
+### Changed
+
+- Faster construction, encoding, and decoding: validation compiles one check per field and builds error paths and offsets only when a check fails, decoding no longer re-validates nested models it just decoded, and lists of whole-byte integers are packed and unpacked in one pass. Validation rules, error messages, paths, and offsets are unchanged.
+
 ## [0.5.0] - 2026-11-28
 
 ### Changed

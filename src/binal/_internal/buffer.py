@@ -3,12 +3,25 @@
 from __future__ import annotations
 
 import builtins
+import struct
+from collections.abc import Sequence
 
 from ..errors import DecodeError
 from ..limits import Limits
 from ..types import BitOrderName, ByteOrderName, FloatFormat, VarIntKind
 from .floats import FLOAT_BITS, pack_float, unpack_float
 from .limits_check import check_output_size
+
+_STRUCT_CODES = {8: "b", 16: "h", 32: "i", 64: "q"}
+
+
+def _int_array_format(
+    count: int, bits: int, signed: bool, byte_order: ByteOrderName
+) -> str | None:
+    code = _STRUCT_CODES.get(bits)
+    if code is None:
+        return None
+    return f"{'>' if byte_order == 'big' else '<'}{count}{code if signed else code.upper()}"
 
 
 class Writer:
@@ -125,6 +138,29 @@ class Writer:
                 ) from exc
         else:
             self.write_bits(value, bits)
+
+    def write_int_array(
+        self, values: Sequence[int], bits: int, signed: bool, byte_order: ByteOrderName
+    ) -> bool:
+        """Write whole-byte integers that fit ``bits``, in one append.
+
+        Returns False, having written nothing past the pending-bit
+        flush, when the result would exceed ``max_model_size``, so
+        the caller can write element by element and fail at the
+        exact element.
+        """
+        self.flush_bits()
+        nbytes = bits // 8
+        if len(self.data) + len(values) * nbytes > self.limits.max_model_size:
+            return False
+        fmt = _int_array_format(len(values), bits, signed, byte_order)
+        if fmt is not None:
+            self._append_bytes(struct.pack(fmt, *values))
+        else:
+            self._append_bytes(
+                b"".join(v.to_bytes(nbytes, byte_order, signed=signed) for v in values)
+            )
+        return True
 
     def write_float(
         self, value: float, fmt: FloatFormat, byte_order: ByteOrderName
@@ -390,6 +426,33 @@ class Reader:
         if signed and value & (1 << (bits - 1)):
             value -= 1 << bits
         return value
+
+    def read_int_array(
+        self, count: int, bits: int, signed: bool, byte_order: ByteOrderName
+    ) -> list[int] | None:
+        """Read ``count`` whole-byte integers in one pass.
+
+        Returns None, having read nothing, when the input's total
+        length is unknown (streaming) or too short, so the caller
+        can read element by element and fail at the exact element.
+        """
+        nbytes = bits // 8
+        total = self.remaining_total()
+        if total is None or total < count * nbytes:
+            return None
+        self.align_byte()
+        start = self.pos
+        fmt = _int_array_format(count, bits, signed, byte_order)
+        if fmt is not None:
+            values = list(struct.unpack_from(fmt, self._data, start))
+        else:
+            data = self._data
+            values = [
+                int.from_bytes(data[i : i + nbytes], byte_order, signed=signed)
+                for i in range(start, start + count * nbytes, nbytes)
+            ]
+        self.pos = start + count * nbytes
+        return values
 
     def read_float(
         self, fmt: FloatFormat, byte_order: ByteOrderName, path: str = ""

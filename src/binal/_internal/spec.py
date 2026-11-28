@@ -101,6 +101,44 @@ def is_model(value: object) -> TypeIs[BinaryModel]:
     return hasattr(type(value), "__binal_config__")
 
 
+@dataclass(frozen=True, slots=True)
+class ClassInfo:
+    """Lookups over a model class's compiled specs, built once.
+
+    ``value_names`` are the fields :func:`stored_values` reads.
+    ``bit_packed`` maps a bit order to, per spec, whether the field
+    starts at the current bit position; the encoder fills it on
+    first use of each order.
+    """
+
+    specs: tuple[FieldSpec, ...]
+    by_name: dict[str, FieldSpec]
+    value_names: tuple[str, ...]
+    bit_packed: dict[str, tuple[bool, ...]] = field(
+        default_factory=dict[str, tuple[bool, ...]]
+    )
+
+
+_CLASS_INFO: dict[type[Any], ClassInfo] = {}
+
+
+def class_info(cls: type[BinaryModel]) -> ClassInfo:
+    """The :class:`ClassInfo` of a model class, compiling on first use."""
+    specs = specs_of(cls)
+    info = _CLASS_INFO.get(cls)
+    if info is None or info.specs is not specs:
+        info = _CLASS_INFO[cls] = ClassInfo(
+            specs,
+            {spec.name: spec for spec in specs},
+            tuple(
+                spec.name
+                for spec in specs
+                if spec.checksum is None and spec.offset is None
+            ),
+        )
+    return info
+
+
 def stored_values(instance: BinaryModel) -> dict[str, Any]:
     """The instance's field values, without encoding it.
 
@@ -108,9 +146,7 @@ def stored_values(instance: BinaryModel) -> dict[str, Any]:
     encoding, so they are left out; every other field is read.
     """
     return {
-        spec.name: getattr(instance, spec.name)
-        for spec in specs_of(type(instance))
-        if spec.checksum is None and spec.offset is None
+        name: getattr(instance, name) for name in class_info(type(instance)).value_names
     }
 
 
@@ -154,9 +190,11 @@ class FieldSpec:
 __all__ = [
     "COMPILING",
     "MISSING",
+    "ClassInfo",
     "DerivedField",
     "FieldSpec",
     "ModelConfig",
+    "class_info",
     "config_of",
     "is_compiling",
     "is_model",

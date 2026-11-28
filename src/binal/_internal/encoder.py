@@ -53,9 +53,11 @@ from .ranges import (
     check_float_range,
     check_int_range,
     check_varint_range,
+    int_range,
+    ints_in_range,
 )
 from .sizes import derived_length, starts_bit_packed
-from .spec import FieldSpec, config_of, specs_of, stored_values
+from .spec import FieldSpec, class_info, config_of
 from .text import unpad_str
 from .validate import validate_model, validate_value
 
@@ -90,11 +92,6 @@ def _check_one_constraint(constraint: Any, value: Any, path: str) -> None:
             expected=constraint.describe(),
             received=value,
         )
-
-
-def check_constraints(spec: FieldSpec, value: Any, path: str) -> None:
-    for constraint in spec.constraints:
-        _check_one_constraint(constraint, value, path)
 
 
 def _wrong_type(path: str, expected: str, value: Any) -> ValidationError:
@@ -591,6 +588,18 @@ def encode_value(
                         )
                 case CountGreedy():
                     pass
+            if (
+                type(element) is IntType
+                and element.bits % 8 == 0
+                and ints_in_range(items, *int_range(element))
+                and writer.write_int_array(
+                    items,
+                    element.bits,
+                    element.signed,
+                    element.byte_order or byte_order,
+                )
+            ):
+                return writer.tell_bits()
             for i, item in enumerate(items):
                 if item is None:
                     raise EncodeError(
@@ -792,9 +801,15 @@ def _encode_into_inner(
     bit_offsets: dict[str, tuple[int, int]] | None = None,
     context: Mapping[str, Any] | None = None,
 ) -> dict[str, tuple[int, int]]:
-    specs = specs_of(type(instance))
-    specs_by_name = {s.name: s for s in specs}
-    values = stored_values(instance)
+    info = class_info(type(instance))
+    specs = info.specs
+    specs_by_name = info.by_name
+    values = {name: getattr(instance, name) for name in info.value_names}
+    bit_packed = info.bit_packed.get(writer.bit_order)
+    if bit_packed is None:
+        bit_packed = info.bit_packed[writer.bit_order] = tuple(
+            starts_bit_packed(spec.btype, writer.bit_order) for spec in specs
+        )
     scope = EvalScope(values, context if context is not None else {})
     if offsets is None:
         offsets = {}
@@ -814,7 +829,7 @@ def _encode_into_inner(
                 bit_end if bit_end is not None else writer.tell_bits(),
             )
 
-    for spec in specs:
+    for spec, packed in zip(specs, bit_packed, strict=True):
         field_path = f"{path}.{spec.name}" if path else spec.name
         if spec.is_context:
             # Zero bytes on the wire; the value lives on the
@@ -841,7 +856,7 @@ def _encode_into_inner(
         # fields starts at the next byte, not mid-byte, and a nested
         # model with a different bit order starts after its entry
         # flush. (A bit-packed field starts at the current position.)
-        if not starts_bit_packed(spec.btype, writer.bit_order):
+        if not packed:
             bit_start = (bit_start + 7) // 8 * 8
 
         if spec.padding is not None:
@@ -900,7 +915,8 @@ def _encode_into_inner(
             value = spec.const.value
         if value is None:
             raise EncodeError(f"Field {field_path} is None", path=field_path)
-        check_constraints(spec, value, field_path)
+        # Field constraints were checked by validate_model before any
+        # byte was written (a constant's stored value equals it).
         bit_end = encode_value(spec.btype, value, writer, byte_order, field_path, scope)
         _record(spec.name, start, bit_start, bit_end)
 
