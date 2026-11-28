@@ -98,7 +98,7 @@ print(packet.layout().total_bytes)  # 8
 
 ## Project status
 
-binal 0.5.0 is released. The API may change before 1.0.
+binal 0.5.1 is released. The API may change before 1.0.
 
 ## License
 
