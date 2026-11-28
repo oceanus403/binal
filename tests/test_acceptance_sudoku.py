@@ -28,7 +28,7 @@ the workspace to reuse; the format is the fixture):
       length:   UInt16  # total puzzle record length, including this field
       mask:     Annotated[list[FlagBit], Array(count=81)]  # 81 bits, 1 per cell
       clues:    Annotated[list[Digit], Array(count=lambda v: sum(v["mask"]))]
-      solution: Annotated[bytes | None, When(flags & HAS_SOLUTION), Exact(81)]
+      solution: Annotated[bytes | None, When(flags & HAS_SOLUTION), Sized(81)]
       trace:    Annotated[list[TraceStep] | None,
                            When(flags & HAS_TRACE), Array(count_prefix=UInt16)]
       payload:  Annotated[bytes, Sized(lambda v: <length minus the bytes
@@ -98,6 +98,7 @@ from __future__ import annotations
 import enum
 import inspect
 import time
+from dataclasses import field
 from pathlib import Path
 from typing import Annotated
 
@@ -112,7 +113,6 @@ from binal import (
     Const,
     Context,
     DecodeError,
-    Exact,
     Range,
     Sized,
     UInt8,
@@ -151,7 +151,7 @@ class IndexEntry(BitModel, storage=UInt64, byte_order="little"):
 
 
 class Header(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"SUD1")]
+    magic: Annotated[bytes, Const(b"SUD1")] = field(init=False)
     version: UInt16
     index_count: UInt16
     flags: UInt8
@@ -184,7 +184,7 @@ class Puzzle(BinaryModel, byte_order="little"):
     solution: Annotated[
         bytes | None,
         When(lambda v: v["flags"] & RecordFlags.HAS_SOLUTION),
-        Exact(81),
+        Sized(81),
     ]
     trace: Annotated[
         list[TraceStep] | None,
@@ -345,7 +345,7 @@ def test_puzzle_record_hand_computed_bytes() -> None:
     assert puzzle.length == len(hand) == 131
     # The mask occupies bytes 2..13: 0x92 0x49 0x24 repeating, last byte 0x00.
     assert hand[2:13] == bytes.fromhex("9249249249249249249200")
-    decoded, consumed = Puzzle.decode_partial(hand, 0, flags=puzzle.flags)
+    decoded, consumed = Puzzle.decode_partial(hand, 0, context={"flags": puzzle.flags})
     assert consumed == len(hand)
     assert decoded == puzzle
     # Trailing NULs in the payload survive (exact-length data, SS7).
@@ -404,7 +404,7 @@ def test_three_puzzle_file_round_trip_via_read_at(tmp_path: Path) -> None:
         assert sizes == [len(puzzle.encode()) for puzzle in puzzles]
         for entry, size, want in zip(entries, sizes, puzzles):
             got = reader.read_at(
-                Puzzle, offset=entry.offset, size=size, flags=entry.flags
+                Puzzle, offset=entry.offset, size=size, context={"flags": entry.flags}
             )
             assert got == want
             assert got.payload == want.payload
@@ -413,7 +413,10 @@ def test_three_puzzle_file_round_trip_via_read_at(tmp_path: Path) -> None:
         for entry, size, want in zip(entries, sizes, puzzles):
             assert (
                 reader.read_at(
-                    Puzzle, offset=entry.offset, size=size, flags=entry.flags
+                    Puzzle,
+                    offset=entry.offset,
+                    size=size,
+                    context={"flags": entry.flags},
                 )
                 == want
             )
@@ -428,12 +431,14 @@ def test_read_at_restores_position() -> None:
     assert reader.bytes_consumed() == 7
     first_offset = 9 + 8 * len(puzzles)
     assert (
-        reader.read_at(Puzzle, offset=first_offset, flags=puzzles[0].flags)
+        reader.read_at(Puzzle, offset=first_offset, context={"flags": puzzles[0].flags})
         == puzzles[0]
     )
     assert reader.bytes_consumed() == 7
     with pytest.raises(BinalError):
-        reader.read_at(Puzzle, offset=first_offset, size=1, flags=puzzles[0].flags)
+        reader.read_at(
+            Puzzle, offset=first_offset, size=1, context={"flags": puzzles[0].flags}
+        )
     assert reader.bytes_consumed() == 7
 
 
@@ -445,7 +450,9 @@ def test_read_at_size_none_is_self_delimiting(tmp_path: Path) -> None:
     with BinaryReader.open(path) as reader:
         # The first puzzle starts right after header + index.
         first_offset = 9 + 8 * len(puzzles)
-        got = reader.read_at(Puzzle, offset=first_offset, flags=puzzles[0].flags)
+        got = reader.read_at(
+            Puzzle, offset=first_offset, context={"flags": puzzles[0].flags}
+        )
         assert got == puzzles[0]
 
 
@@ -465,7 +472,10 @@ def test_committed_fixture_vector(tmp_path: Path) -> None:
             size = len(want.encode())
             assert (
                 reader.read_at(
-                    Puzzle, offset=entry.offset, size=size, flags=entry.flags
+                    Puzzle,
+                    offset=entry.offset,
+                    size=size,
+                    context={"flags": entry.flags},
                 )
                 == want
             )
@@ -477,7 +487,7 @@ def test_puzzle_with_no_optional_sections() -> None:
     assert puzzle.clues == []
     raw = puzzle.encode()
     assert puzzle.length == len(raw) == 2 + 11
-    decoded, consumed = Puzzle.decode_partial(raw, 0, flags=RecordFlags(0))
+    decoded, consumed = Puzzle.decode_partial(raw, 0, context={"flags": RecordFlags(0)})
     assert (decoded, consumed) == (puzzle, len(raw))
 
 
@@ -485,11 +495,11 @@ def test_mask_popcount_drives_clue_count() -> None:
     mask = [True] * 5 + [False] * 76
     puzzle = build_puzzle(mask, [9, 8, 7, 6, 5], payload=b"x")
     raw = puzzle.encode()
-    decoded = Puzzle.decode(raw, flags=RecordFlags(0))
+    decoded = Puzzle.decode(raw, context={"flags": RecordFlags(0)})
     assert decoded.clues == [9, 8, 7, 6, 5]
     # A mask claiming more clues than the input holds is truncated input.
     with pytest.raises(BinalError):
-        Puzzle.decode(raw[:-1], flags=RecordFlags(0))
+        Puzzle.decode(raw[:-1], context={"flags": RecordFlags(0)})
 
 
 # -- Malformed input, validation --------------------------------------------
@@ -508,19 +518,19 @@ def test_corrupt_length_raises() -> None:
     # Claim a far larger record than the bytes present.
     raw[0:2] = (0xFFFF).to_bytes(2, "little")
     with pytest.raises(BinalError):
-        Puzzle.decode(bytes(raw), flags=puzzle.flags)
+        Puzzle.decode(bytes(raw), context={"flags": puzzle.flags})
     # Claim a smaller record than the fields need.
     raw = bytearray(puzzle.encode())
     raw[0:2] = (0x0010).to_bytes(2, "little")
     with pytest.raises(BinalError):
-        Puzzle.decode(bytes(raw), flags=puzzle.flags)
+        Puzzle.decode(bytes(raw), context={"flags": puzzle.flags})
 
 
 def test_truncated_record_and_bad_flags() -> None:
     puzzle = _sample_puzzles()[0]
     raw = puzzle.encode()
     with pytest.raises(BinalError):
-        Puzzle.decode(raw[: len(raw) // 2], flags=puzzle.flags)
+        Puzzle.decode(raw[: len(raw) // 2], context={"flags": puzzle.flags})
     # Decoding without the required context flags fails before any byte
     # is read: flags is a required context field.
     with pytest.raises(ValidationError):
@@ -528,17 +538,19 @@ def test_truncated_record_and_bad_flags() -> None:
     # The wrong flags decode a different record shape: without
     # HAS_SOLUTION the solution bytes are read as trace/payload and
     # the record no longer matches.
-    decoded = Puzzle.decode(raw, flags=RecordFlags(0))
+    decoded = Puzzle.decode(raw, context={"flags": RecordFlags(0)})
     assert decoded != puzzle
 
 
 def test_mutated_clue_fails_re_encode() -> None:
     """SS3: mutating a decoded puzzle out of range fails at encode."""
     raw = _sample_puzzles()[0].encode()
-    puzzle = Puzzle.decode(raw, flags=RecordFlags.HAS_SOLUTION | RecordFlags.HAS_TRACE)
+    puzzle = Puzzle.decode(
+        raw, context={"flags": RecordFlags.HAS_SOLUTION | RecordFlags.HAS_TRACE}
+    )
     puzzle.clues[0] = 99
     with pytest.raises(ValidationError):
-        puzzle.encode(flags=RecordFlags.HAS_SOLUTION | RecordFlags.HAS_TRACE)
+        puzzle.encode()
 
 
 def test_truncated_trace_step_rejected() -> None:
@@ -573,7 +585,7 @@ def test_iter_read_is_lazy_corrupt_tail() -> None:
     corrupt[0:2] = (0xFFFF).to_bytes(2, "little")
     records[49] = bytes(corrupt)
     stream = io.BytesIO(b"".join(records))
-    it = Puzzle.iter_read(stream, flags=RecordFlags(0))
+    it = Puzzle.iter_read(stream, context={"flags": RecordFlags(0)})
     assert iter(it) is it
     got = [next(it) for _ in range(49)]
     assert len(got) == 49
@@ -614,7 +626,10 @@ def test_100_puzzle_file_timing(tmp_path: Path) -> None:
             size = (offsets[i + 1] if i + 1 < 100 else len(data)) - offsets[i]
             assert (
                 reader.read_at(
-                    Puzzle, offset=entry.offset, size=size, flags=entry.flags
+                    Puzzle,
+                    offset=entry.offset,
+                    size=size,
+                    context={"flags": entry.flags},
                 )
                 == puzzles[i]
             )

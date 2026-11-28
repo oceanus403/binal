@@ -9,12 +9,10 @@ old field/element/storage tables were three copies of the same dispatch.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-from ..codecs import decode_with_context
-from ..context import resolve_context_field
-from ..errors import BinalError, DecodeError
-from ..types import IntegerCodec
+from ..errors import BinalError, DecodeError, ValidationError
+from ..types import ByteOrderName, Integer
 from .btype import (
     BinaryType,
     BitType,
@@ -35,30 +33,33 @@ from .btype import (
     IntType,
     ListType,
     ModelType,
-    NullTerminatedFrame,
     PrefixedFrame,
-    SizedFrame,
     StrType,
+    TerminatedFrame,
     UnionType,
     VarIntType,
     unwrap,
 )
 from .buffer import Reader
 from .compiler import prefix_spec, resolve_offset_target
+from .context import resolve_context_field
 from .encoder import check_int_range, derived_length
 from .expr import EvalScope, evaluate_int
 from .limits_check import check_collection_size, check_field_length
-from .spec import FieldSpec
+from .spec import FieldSpec, config_of, specs_of
+from .text import decode_str, unpad_str
 from .validate import validate_model, validate_value
 
 if TYPE_CHECKING:
     from ..model import BinaryModel
 
 
-def _read_prefix(reader: Reader, prefix_type: Any, byte_order: str, path: str) -> int:
+def _read_prefix(
+    reader: Reader, prefix_type: Any, byte_order: ByteOrderName, path: str
+) -> int:
     """Read a length/count prefix using its declared integer/varint type."""
     codec = prefix_spec(prefix_type)
-    if isinstance(codec, IntegerCodec):
+    if isinstance(codec, Integer):
         return reader.read_int(
             codec.bits, codec.signed, codec.byte_order or byte_order, path
         )
@@ -67,18 +68,6 @@ def _read_prefix(reader: Reader, prefix_type: Any, byte_order: str, path: str) -
 
 def _check_field_length(reader: Reader, length: int, path: str) -> None:
     check_field_length(length, reader.limits, path=path, offset=reader.pos)
-
-
-def _decode_str(raw: bytes, encoding: str, path: str) -> str:
-    try:
-        return raw.decode(encoding)
-    except (UnicodeDecodeError, LookupError) as exc:
-        raise DecodeError(
-            f"Cannot decode string with {encoding}: {exc}",
-            path=path,
-            received=raw,
-            reason="Invalid string encoding",
-        ) from exc
 
 
 def _min_element_bytes(btype: BinaryType) -> int:
@@ -105,11 +94,11 @@ def _min_element_bytes(btype: BinaryType) -> int:
                     return length if isinstance(length, int) else 0
                 case PrefixedFrame(prefix=prefix):
                     codec = prefix_spec(prefix)
-                    if isinstance(codec, IntegerCodec):
+                    if isinstance(codec, Integer):
                         return codec.bits // 8
                     return 1
-                case NullTerminatedFrame():
-                    return 1
+                case TerminatedFrame(terminator=terminator):
+                    return len(terminator)
                 case _:
                     return 0
         case CodecType(storage=storage):
@@ -155,7 +144,7 @@ def _min_element_bits(btype: BinaryType) -> int | None:
 def _decode_greedy_array(
     btype: ListType,
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str,
     scope: EvalScope,
 ) -> list[Any]:
@@ -197,7 +186,7 @@ def _decode_greedy_array(
 def _decode_terminated_array(
     btype: ListType,
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str,
     scope: EvalScope,
 ) -> list[Any]:
@@ -257,7 +246,7 @@ def _decode_terminated_array(
 def _decode_list(
     btype: ListType,
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str,
     scope: EvalScope,
 ) -> list[Any]:
@@ -280,13 +269,6 @@ def _decode_list(
                 phase="decode",
             )
         case CountRef(field=field_name):
-            count_val = scope.values_dict.get(field_name)
-            if count_val is None:
-                # The count field was skipped by its When condition,
-                # so there is no count to read: the array takes the
-                # rest of the input, element by element (it is the
-                # last field; the compiler enforces that).
-                return _decode_greedy_array(btype, reader, byte_order, path, scope)
             count = evaluate_int(
                 field_name,
                 scope,
@@ -324,7 +306,7 @@ def _decode_list(
 def _decode_nested_model[ModelT: "BinaryModel"](
     cls: type[ModelT],
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str,
     scope: EvalScope,
 ) -> ModelT:
@@ -337,7 +319,7 @@ def _decode_nested_model[ModelT: "BinaryModel"](
     enclosing scope's context is passed down, so the nested model's
     own context fields are satisfied from the same context object.
     """
-    bit_order = getattr(cls, "_binal_bit_order", "msb")
+    bit_order = config_of(cls).bit_order
     previous = reader.bit_order
     reader.set_bit_order(bit_order)
     try:
@@ -351,7 +333,7 @@ def _decode_nested_model[ModelT: "BinaryModel"](
 def _decode_model_value(
     btype: ModelType,
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str,
     scope: EvalScope,
 ) -> Any:
@@ -365,16 +347,14 @@ def _decode_model_value(
     belongs to the parent field); the framed content uses the nested
     model's orders.
     """
-    order = btype.byte_order or getattr(btype.cls, "_binal_byte_order", "big") or "big"
-    # The compiler only builds ModelType for BinaryModel subclasses;
-    # the Protocol type exists to keep btype free of the model import.
-    cls = cast("type[BinaryModel]", btype.cls)
+    order = btype.byte_order or config_of(btype.cls).byte_order
+    cls = btype.cls
     if btype.frame is None:
         # Fast path: the nested model's bit order agrees with the
         # reader's, so no switch is needed -- and no extra stack
         # frame, which matters for deeply nested models (each level
         # already costs several frames against the recursion limit).
-        if getattr(cls, "_binal_bit_order", "msb") == reader.bit_order:
+        if config_of(cls).bit_order == reader.bit_order:
             return decode_into(
                 cls, reader, order, path, context=scope.context, enclosing_scope=scope
             )
@@ -395,52 +375,12 @@ def _decode_model_value(
                     phase="decode",
                 )
             )
-        case SizedFrame(field=field_name):
-            if isinstance(field_name, str):
-                sized_len = scope.values_dict.get(field_name)
-                if sized_len is None:
-                    # The length field was skipped by its When condition.
-                    remaining = reader.remaining()
-                    _check_field_length(reader, remaining, path)
-                    sub = Reader(
-                        reader.read_to_end(path),
-                        bit_order=getattr(cls, "_binal_bit_order", "msb"),
-                        limits=reader.limits,
-                    )
-                    sub.depth = reader.depth
-                    return decode_into(
-                        cls,
-                        sub,
-                        order,
-                        path,
-                        context=scope.context,
-                        enclosing_scope=scope,
-                    )
-                length = evaluate_int(
-                    field_name,
-                    scope,
-                    path=path,
-                    limits=reader.limits,
-                    kind="length",
-                    phase="decode",
-                )
-            else:
-                length = evaluate_int(
-                    field_name,
-                    scope,
-                    path=path,
-                    limits=reader.limits,
-                    kind="length",
-                    phase="decode",
-                )
-        case NullTerminatedFrame():
-            # Unreachable: the compiler rejects NullTerminated on models.
+        case TerminatedFrame():
+            # Unreachable: the compiler rejects terminators on models.
             raise DecodeError(f"Unsupported model frame for {path}", path=path)
     _check_field_length(reader, length, path)
     raw = reader.read_bytes(length, path)
-    sub_reader = Reader(
-        raw, bit_order=getattr(cls, "_binal_bit_order", "msb"), limits=reader.limits
-    )
+    sub_reader = Reader(raw, bit_order=config_of(cls).bit_order, limits=reader.limits)
     sub_reader.depth = reader.depth
     inst = decode_into(
         cls, sub_reader, order, path, context=scope.context, enclosing_scope=scope
@@ -456,10 +396,75 @@ def _decode_model_value(
     return inst
 
 
+def _read_terminated(reader: Reader, frame: TerminatedFrame, path: str) -> bytes:
+    """Read up to and past the first aligned terminator; return the value.
+
+    Reading is unit by unit, so a terminator byte inside a multi-byte
+    code unit never ends the value.
+    """
+    buf = bytearray()
+    terminator = frame.terminator
+    while not buf.endswith(terminator):
+        buf.extend(reader.read_bytes(frame.unit, path))
+        _check_field_length(reader, len(buf), path)
+    return bytes(buf[: len(buf) - len(terminator)])
+
+
+def _decode_variant(
+    variant: type[BinaryModel], reader: Reader, path: str, scope: EvalScope
+) -> BinaryModel:
+    """Decode one union member with its own class-level orders.
+
+    Fast path when the bit order agrees, to keep deeply nested unions
+    within the recursion limit.
+    """
+    variant_order = config_of(variant).byte_order
+    if config_of(variant).bit_order == reader.bit_order:
+        return decode_into(
+            variant,
+            reader,
+            variant_order,
+            path,
+            context=scope.context,
+            enclosing_scope=scope,
+        )
+    return _decode_nested_model(variant, reader, variant_order, path, scope)
+
+
+def _decode_untagged(
+    btype: UnionType, reader: Reader, path: str, scope: EvalScope
+) -> BinaryModel:
+    """Decode the first union member, in declaration order, that decodes.
+
+    A failed attempt rewinds the reader. On a stream whose total length
+    is unknown, running out of input is not a failed attempt: more data
+    may complete the member, so the error propagates instead.
+    """
+    failures: list[str] = []
+    for variant in btype.models:
+        checkpoint = reader.checkpoint()
+        try:
+            return _decode_variant(variant, reader, path, scope)
+        except (DecodeError, ValidationError) as exc:
+            if (
+                isinstance(exc, DecodeError)
+                and exc.is_incomplete
+                and reader.remaining_total() is None
+            ):
+                raise
+            reader.restore(checkpoint)
+            failures.append(f"{variant.__name__}: {exc}")
+    raise DecodeError(
+        f"No union member decodes at {path}: " + "; ".join(failures),
+        path=path,
+        reason="No union member decodes",
+    )
+
+
 def decode_value(
     btype: BinaryType,
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str,
     scope: EvalScope,
 ) -> Any:
@@ -493,9 +498,8 @@ def decode_value(
                 offset=storage_start,
                 context=scope.context,
             )
-            codec_obj = codec if not isinstance(codec, type) else codec()
             try:
-                return decode_with_context(codec_obj, storage_value, scope.context)
+                return codec.decode(storage_value, scope)
             except BinalError:
                 raise
             except Exception as exc:
@@ -510,7 +514,7 @@ def decode_value(
         case VarIntType() as t:
             return reader.read_varint(t.kind, t.zigzag, bits=t.bits, path=path)
         case FloatType() as t:
-            return reader.read_float(t.bits, t.byte_order or byte_order, path)
+            return reader.read_float(t.format, t.byte_order or byte_order, path)
         case BoolType():
             raw = reader.read_bytes(1, path)
             if raw[0] not in (0, 1):
@@ -581,43 +585,20 @@ def decode_value(
                         # validation of trailing bytes.
                         return raw
                     return raw.rstrip(pad) if strip else raw
-                case SizedFrame(field=field_name):
-                    if isinstance(field_name, str):
-                        sized_len = scope.values_dict.get(field_name)
-                        if sized_len is None:
-                            # The length field was skipped by its When
-                            # condition, so there is no size to read: the
-                            # field takes the rest of the input (it is the
-                            # last field; the compiler enforces that).
-                            remaining = reader.remaining()
-                            _check_field_length(reader, remaining, path)
-                            return reader.read_to_end(path)
-                    length = evaluate_int(
-                        field_name,
-                        scope,
-                        path=path,
-                        limits=reader.limits,
-                        kind="length",
-                        phase="decode",
-                    )
-                    _check_field_length(reader, length, path)
-                    return reader.read_bytes(length, path)
                 case None:
                     # Greedy: read remaining bytes.
                     remaining = reader.remaining()
                     _check_field_length(reader, remaining, path)
                     return reader.read_to_end(path)
-                case NullTerminatedFrame():
-                    # Unreachable: the compiler rejects NullTerminated
-                    # on bytes.
-                    raise DecodeError(f"Unsupported bytes frame for {path}", path=path)
+                case TerminatedFrame() as delimited:
+                    return _read_terminated(reader, delimited, path)
         case StrType(frame=frame, encoding=encoding):
             match frame:
                 case PrefixedFrame(prefix=prefix):
                     length = _read_prefix(reader, prefix, byte_order, path)
                     _check_field_length(reader, length, path)
                     raw = reader.read_bytes(length, path)
-                    return _decode_str(raw, encoding, path)
+                    return decode_str(raw, encoding, path)
                 case FixedFrame(length=fixed_length, exact=exact, pad=pad, strip=strip):
                     length = (
                         fixed_length
@@ -635,74 +616,20 @@ def decode_value(
                     if exact:
                         # Exact strings decode exactly `length` bytes:
                         # no NUL splitting, no stripping.
-                        return _decode_str(raw, encoding, path)
+                        return decode_str(raw, encoding, path)
                     if not strip:
                         # Padded with strip=False preserves the field
                         # as decoded, padding included.
-                        return _decode_str(raw, encoding, path)
-                    if pad != b"\x00":
-                        # A non-NUL pad strips trailing pad characters
-                        # (the compiler guarantees the pad decodes to
-                        # exactly one character).
-                        return _decode_str(raw, encoding, path).rstrip(
-                            pad.decode(encoding)
-                        )
-                    if encoding in (
-                        "utf-16",
-                        "utf-16-le",
-                        "utf-16-be",
-                        "utf-32",
-                        "utf-32-le",
-                        "utf-32-be",
-                    ):
-                        # Multi-byte encodings contain NUL bytes inside
-                        # ordinary characters; strip trailing NUL
-                        # characters instead.
-                        return _decode_str(raw, encoding, path).rstrip("\x00")
-                    head, sep, tail = raw.partition(b"\x00")
-                    if sep and any(tail):
-                        raise DecodeError(
-                            "Non-zero bytes after NUL in fixed string",
-                            path=path,
-                            expected="zero padding after the terminating NUL",
-                            received=raw,
-                            reason="Non-zero bytes after NUL in fixed string",
-                        )
-                    return _decode_str(head, encoding, path)
-                case NullTerminatedFrame():
-                    buf = bytearray()
-                    while True:
-                        byte = reader.read_bytes(1, path)
-                        if byte == b"\x00":
-                            break
-                        buf.extend(byte)
-                        _check_field_length(reader, len(buf), path)
-                    return _decode_str(bytes(buf), encoding, path)
-                case SizedFrame(field=field_name):
-                    if isinstance(field_name, str):
-                        sized_len = scope.values_dict.get(field_name)
-                        if sized_len is None:
-                            # The length field was skipped by its When
-                            # condition: the field takes the rest of the
-                            # input.
-                            raw = reader.read_to_end(path)
-                            return _decode_str(raw, encoding, path)
-                    length = evaluate_int(
-                        field_name,
-                        scope,
-                        path=path,
-                        limits=reader.limits,
-                        kind="length",
-                        phase="decode",
-                    )
-                    _check_field_length(reader, length, path)
-                    raw = reader.read_bytes(length, path)
-                    return _decode_str(raw, encoding, path)
+                        return decode_str(raw, encoding, path)
+                    return unpad_str(raw, encoding, pad, path)
+                case TerminatedFrame() as delimited:
+                    raw = _read_terminated(reader, delimited, path)
+                    return decode_str(raw, encoding, path)
                 case None:
-                    raise DecodeError(
-                        f"String field {path} needs a length mechanism",
-                        path=path,
-                    )
+                    # Greedy: decode the remaining bytes.
+                    remaining = reader.remaining()
+                    _check_field_length(reader, remaining, path)
+                    return decode_str(reader.read_to_end(path), encoding, path)
         case ListType() as t:
             return _decode_list(t, reader, byte_order, path, scope)
         case ModelType() as t:
@@ -727,28 +654,18 @@ def decode_value(
                     reason="Unknown enum value",
                 ) from None
         case UnionType() as t:
-            discriminator = scope.values_dict.get(t.tagged_union.discriminator)
-            variant = t.tagged_union.variants.get(discriminator)
+            tagged_union = t.tagged_union
+            if tagged_union is None:
+                return _decode_untagged(t, reader, path, scope)
+            discriminator = scope.values_dict.get(tagged_union.discriminator)
+            variant = tagged_union.variants.get(discriminator)
             if variant is None:
                 raise DecodeError(
                     f"No union variant for discriminator {discriminator!r}",
                     path=path,
                     reason="Unknown discriminator",
                 )
-            # A union variant uses its own class-level orders.
-            # Fast path when the bit order agrees, to keep deeply
-            # nested unions within the recursion limit.
-            variant_order = getattr(variant, "_binal_byte_order", "big")
-            if getattr(variant, "_binal_bit_order", "msb") == reader.bit_order:
-                return decode_into(
-                    variant,
-                    reader,
-                    variant_order,
-                    path,
-                    context=scope.context,
-                    enclosing_scope=scope,
-                )
-            return _decode_nested_model(variant, reader, variant_order, path, scope)
+            return _decode_variant(variant, reader, path, scope)
         case ContextType():
             # Unreachable: context fields never reach decode_value --
             # the field loop resolves them before any byte is read.
@@ -759,7 +676,7 @@ def decode_value(
 def decode_into[ModelT: "BinaryModel"](
     cls: type[ModelT],
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str = "",
     *,
     context: Mapping[str, Any] | None = None,
@@ -783,7 +700,7 @@ def decode_into[ModelT: "BinaryModel"](
         )
     reader.depth += 1
     try:
-        if getattr(cls, "_binal_bit_storage_bits", None) is not None:
+        if config_of(cls).storage_bits is not None:
             return _decode_storage_model(
                 cls, reader, byte_order, path, context, enclosing_scope
             )
@@ -797,7 +714,7 @@ def decode_into[ModelT: "BinaryModel"](
 def _decode_storage_model[ModelT: "BinaryModel"](
     cls: type[ModelT],
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str = "",
     context: Mapping[str, Any] | None = None,
     enclosing_scope: EvalScope | None = None,
@@ -812,12 +729,12 @@ def _decode_storage_model[ModelT: "BinaryModel"](
     start of the storage, since the fields were decoded from the
     sub-reader.
     """
-    storage_bits = getattr(cls, "_binal_bit_storage_bits", None)
+    storage_bits = config_of(cls).storage_bits
     assert storage_bits is not None
     nbytes = storage_bits // 8
     raw = reader.read_bytes(nbytes, path)
-    storage_order = getattr(cls, "_binal_bit_storage_order", None) or byte_order
-    bit_order = getattr(cls, "_binal_bit_order", "msb")
+    storage_order = config_of(cls).storage_order or byte_order
+    bit_order = config_of(cls).bit_order
     if (bit_order == "msb") != (storage_order == "big"):
         raw = raw[::-1]
     sub = Reader(
@@ -841,12 +758,12 @@ def _decode_storage_model[ModelT: "BinaryModel"](
 def _decode_into_inner[ModelT: "BinaryModel"](
     cls: type[ModelT],
     reader: Reader,
-    byte_order: str,
+    byte_order: ByteOrderName,
     path: str = "",
     context: Mapping[str, Any] | None = None,
     enclosing_scope: EvalScope | None = None,
 ) -> ModelT:
-    specs = cls._binal_specs()  # type: ignore[reportPrivateUsage]
+    specs = specs_of(cls)
     specs_by_name = {s.name: s for s in specs}
     values: dict[str, Any] = {}
     scope = EvalScope(values, context if context is not None else {})

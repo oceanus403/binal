@@ -16,6 +16,7 @@ from typing import Any
 
 from ..errors import ValidationError
 from .btype import BitType, FloatType, IntType, VarIntType
+from .floats import FLOAT_MAX, NO_INFINITY
 
 
 def int_range(btype: IntType) -> tuple[int, int]:
@@ -74,29 +75,19 @@ def check_varint_range(btype: VarIntType, value: Any, path: str) -> None:
     # Plain SLEB128 is signed and arbitrary precision: any int is valid.
 
 
-_FLOAT_MAX = {16: 65504.0, 32: 3.4028234663852886e38}
-
-
 def check_float_range(btype: FloatType, value: Any, path: str) -> None:
-    bits = btype.bits
-    if bits == 64:
-        return
+    """A finite value must not exceed the format's largest finite value."""
+    fmt = btype.format
+    limit = FLOAT_MAX[fmt]
+    expected = f"a float that fits in {fmt}"
     try:
         as_float = float(value)
     except (OverflowError, ValueError) as exc:
-        raise ValidationError(
-            "",
-            path=path,
-            expected=f"a finite float that fits in {bits} bits",
-            received=value,
-        ) from exc
-    if math.isfinite(as_float) and abs(as_float) > _FLOAT_MAX[bits]:
-        raise ValidationError(
-            "",
-            path=path,
-            expected=f"a finite float that fits in {bits} bits",
-            received=value,
-        )
+        raise ValidationError("", path=path, expected=expected, received=value) from exc
+    if (math.isinf(as_float) and fmt in NO_INFINITY) or (
+        limit is not None and math.isfinite(as_float) and abs(as_float) > limit
+    ):
+        raise ValidationError("", path=path, expected=expected, received=value)
 
 
 __all__ = [

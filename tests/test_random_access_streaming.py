@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+from dataclasses import field
 from enum import IntFlag
 from typing import Annotated
 
@@ -191,7 +192,7 @@ def test_overlong_varint_is_malformed() -> None:
 
 
 class MagicRec(BinaryModel):
-    magic: Annotated[bytes, Const(b"BINA")]
+    magic: Annotated[bytes, Const(b"BINA")] = field(init=False)
     v: UInt8
 
 
@@ -340,15 +341,11 @@ class ShortWriter:
     def __init__(self, limit: int = 2) -> None:
         self.buf = bytearray()
         self.limit = limit
-        self.flushed = False
 
     def write(self, data: bytes) -> int:
         chunk = bytes(data[: self.limit])
         self.buf += chunk
         return len(chunk)
-
-    def flush(self) -> None:
-        self.flushed = True
 
 
 def test_partial_write_retried_until_complete() -> None:
@@ -356,7 +353,6 @@ def test_partial_write_retried_until_complete() -> None:
     writer = ShortWriter(limit=2)
     packet.write(writer)
     assert bytes(writer.buf) == packet.encode()
-    assert writer.flushed
 
 
 def test_zero_write_raises() -> None:
@@ -364,23 +360,19 @@ def test_zero_write_raises() -> None:
         def write(self, data: bytes) -> int:
             return 0
 
-        def flush(self) -> None:
-            pass
-
-    with pytest.raises(OSError, match="returned 0"):
+    with pytest.raises(OSError, match="no progress"):
         Packet(version=1, payload=b"Hello").write(ZeroWriter())
 
 
-def test_none_write_treated_as_full() -> None:
+def test_none_write_means_would_block() -> None:
     class NoneWriter:
         def write(self, data: bytes) -> None:
             return None
 
-        def flush(self) -> None:
-            pass
-
-    # No count reported: assumed taken in full, no error, no spin.
-    Packet(version=1, payload=b"Hello").write(NoneWriter())
+    # A raw non-blocking stream returns None when nothing was written.
+    with pytest.raises(BlockingIOError) as excinfo:
+        Packet(version=1, payload=b"Hello").write(NoneWriter())
+    assert excinfo.value.characters_written == 0
 
 
 # --- Bit-model streaming (§9a) -----------------------------------------------------
@@ -640,14 +632,14 @@ def test_read_at_context_flags(tmp_path) -> None:
             CtxRecord,
             offset=0,
             size=len(record.encode()),
-            flags=RecordFlags.HAS_PAYLOAD,
+            context={"flags": RecordFlags.HAS_PAYLOAD},
         )
         assert got == record
         got_bare = reader.read_at(
             CtxRecord,
             offset=len(record.encode()),
             size=len(bare.encode()),
-            flags=RecordFlags(0),
+            context={"flags": RecordFlags(0)},
         )
         assert got_bare == bare
 
@@ -755,7 +747,7 @@ def test_indexed_records_example(tmp_path) -> None:
                 CtxRecord,
                 offset=entry.offset,
                 size=entry.size,
-                flags=RecordFlags(entry.flags),
+                context={"flags": RecordFlags(entry.flags)},
             )
             for entry in index.entries
         ]
@@ -765,7 +757,7 @@ def test_indexed_records_example(tmp_path) -> None:
 def test_offset_decode_failure_restores_reader_position() -> None:
     class Pkt(BinaryModel):
         version: UInt8
-        payload_off: Annotated[UInt16, Offset("payload")]
+        payload_off: Annotated[UInt16, Offset("payload")] = field(init=False)
         payload: Annotated[bytes, Prefixed(UInt16)]
 
     # A payload whose prefix claims 5 bytes but only 2 follow: the

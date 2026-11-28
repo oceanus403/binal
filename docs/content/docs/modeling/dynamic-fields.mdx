@@ -6,13 +6,14 @@ description: Lengths, counts, conditions, and unions
 Derived lengths are computed automatically:
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
 from binal import BinaryModel, LengthOf, Sized, UInt16
 
 
 class Packet(BinaryModel, byte_order="big"):
-    length: Annotated[UInt16, LengthOf("payload")]
+    length: Annotated[UInt16, LengthOf("payload")] = field(init=False)
     payload: Annotated[bytes, Sized("length")]
 
 
@@ -58,18 +59,18 @@ from binal import BinaryModel, UInt8, UInt16, When
 
 class Maybe(BinaryModel, byte_order="big"):
     has_extra: UInt8
-    extra: Annotated[UInt16, When("has_extra", equals=1)]
+    extra: Annotated[UInt16 | None, When("has_extra", equals=1)]
     total: UInt8
 
 
 class Compound(BinaryModel, byte_order="big"):
     a: UInt8
     b: UInt8
-    c: Annotated[UInt16, When(lambda v: v["a"] == 1 and v["b"] == 2)]
+    c: Annotated[UInt16 | None, When(lambda v: v["a"] == 1 and v["b"] == 2)]
 
 
 Maybe(has_extra=1, extra=7, total=3).encode()  # b'\x01\x00\x07\x03'
-Maybe(has_extra=0, total=3).encode()  # b'\x00\x03'
+Maybe(has_extra=0, extra=None, total=3).encode()  # b'\x00\x03'
 ```
 
 ## Constant fields
@@ -77,14 +78,15 @@ Maybe(has_extra=0, total=3).encode()  # b'\x00\x03'
 `Const(value)` is a constant field for any type — int, float, bool, bytes, str, or enum. The field is derived (no constructor argument): the encoder writes the constant and the decoder verifies it.
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
 from binal import BinaryModel, Const, Prefixed, UInt8, UInt16
 
 
 class File(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"BINA")]
-    version: Annotated[UInt8, Const(1)]
+    magic: Annotated[bytes, Const(b"BINA")] = field(init=False)
+    version: Annotated[UInt8, Const(1)] = field(init=False)
     body: Annotated[bytes, Prefixed(UInt16)]
 
 
@@ -96,13 +98,14 @@ File(body=b"data").encode()  # b'BINA\x01\x00\x04data'
 `Offset("payload")` on an integer field makes it a pointer to another field: its value is the byte position of the target, measured from the start of the model (`base="start"`) or from the offset field's own position (`base="self"`). On decode the target is read from the recorded offset, so data that lives elsewhere in the input still decodes. The target may also be computed: `Offset(16)` is a fixed byte position, and `Offset(lambda scope: ...)` computes the position from the evaluation scope; with a computed target the field it points at is the field declared immediately after the offset field, and `base` must be `"start"`. A backward target — pointing at bytes the sequential reader already passed — decodes, and the reader continues from the sequential position afterwards.
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
 from binal import BinaryModel, Offset, Prefixed, UInt16
 
 
 class Packet(BinaryModel, byte_order="big"):
-    off: Annotated[UInt16, Offset("payload")]
+    off: Annotated[UInt16, Offset("payload")] = field(init=False)
     payload: Annotated[bytes, Prefixed(UInt16)]
 
 
@@ -155,6 +158,33 @@ class Shape(BinaryModel, byte_order="big"):
 
 Shape(kind=2, shape=Square(side=5)).encode()  # b'\x02\x00\x05'
 ```
+
+A union without `TaggedUnion` is untagged: decoding tries the member models in declaration order and keeps the first that decodes, rewinding after each failure, and raises `DecodeError` naming every member's error when none does. Encoding writes the member the value is an instance of. Order the members from the most to the least specific, since a permissive member listed first wins. On a stream whose length is not yet known, running out of input propagates instead of trying the next member.
+
+```python
+from typing import Annotated
+
+from binal import BinaryModel, Sized, UInt8
+
+
+class Data(BinaryModel, byte_order="big"):
+    length: UInt8
+    payload: Annotated[bytes, Sized("length")]
+
+
+class Ping(BinaryModel, byte_order="big"):
+    code: UInt8
+
+
+class Frame(BinaryModel, byte_order="big"):
+    body: Data | Ping
+
+
+Frame.decode(b"\x02ab").body  # Data(length=2, payload=b'ab')
+Frame.decode(b"\x05").body  # Ping(code=5): Data needs 5 more bytes
+```
+
+A model can refer to itself, directly or through a list, to describe a recursive structure such as a tree; `Limits.max_nesting_depth` bounds how deep decoding goes.
 
 ## Model-level validation
 

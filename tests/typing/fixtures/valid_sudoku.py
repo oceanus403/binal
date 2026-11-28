@@ -15,7 +15,6 @@ from binal import (
     BitModel,
     Bits,
     Context,
-    Exact,
     Range,
     Sized,
     UInt8,
@@ -60,7 +59,7 @@ class Puzzle(BinaryModel, byte_order="little"):
     solution: Annotated[
         bytes | None,
         When(lambda values: values["flags"] & RecordFlags.HAS_SOLUTION),
-        Exact(81),
+        Sized(81),
     ]
     trace: Annotated[
         list[TraceStep] | None,
@@ -108,7 +107,7 @@ reveal_type(puzzle.mask)
 reveal_type(puzzle.clues)
 
 decoded = Puzzle.decode(
-    puzzle.encode(), flags=RecordFlags.HAS_SOLUTION | RecordFlags.HAS_TRACE
+    puzzle.encode(), context={"flags": RecordFlags.HAS_SOLUTION | RecordFlags.HAS_TRACE}
 )
 reveal_type(decoded)
 

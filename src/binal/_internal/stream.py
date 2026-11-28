@@ -10,20 +10,23 @@ between records, so memory stays proportional to one record, not to
 the whole stream.
 
 The async side cannot await inside the synchronous decoder, so
-:class:`AsyncRecordReader` fills a shared buffer in growing chunks and
-re-decodes from the buffer, telling "incomplete" (needs more data)
-from "invalid" (a real decode error) by the error's
-``is_incomplete`` flag. A model with a greedy bytes field reads to EOF
-first, since only EOF ends such a record.
+:class:`AsyncRecordReader` fills a buffer and re-decodes from it,
+telling "incomplete" (needs more data) from "invalid" (a real decode
+error) by the error's ``is_incomplete`` flag. In exact mode it asks
+the stream only for the bytes the failed read was short of, so the
+stream stays positioned after the record; otherwise it reads ahead in
+growing chunks. A model with a greedy bytes field reads to EOF first,
+since only EOF ends such a record.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, BinaryIO, cast
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 from ..errors import DecodeError
 from ..limits import Limits
+from ..types import BitOrderName, ByteOrderName
 from .btype import BinaryType, is_unbounded_greedy
 from .buffer import Reader
 from .decoder import decode_into
@@ -32,6 +35,7 @@ from .limits_check import (
     check_field_length,
     check_input_size,
 )
+from .spec import specs_of
 
 if TYPE_CHECKING:
     from ..model import AsyncReader, BinaryModel
@@ -48,18 +52,14 @@ def has_greedy_bytes(cls: type[BinaryModel]) -> bool:
     only ends at EOF. The check walks the model's binary types
     recursively -- through nested models, lists of models, unions,
     and codec storages -- but a greedy field inside a
-    ``Prefixed``/``Sized``/``Exact``/``Padded`` frame ends at the frame, not at
+    ``Prefixed``/``Sized``/``Padded`` frame ends at the frame, not at
     EOF, and does not count.
     """
 
-    def nested_specs(model_cls: type[Any]) -> list[BinaryType]:
-        typed = cast("type[BinaryModel]", model_cls)
-        return [spec.btype for spec in typed._binal_specs()]  # type: ignore[reportPrivateUsage]
+    def nested_specs(model_cls: type[BinaryModel]) -> list[BinaryType]:
+        return [spec.btype for spec in specs_of(model_cls)]
 
-    return any(
-        is_unbounded_greedy(spec.btype, nested_specs)
-        for spec in cls._binal_specs()  # type: ignore[reportPrivateUsage]
-    )
+    return any(is_unbounded_greedy(spec.btype, nested_specs) for spec in specs_of(cls))
 
 
 def _detach_traceback(exc: DecodeError) -> None:
@@ -99,7 +99,7 @@ class StreamReader(Reader):
     def __init__(
         self,
         stream: BinaryIO,
-        bit_order: str = "msb",
+        bit_order: BitOrderName = "msb",
         limits: Limits | None = None,
     ) -> None:
         self.stream = stream
@@ -111,7 +111,7 @@ class StreamReader(Reader):
         self._data: bytes | bytearray | memoryview = bytearray()
         self._start = 0
         self.pos = 0
-        self.bit_order = bit_order
+        self.bit_order: BitOrderName = bit_order
         self.limits = limits if limits is not None else Limits()
         self.depth = 0
         self._bit_byte = 0
@@ -222,30 +222,24 @@ class StreamReader(Reader):
 
 
 class AsyncRecordReader:
-    """Reads records from an async reader using a shared buffer.
+    """Reads records from an async reader through a buffer.
 
-    The buffer is shared across records, so bytes pulled past one
-    record's end are kept for the next. A single-record read may pull
-    extra bytes into the buffer; use an iterator (``iter_read_async``)
-    to read several records from one stream without losing them.
-
-    Cancellation: if the ``await`` inside ``_fill_more`` is
-    cancelled (``asyncio.CancelledError``), the buffer is
-    untouched -- a chunk is appended only after its read returns --
-    so the reader stays usable: the next ``read_record`` resumes
-    from the buffered bytes. A record already decoded is never
-    lost. There is no atomicity guarantee for ``write_async`` on
-    the write side; see :meth:`BinaryModel.write_async`.
+    With ``exact=True`` no byte past the record is requested, so the
+    stream can be handed on after a single record. With
+    ``exact=False`` the reader reads ahead in growing chunks and keeps
+    the surplus for the next record, so it must own the stream.
     """
 
     def __init__(
         self,
         stream: AsyncReader,
-        bit_order: str = "msb",
+        bit_order: BitOrderName = "msb",
         limits: Limits | None = None,
+        *,
+        exact: bool = False,
     ) -> None:
         self.stream = stream
-        self.bit_order = bit_order
+        self.bit_order: BitOrderName = bit_order
         self.limits = limits if limits is not None else Limits()
         self.buffer = bytearray()
         # Offset into the buffer of the first unconsumed byte:
@@ -254,6 +248,7 @@ class AsyncRecordReader:
         # _fill_more can extend it in place.
         self._start = 0
         self.chunk_size = _INITIAL_CHUNK
+        self.exact = exact
         self.eof = False
 
     def _remaining(self) -> int:
@@ -278,7 +273,7 @@ class AsyncRecordReader:
     def _decode[ModelT: "BinaryModel"](
         self,
         cls: type[ModelT],
-        byte_order: str,
+        byte_order: ByteOrderName,
         context: Mapping[str, Any] | None,
     ) -> tuple[ModelT, int]:
         """Decode one record from the unconsumed buffer.
@@ -304,15 +299,21 @@ class AsyncRecordReader:
             ) from exc
         return instance, reader.bytes_consumed()
 
-    async def _fill_more(self) -> bool:
-        """Read one more chunk; False if the stream is at EOF."""
-        chunk = await self.stream.read(self.chunk_size)
+    async def _fill_more(self, needed: int = 1) -> bool:
+        """Read more bytes; False if the stream is at EOF.
+
+        Exact mode asks for ``needed`` bytes; read-ahead mode for the
+        next chunk, whichever is larger.
+        """
+        size = needed if self.exact else max(needed, self.chunk_size)
+        chunk = await self.stream.read(size)
         if not chunk:
             self.eof = True
             return False
         self.buffer.extend(chunk)
         check_buffered_input(self._remaining(), self.limits)
-        self.chunk_size = min(self.chunk_size * 2, _MAX_CHUNK)
+        if not self.exact:
+            self.chunk_size = min(self.chunk_size * 2, _MAX_CHUNK)
         return True
 
     async def _drain(self) -> None:
@@ -322,7 +323,7 @@ class AsyncRecordReader:
     async def read_record[ModelT: "BinaryModel"](
         self,
         cls: type[ModelT],
-        byte_order: str,
+        byte_order: ByteOrderName,
         *,
         context: Mapping[str, Any] | None = None,
     ) -> ModelT | None:
@@ -362,7 +363,7 @@ class AsyncRecordReader:
                     # Detach the traceback before filling more: it
                     # holds the Reader's memoryview over the buffer.
                     _detach_traceback(exc)
-                    if not await self._fill_more():
+                    if not await self._fill_more(_shortfall(exc)):
                         raise
                     continue
                 raise
@@ -371,6 +372,13 @@ class AsyncRecordReader:
             self._start += consumed
             self._reclaim()
             return instance
+
+
+def _shortfall(exc: DecodeError) -> int:
+    """How many more bytes the failed read needed (at least 1)."""
+    if isinstance(exc.expected, int) and isinstance(exc.available, int):
+        return max(exc.expected - exc.available, 1)
+    return 1
 
 
 class IncrementalParser[ModelT: "BinaryModel"]:
@@ -388,15 +396,15 @@ class IncrementalParser[ModelT: "BinaryModel"]:
     def __init__(
         self,
         cls: type[ModelT],
-        byte_order: str,
-        bit_order: str = "msb",
+        byte_order: ByteOrderName,
+        bit_order: BitOrderName = "msb",
         limits: Limits | None = None,
         *,
         context: Mapping[str, Any] | None = None,
     ) -> None:
         self.cls = cls
-        self.byte_order = byte_order
-        self.bit_order = bit_order
+        self.byte_order: ByteOrderName = byte_order
+        self.bit_order: BitOrderName = bit_order
         self.limits = limits if limits is not None else Limits()
         self.buffer = bytearray()
         # Offset into the buffer of the first unconsumed byte (see

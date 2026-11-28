@@ -1,3 +1,4 @@
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -16,11 +17,13 @@ from binal.errors import DecodeError
 
 
 class Record(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"DATA")]
+    magic: Annotated[bytes, Const(b"DATA")] = field(init=False)
     version: UInt8
-    reserved: Annotated[bytes, Padding(3)]
+    reserved: Annotated[bytes, Padding(3)] = field(init=False)
     content: Annotated[bytes, Prefixed(UInt32)]
-    checksum: Annotated[UInt32, Checksum(CRC32, fields=("content",))]
+    checksum: Annotated[UInt32, Checksum(CRC32, fields=("content",))] = field(
+        init=False
+    )
 
 
 def test_const_padding_checksum():

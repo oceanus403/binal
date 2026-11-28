@@ -10,7 +10,7 @@ def test_low_level_round_trip():
     w = BinaryWriter()
     w.write_int(0x1234, 16, False, "big")
     w.write_int(-5, 8, True, "little")
-    w.write_float(1.5, 32, "little")
+    w.write_float(1.5, "binary32", "little")
     w.write_varint(300, "uleb128", False)
     w.write_bits(0b101, 3)
     w.write_bits(0b11, 2)
@@ -20,7 +20,7 @@ def test_low_level_round_trip():
     r = BinaryReader(data)
     assert r.read_int(16, False, "big") == 0x1234
     assert r.read_int(8, True, "little") == -5
-    assert r.read_float(32, "little") == 1.5
+    assert r.read_float("binary32", "little") == 1.5
     assert r.read_varint("uleb128", False) == 300
     assert r.read_bits(3) == 0b101
     assert r.read_bits(2) == 0b11

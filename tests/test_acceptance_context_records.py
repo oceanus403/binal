@@ -19,6 +19,7 @@ yields a detectably different record.
 
 from __future__ import annotations
 
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -37,7 +38,7 @@ from binal.errors import BinalError, ValidationError
 
 
 class FileHeader(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"VER1")]
+    magic: Annotated[bytes, Const(b"VER1")] = field(init=False)
     version: UInt8
     count: UInt16
 
@@ -65,8 +66,8 @@ def _v2_bytes() -> bytes:
 
 def test_v1_known_vector() -> None:
     record = Record(version=1, tag=1, seq16=7, seq32=None, payload=b"\x01\x02\x03\x04")
-    assert record.encode(version=1) == _v1_bytes()
-    assert Record.decode(_v1_bytes(), version=1) == record
+    assert record.encode() == _v1_bytes()
+    assert Record.decode(_v1_bytes(), context={"version": 1}) == record
 
 
 def test_v2_known_vector() -> None:
@@ -77,8 +78,8 @@ def test_v2_known_vector() -> None:
         seq32=7,
         payload=b"\x01\x02\x03\x04\x05\x06\x07\x08",
     )
-    assert record.encode(version=2) == _v2_bytes()
-    assert Record.decode(_v2_bytes(), version=2) == record
+    assert record.encode() == _v2_bytes()
+    assert Record.decode(_v2_bytes(), context={"version": 2}) == record
 
 
 def test_file_round_trip() -> None:
@@ -99,13 +100,15 @@ def test_file_round_trip() -> None:
         ),
     ]
     data = FileHeader(version=2, count=2).encode() + b"".join(
-        r.encode(version=2) for r in records
+        r.encode() for r in records
     )
     header = FileHeader.decode(data[:7])
     assert (header.version, header.count) == (2, 2)
     offset = 7
     for want in records:
-        got, consumed = Record.decode_partial(data, offset, version=header.version)
+        got, consumed = Record.decode_partial(
+            data, offset, context={"version": header.version}
+        )
         assert got == want
         offset += consumed
     assert offset == len(data)
@@ -120,7 +123,7 @@ def test_malformed_and_context_errors() -> None:
     # 4-byte payload from the next four bytes. decode_partial is
     # the right call here: the v1 shape consumes only 8 of the 14
     # v2 bytes, so decode() would (correctly) reject the trailing 6.
-    decoded, consumed = Record.decode_partial(_v2_bytes(), 0, version=1)
+    decoded, consumed = Record.decode_partial(_v2_bytes(), 0, context={"version": 1})
     assert consumed == 8
     assert decoded.seq16 == 0
     assert decoded.payload == b"\x00\x07\x01\x02"
@@ -133,12 +136,12 @@ def test_malformed_and_context_errors() -> None:
     )
     # Truncated payload.
     with pytest.raises(BinalError):
-        Record.decode(_v2_bytes()[:-1], version=2)
+        Record.decode(_v2_bytes()[:-1], context={"version": 2})
     # Unknown version: neither sequence field is present, so the
     # payload starts right after the tag and only 6 of the 8 v1
     # bytes are consumed -- the version is the caller's contract to
     # get right, and a wrong one is observable as a short read.
-    decoded, consumed = Record.decode_partial(_v1_bytes(), 0, version=3)
+    decoded, consumed = Record.decode_partial(_v1_bytes(), 0, context={"version": 3})
     assert consumed == 6
     assert decoded.seq16 is None and decoded.seq32 is None
     assert decoded.payload == b"\x00\x07\x01\x02"

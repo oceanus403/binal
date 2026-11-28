@@ -17,6 +17,7 @@ swapped-endian input decodes to detectably wrong values.
 
 from __future__ import annotations
 
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -34,7 +35,7 @@ from binal.errors import BinalError
 
 
 class Header(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"MIX1")]
+    magic: Annotated[bytes, Const(b"MIX1")] = field(init=False)
     version: UInt16
     count: UInt16
 

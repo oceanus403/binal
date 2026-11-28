@@ -1,5 +1,6 @@
 """Bounded structures: length-prefixed / sized / fixed nested models (P2)."""
 
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -7,7 +8,6 @@ import pytest
 from binal import (
     BinaryModel,
     EncodeError,
-    Exact,
     LengthOf,
     Limits,
     Prefixed,
@@ -54,7 +54,7 @@ def test_prefixed_nested_model_short_frame_rejected():
 
 
 class OuterSized(BinaryModel):
-    size: Annotated[UInt16, LengthOf("inner")]
+    size: Annotated[UInt16, LengthOf("inner")] = field(init=False)
     inner: Annotated[Inner, Sized("size")]
 
 
@@ -66,7 +66,7 @@ def test_sized_nested_model_round_trips():
 
 
 class OuterExact(BinaryModel):
-    inner: Annotated[Inner, Exact(2)]
+    inner: Annotated[Inner, Sized(2)]
 
 
 def test_exact_nested_model_round_trips():
@@ -78,7 +78,7 @@ def test_exact_nested_model_round_trips():
 
 def test_exact_nested_model_wrong_size_rejected():
     class Bad(BinaryModel):
-        inner: Annotated[Inner, Exact(3)]
+        inner: Annotated[Inner, Sized(3)]
 
     with pytest.raises(ValidationError):
         Bad(inner=Inner(x=1, y=2)).encode()

@@ -74,7 +74,7 @@ def read(path: str) -> list[Record]:
                 Record,
                 offset=entry.offset,
                 size=entry.size,
-                flags=RecordFlags(entry.flags),
+                context={"flags": RecordFlags(entry.flags)},
             )
             for entry in index.entries
         ]

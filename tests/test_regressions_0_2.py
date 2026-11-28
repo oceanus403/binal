@@ -5,6 +5,8 @@ traceable to the audit report in /tmp/binal-audit/.
 """
 
 import enum
+import zlib
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -22,10 +24,10 @@ from binal import (
     Const,
     CountOf,
     EnumField,
-    Exact,
-    Float,
+    EvalScope,
     Float16,
     Float32,
+    Greedy,
     Int8,
     Int16,
     LengthOf,
@@ -56,7 +58,7 @@ from binal.errors import (
 
 class BitCk2(BitModel):
     a: Annotated[int, Bits(12)]
-    cks: Annotated[UInt32, Checksum(CRC32, fields=("a",))]
+    cks: Annotated[UInt32, Checksum(CRC32, fields=("a",))] = field(init=False)
 
 
 def test_f1_checksum_after_bit_fields_round_trips():
@@ -71,7 +73,7 @@ def test_f1_checksum_after_bit_fields_round_trips():
 class BitCk(BitModel):
     a: Annotated[int, Bits(4)]
     b: Annotated[int, Bits(4)]
-    cks: Annotated[UInt32, Checksum(CRC32, fields=("a", "b"))]
+    cks: Annotated[UInt32, Checksum(CRC32, fields=("a", "b"))] = field(init=False)
 
 
 def test_f1_checksum_after_aligned_bits_round_trips():
@@ -131,12 +133,12 @@ def test_f3_negative_exact_padding_schema_error():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            data: Annotated[bytes, Exact(-1)]
+            data: Annotated[bytes, Sized(-1)]
 
     with pytest.raises(SchemaError):
 
         class BadPad(BinaryModel):
-            pad: Annotated[bytes, Padding(-1)]
+            pad: Annotated[bytes, Padding(-1)] = field(init=False)
 
 
 # -- F4: huge count of zero-size elements is bounded -------------------------
@@ -301,11 +303,6 @@ def test_m2_degenerate_widths_are_schema_errors():
         class BadAlign(BinaryModel):
             x: Annotated[int, Align(0)]
 
-    with pytest.raises(SchemaError):
-
-        class BadFloat(BinaryModel):
-            f: Annotated[float, Float(24)]
-
 
 # -- M3 / C3 / C4: checksum schema validation ---------------------------------
 
@@ -316,7 +313,7 @@ def test_m3_checksum_over_absent_conditional_is_schema_error():
         class Bad(BinaryModel):
             flag: Bool8
             v: Annotated[UInt8 | None, When("flag", equals=True)]
-            cks: Annotated[UInt32, Checksum(CRC32, fields=("v",))]
+            cks: Annotated[UInt32, Checksum(CRC32, fields=("v",))] = field(init=False)
 
 
 def test_m3_checksum_over_checksum_is_schema_error():
@@ -324,46 +321,49 @@ def test_m3_checksum_over_checksum_is_schema_error():
 
         class Bad(BinaryModel):
             data: Annotated[bytes, Prefixed(UInt16)]
-            c1: Annotated[UInt32, Checksum(CRC32, fields=("data",))]
-            c2: Annotated[UInt32, Checksum(CRC32, fields=("c1",))]
+            c1: Annotated[UInt32, Checksum(CRC32, fields=("data",))] = field(init=False)
+            c2: Annotated[UInt32, Checksum(CRC32, fields=("c1",))] = field(init=False)
 
 
 def test_m3_checksum_over_later_field_is_schema_error():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            cks: Annotated[UInt32, Checksum(CRC32, fields=("data",))]
+            cks: Annotated[UInt32, Checksum(CRC32, fields=("data",))] = field(
+                init=False
+            )
             data: Annotated[bytes, Prefixed(UInt16)]
 
 
 # -- M4: conditional LengthOf / CountOf ---------------------------------------
 
 
-def test_m4_conditional_length_of_both_branches():
-    class MCondLen(BinaryModel):
-        flag: Bool8
-        length: Annotated[UInt16 | None, When("flag", equals=True)]
-        payload: Annotated[bytes, Sized("length")]
-
-    assert MCondLen.decode(b"\x00Hello").payload == b"Hello"
-    assert MCondLen.decode(b"\x01\x00\x05Hello").payload == b"Hello"
-    assert MCondLen(flag=True, length=5, payload=b"Hello").encode() == (
-        b"\x01\x00\x05Hello"
-    )
-    assert MCondLen(flag=False, payload=b"Hello").encode() == b"\x00Hello"
-
-
-def test_m4_sized_over_conditional_not_last_is_schema_error():
-    # A Sized field over a conditional length reads to the end of the
-    # input when the length is absent, so it must be last unless it
-    # shares the length field's When condition.
+def test_m4_sized_over_conditional_needs_same_when():
+    # Without the length field there is no size, so a field sized by a
+    # conditional field must share its When condition.
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
             flag: Bool8
             length: Annotated[UInt16 | None, When("flag", equals=True)]
             payload: Annotated[bytes, Sized("length")]
-            tail: UInt8
+
+
+def test_m4_length_or_rest_is_two_fields():
+    class MCondLen(BinaryModel):
+        flag: Bool8
+        length: Annotated[UInt16 | None, When("flag", equals=True)] = None
+        sized: Annotated[bytes | None, Sized("length"), When("flag", equals=True)] = (
+            None
+        )
+        rest: Annotated[bytes | None, When("flag", equals=False)] = None
+
+    assert MCondLen.decode(b"\x00Hello").rest == b"Hello"
+    assert MCondLen.decode(b"\x01\x00\x05Hello").sized == b"Hello"
+    assert (
+        MCondLen(flag=True, length=5, sized=b"Hello").encode() == b"\x01\x00\x05Hello"
+    )
+    assert MCondLen(flag=False, rest=b"Hello").encode() == b"\x00Hello"
 
 
 def test_m4_sized_over_conditional_sharing_when_works():
@@ -376,29 +376,31 @@ def test_m4_sized_over_conditional_sharing_when_works():
     assert MCondLenShared.decode(b"\x01\x00\x05Hello").payload == b"Hello"
 
 
-def test_m4_conditional_count_of_both_branches():
+def test_m4_conditional_count_of_shares_when():
     class MCondCount(BinaryModel):
         flag: Bool8
-        count: Annotated[UInt16, CountOf("items"), When("flag", equals=True)]
-        items: Annotated[list[UInt8], Array(count="count")]
+        count: Annotated[UInt16, CountOf("items"), When("flag", equals=True)] = field(
+            init=False
+        )
+        items: Annotated[
+            list[UInt8] | None, Array(count="count"), When("flag", equals=True)
+        ] = None
 
-    assert MCondCount.decode(b"\x00\x01\x02\x03").items == [1, 2, 3]
+    assert MCondCount.decode(b"\x00").items is None
     assert MCondCount.decode(b"\x01\x00\x03\x01\x02\x03").items == [1, 2, 3]
     assert MCondCount(flag=True, items=[1, 2, 3]).encode() == (
         b"\x01\x00\x03\x01\x02\x03"
     )
-    assert MCondCount(flag=False, items=[1, 2, 3]).encode() == b"\x00\x01\x02\x03"
+    assert MCondCount(flag=False).encode() == b"\x00"
 
 
 def test_m4_greedy_bit_array_stops_at_padding_bits():
     # Ten 3-bit elements occupy 30 bits; the last byte holds 2 padding
     # bits, which must not be read as an eleventh element.
-    class MCondBits(BinaryModel):
-        flag: Bool8
-        count: Annotated[UInt16, CountOf("items"), When("flag", equals=True)]
-        items: Annotated[list[Annotated[int, Bits(3)]], Array(count="count")]
+    class MBits(BinaryModel):
+        items: Annotated[list[Annotated[int, Bits(3)]], Greedy()]
 
-    model = MCondBits.decode(b"\x00" + bytes([0b10101010] * 3) + b"\xaa")
+    model = MBits.decode(bytes([0b10101010] * 3) + b"\xaa")
     assert len(model.items) == 10
 
 
@@ -436,8 +438,8 @@ def test_m5_union_foreign_body_rejected():
 
 
 def test_m5_union_none_body_rejected():
-    with pytest.raises(EncodeError):
-        UModel(kind=1, shape=None).encode()  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        UModel(kind=1, shape=None)  # type: ignore[arg-type]
 
 
 def test_m5_tagged_union_on_non_union_is_schema_error():
@@ -448,11 +450,11 @@ def test_m5_tagged_union_on_non_union_is_schema_error():
             shape: Annotated[Circle, TaggedUnion("kind", {1: Circle})]
 
 
-def test_m5_plain_union_without_tagged_union_is_schema_error():
+def test_m5_untagged_union_of_non_models_is_schema_error():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            shape: Circle | Square
+            value: UInt8 | Float32
 
 
 # -- M6: collection elements match top-level semantics ------------------------
@@ -540,8 +542,8 @@ def test_m8_none_on_present_field_rejected():
     class MN(BinaryModel):
         x: UInt8
 
-    with pytest.raises(EncodeError):
-        MN(x=None).encode()  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        MN(x=None)  # type: ignore[arg-type]
 
 
 def test_m8_optional_without_when_is_schema_error():
@@ -557,10 +559,10 @@ def test_m8_optional_without_when_is_schema_error():
 class UpperCodec(Codec[str, bytes]):
     storage = bytes
 
-    def encode(self, value: str) -> bytes:
+    def encode(self, value: str, scope: EvalScope, /) -> bytes:
         return value.upper().encode()
 
-    def decode(self, data: bytes) -> str:
+    def decode(self, data: bytes, scope: EvalScope, /) -> str:
         return data.decode().lower()
 
 
@@ -575,10 +577,10 @@ def test_m10_bytes_storage_codec_round_trips():
 class RaisingCodec(Codec[int, int]):
     storage = int
 
-    def encode(self, value: int) -> int:
+    def encode(self, value: int, scope: EvalScope, /) -> int:
         raise ValueError("boom")
 
-    def decode(self, data: int) -> int:
+    def decode(self, data: int, scope: EvalScope, /) -> int:
         raise ValueError("boom")
 
 
@@ -640,7 +642,7 @@ def test_m12_bool_byte_message_shows_received_value():
 def test_m12_checksum_mismatch_shows_received_value():
     class Pck(BinaryModel):
         data: Annotated[bytes, Prefixed(UInt16)]
-        cks: Annotated[UInt32, Checksum(CRC32, fields=("data",))]
+        cks: Annotated[UInt32, Checksum(CRC32, fields=("data",))] = field(init=False)
 
     good = bytearray(Pck(data=b"Hello").encode())
     good[-1] ^= 0xFF
@@ -649,15 +651,18 @@ def test_m12_checksum_mismatch_shows_received_value():
     assert "Received:" in str(exc_info.value)
 
 
-# -- M13: conditional fields skip validation when absent ------------------------
+# -- M13: an absent conditional field holds None --------------------------------
 
 
-def test_m13_conditional_field_skips_validation_when_absent():
+def test_m13_absent_conditional_field_rejects_a_value():
     class MCondV(BinaryModel):
         flag: Bool8
-        v: Annotated[UInt8 | None, When("flag", equals=True)]
+        v: Annotated[UInt8 | None, When("flag", equals=True)] = None
 
-    assert MCondV(flag=False, v=300).v == 300
+    assert MCondV(flag=False).v is None
+    # A value the encoder would silently drop is an error.
+    with pytest.raises(ValidationError):
+        MCondV(flag=False, v=3)
     with pytest.raises(ValidationError):
         MCondV(flag=True, v=300)
 
@@ -665,20 +670,23 @@ def test_m13_conditional_field_skips_validation_when_absent():
 # -- M14 / C6: encode does not mutate --------------------------------------------
 
 
-def test_m14_encode_does_not_mutate():
+def test_m14_checksum_reads_the_current_value():
     class Pck(BinaryModel):
         data: Annotated[bytes, Prefixed(UInt16)]
-        cks: Annotated[UInt32, Checksum(CRC32, fields=("data",))]
+        cks: Annotated[UInt32, Checksum(CRC32, fields=("data",))] = field(init=False)
 
     p = Pck(data=b"Hello")
-    p.encode()
-    assert p.cks == 0
-    assert p == Pck(data=b"Hello")
+    assert p.cks == zlib.crc32(b"\x00\x05Hello")
+    p.data = b"Bye"
+    assert p.cks == zlib.crc32(b"\x00\x03Bye")
+    assert p == Pck(data=b"Bye")
+    with pytest.raises(AttributeError):
+        p.cks = 1  # type: ignore[misc]
 
 
 def test_m14_failed_encode_leaves_instance_unchanged():
     class M(BinaryModel):
-        length: Annotated[UInt8, LengthOf("data")]
+        length: Annotated[UInt8, LengthOf("data")] = field(init=False)
         data: Annotated[bytes, Prefixed(UInt16)]
 
     m = M(data=b"x" * 300)
@@ -724,7 +732,7 @@ def test_m17_length_of_on_bytes_is_schema_error():
 
         class Bad(BinaryModel):
             data: Annotated[bytes, Prefixed(UInt16)]
-            length: Annotated[bytes, LengthOf("data")]
+            length: Annotated[bytes, LengthOf("data")] = field(init=False)
 
 
 def test_m17_checksum_on_bytes_is_schema_error():
@@ -732,7 +740,7 @@ def test_m17_checksum_on_bytes_is_schema_error():
 
         class Bad(BinaryModel):
             data: Annotated[bytes, Prefixed(UInt16)]
-            cks: Annotated[bytes, Checksum(CRC32, fields=("data",))]
+            cks: Annotated[bytes, Checksum(CRC32, fields=("data",))] = field(init=False)
 
 
 # -- m7: varint length cap ----------------------------------------------------------
@@ -779,22 +787,20 @@ def test_a8_exports():
         "Limits",
         "AsyncReader",
         "AsyncWriter",
-        "Float",
-        "layout_of",
+        "Integer",
     ):
         assert hasattr(binal, name), name
 
-    # 0.4.0 removals: the codec classes are no longer top-level
-    # exports, and the varint/signedness aliases are gone. The
-    # classes still exist in binal.types (the compiler's
-    # representation objects), but they are not public API.
+    # Removed names: the bool representation object is internal,
+    # the old codec-class names are gone, and so are the
+    # varint/signedness aliases.
     for name in (
-        "IntegerCodec",
-        "FloatCodec",
+        "Exact",
+        "layout_of",
         "BoolCodec",
+        "FloatCodec",
         "VarIntCodec",
         "VarUInt",
-        "VarInt",
         "Signed",
         "Unsigned",
     ):
@@ -819,7 +825,7 @@ def test_m2_bad_schema_fails_at_definition():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            x: Annotated[int, Const(1), Padding(1)]
+            x: Annotated[int, Const(1), Padding(1)] = field(init=False)
 
 
 # -- errors: only BinalError escapes -----------------------------------------------------

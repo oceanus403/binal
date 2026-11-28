@@ -14,8 +14,7 @@ Shape of the hierarchy:
   :class:`VarIntType`, :class:`BitType`, :class:`EnumType`.
 - *Framed* types say how a variable-length value is delimited:
   :class:`BytesType` / :class:`StrType` carry a :class:`Frame`
-  (``Exact``/``Padded`` | ``Prefixed`` | ``Sized`` |
-  ``NullTerminated``), and :class:`ModelType` carries an optional
+  (``Sized``/``Padded`` | ``Prefixed`` | ``NullTerminated``/``Terminated``), and :class:`ModelType` carries an optional
   frame too. A bytes field with no frame reads to the end of the
   input.
 - *Composite* types recurse: :class:`ListType` (element +
@@ -39,21 +38,17 @@ from __future__ import annotations
 import enum
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from ..codecs import Codec
 from ..fields import TaggedUnion
-from ..types import IntegerCodec
+from ..types import ByteOrderName, FloatFormat, Integer, VarIntKind
+from .floats import FLOAT_BITS
+from .spec import config_of, is_compiling, specs_of
 
 if TYPE_CHECKING:
+    from ..model import BinaryModel
     from .expr import EvalScope
-
-
-class _HasFixedSize(Protocol):
-    """A model class (only its ``fixed_size`` is needed here)."""
-
-    @classmethod
-    def fixed_size(cls) -> int | None: ...
 
 
 # -- Frames: how a variable-length value is delimited -----------------------
@@ -65,7 +60,7 @@ class FixedFrame:
     or a callable receiving the evaluation scope. A non-literal
     length makes the field dynamic (``fixed_size()`` is ``None``).
 
-    ``exact`` is the :class:`~binal.fields.Exact` rule: the value is
+    ``exact`` is the :class:`~binal.fields.Sized` rule: the value is
     always exactly ``length`` bytes -- decode returns them as-is and
     encode requires ``len(value) == length``. When ``exact`` is
     False, this is the :class:`~binal.fields.Padded` rule: encode
@@ -86,7 +81,7 @@ class FixedFrame:
 class PrefixedFrame:
     """A length prefix of the given integer/varint type, then the data.
 
-    ``prefix`` is the resolved codec (``IntegerCodec``/``VarIntCodec``),
+    ``prefix`` is the resolved codec (``Integer``/``VarInt``),
     not the annotation it was resolved from.
     """
 
@@ -95,21 +90,27 @@ class PrefixedFrame:
 
 
 @dataclass(frozen=True)
-class SizedFrame:
-    """Length taken from an earlier field named ``field``, or computed
-    by a callable receiving the evaluation scope."""
+class TerminatedFrame:
+    """The value, then ``terminator``; the value may not contain it.
 
-    field: int | str | Callable[[EvalScope], int]
+    ``unit`` is the alignment the terminator is searched at: one code
+    unit of the string encoding (2 bytes in UTF-16, 4 in UTF-32), so
+    bytes inside a character never end the value; 1 for bytes.
+    """
+
+    terminator: bytes
+    unit: int = 1
+    encoding: str | None = None
+
+    def end_of(self, raw: bytes) -> int:
+        """Index of the first aligned terminator in ``raw``, or -1."""
+        start = raw.find(self.terminator)
+        while start != -1 and start % self.unit:
+            start = raw.find(self.terminator, start + 1)
+        return start
 
 
-@dataclass(frozen=True)
-class NullTerminatedFrame:
-    """Terminated by a NUL byte (strings only)."""
-
-    encoding: str = "utf-8"
-
-
-Frame = FixedFrame | PrefixedFrame | SizedFrame | NullTerminatedFrame
+Frame = FixedFrame | PrefixedFrame | TerminatedFrame
 
 
 # -- List counts -------------------------------------------------------------
@@ -148,6 +149,11 @@ class CountTerminated:
     sentinel: Any
     include: bool = False
 
+    def is_terminator(self, element: object) -> bool:
+        if callable(self.sentinel):
+            return bool(self.sentinel(element))
+        return element == self.sentinel
+
 
 @dataclass(frozen=True)
 class CountGreedy:
@@ -166,15 +172,19 @@ class IntType:
 
     bits: int
     signed: bool
-    byte_order: str | None = None
+    byte_order: ByteOrderName | None = None
 
 
 @dataclass(frozen=True)
 class FloatType:
-    """A floating-point value of 16, 32, or 64 bits."""
+    """A binary floating-point value of the given format."""
 
-    bits: int
-    byte_order: str | None = None
+    format: FloatFormat
+    byte_order: ByteOrderName | None = None
+
+    @property
+    def bits(self) -> int:
+        return FLOAT_BITS[self.format]
 
 
 @dataclass(frozen=True)
@@ -184,9 +194,9 @@ class BoolType:
 
 @dataclass(frozen=True)
 class VarIntType:
-    """A variable-length integer (LEB128, optionally zigzag)."""
+    """A variable-length integer (LEB128 or VLQ, optionally zigzag)."""
 
-    kind: str
+    kind: VarIntKind
     zigzag: bool
     bits: int | None = None
 
@@ -239,9 +249,9 @@ class ListType:
 class ModelType:
     """A nested model, optionally read inside a ``frame``."""
 
-    cls: type[_HasFixedSize]
+    cls: type[BinaryModel]
     frame: Frame | None = None
-    byte_order: str | None = None
+    byte_order: ByteOrderName | None = None
 
 
 @dataclass(frozen=True)
@@ -257,16 +267,26 @@ class EnumType:
 class CodecType:
     """A custom codec: the Python value converts to ``storage``."""
 
-    codec: Codec[Any, Any] | type[Codec[Any, Any]]
+    codec: Codec[Any, Any]
     storage: BinaryType
 
 
 @dataclass(frozen=True)
 class UnionType:
-    """A discriminated union of model classes."""
+    """A union of model classes.
+
+    With ``tagged_union`` an earlier field selects the variant; without
+    it the members are tried in declaration order and the first that
+    decodes wins (encoding picks the member the value is an instance of).
+    """
 
     members: tuple[Any, ...]
-    tagged_union: TaggedUnion
+    tagged_union: TaggedUnion | None = None
+
+    @property
+    def models(self) -> tuple[type[BinaryModel], ...]:
+        """The member model classes, in declaration order."""
+        return tuple(m for m in self.members if m is not type(None))
 
 
 @dataclass(frozen=True)
@@ -368,7 +388,7 @@ def _frame_fixed_bits(frame: Frame | None) -> int | None:
         case PrefixedFrame(prefix=prefix):
             # A fixed-width integer prefix adds its width; a varint
             # prefix is variable-length, so the total is dynamic.
-            if isinstance(prefix, IntegerCodec):
+            if isinstance(prefix, Integer):
                 return prefix.bits
             return None
         case _:
@@ -394,7 +414,7 @@ def _nested_fixed_bits(cls: Any) -> int | None:
     the end. A storage model is whole bytes. A model being compiled,
     or one already being sized (recursive), has no known size.
     """
-    if getattr(cls, "_binal_compiling", False):
+    if is_compiling(cls):
         return None
     if cls in _fixed_bits_active:
         return None
@@ -402,14 +422,10 @@ def _nested_fixed_bits(cls: Any) -> int | None:
 
     _fixed_bits_active.add(cls)
     try:
-        if getattr(cls, "_binal_bit_storage_bits", None) is not None:
+        if config_of(cls).storage_bits is not None:
             nested = cls.fixed_size()
             return None if nested is None else nested * 8
-        return compute_fixed_bits(
-            cls._binal_specs(), bit_order=getattr(cls, "_binal_bit_order", "msb")
-        )
-    except Exception:  # noqa: BLE001 - any specs failure means unknown size
-        return None
+        return compute_fixed_bits(specs_of(cls), bit_order=config_of(cls).bit_order)
     finally:
         _fixed_bits_active.discard(cls)
 
@@ -423,8 +439,8 @@ def fixed_bits(btype: BinaryType) -> int | None:
     match unwrap(btype):
         case IntType(bits=bits):
             return bits
-        case FloatType(bits=bits):
-            return bits
+        case FloatType() as float_type:
+            return float_type.bits
         case BoolType():
             return 8
         case VarIntType():
@@ -487,8 +503,8 @@ def referenced_fields(btype: BinaryType) -> frozenset[str]:
 
 def _discriminator_references(btype: BinaryType) -> frozenset[str]:
     match unwrap(btype):
-        case UnionType(tagged_union=tagged_union):
-            return frozenset({tagged_union.discriminator})
+        case UnionType(tagged_union=TaggedUnion(discriminator=discriminator)):
+            return frozenset({discriminator})
         case _:
             return frozenset()
 
@@ -506,8 +522,6 @@ def size_references(btype: BinaryType) -> frozenset[str]:
 
     def _frame_refs(frame: Frame | None) -> frozenset[str]:
         match frame:
-            case SizedFrame(field=field):
-                return frozenset({field}) if isinstance(field, str) else frozenset()
             case FixedFrame(length=length):
                 return frozenset({length}) if isinstance(length, str) else frozenset()
             case _:
@@ -534,7 +548,7 @@ def callable_dependencies(btype: BinaryType) -> tuple[str, ...]:
     """Field names a type's callable expressions declare they read.
 
     The ``depends_on`` hints of every callable inside the type
-    (a ``Sized``/``Exact``/``Padded`` length, a bit width, a list
+    (a ``Sized``/``Padded`` length, a bit width, a list
     count), in first-seen order, deduplicated. A callable without
     the hint declares nothing.
     """
@@ -549,9 +563,6 @@ def callable_dependencies(btype: BinaryType) -> tuple[str, ...]:
 
     def _frame(frame: Frame | None) -> None:
         match frame:
-            case SizedFrame(field=field):
-                if callable(field):
-                    _add(field)
             case FixedFrame(length=length):
                 if callable(length):
                     _add(length)
@@ -590,14 +601,14 @@ def is_unbounded_greedy(
 
     A greedy bytes field (no frame) or a greedy list runs to the end
     of whatever reader it is decoded from. Inside a bounded frame
-    (``Prefixed``/``Sized``/``Exact``/``Padded``) it ends at the frame instead,
+    (``Prefixed``/``Sized``/``Padded``) it ends at the frame instead,
     so it is not greedy to EOF. ``nested_specs`` maps a model class to
     its fields' types; recursive models are visited once -- a model
     class already on the recursion stack has its fields walked by the
     ancestor call, so skipping it cannot miss a greedy field.
     """
     match unwrap(btype):
-        case BytesType(frame=None):
+        case BytesType(frame=None) | StrType(frame=None):
             return True
         case ListType(count=CountGreedy()):
             return True
@@ -616,11 +627,10 @@ def is_unbounded_greedy(
             return False
         case CodecType(storage=storage):
             return is_unbounded_greedy(storage, nested_specs, _seen)
-        case UnionType(tagged_union=tagged_union):
+        case UnionType() as union:
             return any(
-                isinstance(variant, type)
-                and is_unbounded_greedy(ModelType(variant), nested_specs, _seen)
-                for variant in tagged_union.variants.values()
+                is_unbounded_greedy(ModelType(variant), nested_specs, _seen)
+                for variant in union.models
             )
         case _:
             return False
@@ -648,10 +658,9 @@ __all__ = [
     "ListCount",
     "ListType",
     "ModelType",
-    "NullTerminatedFrame",
     "PrefixedFrame",
-    "SizedFrame",
     "StrType",
+    "TerminatedFrame",
     "UnionType",
     "VarIntType",
     "callable_dependencies",

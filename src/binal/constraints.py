@@ -63,7 +63,7 @@ class MinLength:
 
 
 class Pattern:
-    """Require a string value to match a regular expression."""
+    """Require the whole string to match a regular expression (``fullmatch``)."""
 
     def __init__(self, pattern: str) -> None:
         self.pattern = pattern
@@ -76,7 +76,7 @@ class Pattern:
         return f"string matching {self.pattern!r}"
 
     def check(self, value: Any) -> bool:
-        return isinstance(value, str) and self._compiled.search(value) is not None
+        return isinstance(value, str) and self._compiled.fullmatch(value) is not None
 
 
 class Custom:

@@ -40,7 +40,7 @@ from binal import (
     Bool8,
     Codec,
     EnumField,
-    Exact,
+    EvalScope,
     Float32,
     Greedy,
     IncrementalParser,
@@ -54,6 +54,7 @@ from binal import (
     UInt16,
     ZigZag32,
 )
+from binal._internal.spec import specs_of
 from binal._internal.stream import has_greedy_bytes
 from binal.errors import SchemaError
 
@@ -82,10 +83,10 @@ def _identity_codec(storage_ann: Any) -> Codec[Any, Any]:
     class _Codec(Codec[Any, Any]):
         storage = storage_ann
 
-        def encode(self, value: Any) -> Any:
+        def encode(self, value: Any, scope: EvalScope, /) -> Any:
             return value
 
-        def decode(self, value: Any) -> Any:
+        def decode(self, value: Any, scope: EvalScope, /) -> Any:
             return value
 
     return _Codec()
@@ -124,7 +125,7 @@ ROWS: list[tuple[str, Any, Any, Any, tuple[str, ...]]] = [
     ("bitbool", Annotated[bool, Bits(1)], True, bool, ("field", "element", "storage")),
     (
         "bytes-exact",
-        Annotated[bytes, Exact(3)],
+        Annotated[bytes, Sized(3)],
         b"abc",
         bytes,
         ("field", "element", "storage"),
@@ -145,7 +146,7 @@ ROWS: list[tuple[str, Any, Any, Any, tuple[str, ...]]] = [
     ),
     (
         "str-exact",
-        Annotated[str, Exact(3)],
+        Annotated[str, Sized(3)],
         "abc",
         str,
         ("field", "element", "storage"),
@@ -273,10 +274,10 @@ def test_sized_storage(ann: Any, value: Any, py_type: Any) -> None:
 class _PlusOneCodec(Codec[int, int]):
     storage = UInt8
 
-    def encode(self, value: int) -> int:
+    def encode(self, value: int, scope: EvalScope, /) -> int:
         return value + 1
 
-    def decode(self, value: int) -> int:
+    def decode(self, value: int, scope: EvalScope, /) -> int:
         return value - 1
 
 
@@ -293,10 +294,10 @@ def test_codec_as_list_element() -> None:
 class _SizedStrCodec(Codec[str, bytes]):
     storage = Annotated[bytes, Sized("n")]
 
-    def encode(self, value: str) -> bytes:
+    def encode(self, value: str, scope: EvalScope, /) -> bytes:
         return value.encode()
 
-    def decode(self, value: bytes) -> str:
+    def decode(self, value: bytes, scope: EvalScope, /) -> str:
         return value.decode()
 
 
@@ -384,10 +385,10 @@ def test_callable_count_compiles_and_round_trips() -> None:
 class _BadStorageCodec(Codec[int, str]):
     storage = UInt8
 
-    def encode(self, value: int) -> str:
+    def encode(self, value: int, scope: EvalScope, /) -> str:
         return str(value)
 
-    def decode(self, value: str) -> int:
+    def decode(self, value: str, scope: EvalScope, /) -> int:
         return int(value)
 
 
@@ -399,10 +400,10 @@ def test_codec_storage_type_mismatch_rejected() -> None:
 class _OkStorageCodec(Codec[int, int]):
     storage = UInt8
 
-    def encode(self, value: int) -> int:
+    def encode(self, value: int, scope: EvalScope, /) -> int:
         return value
 
-    def decode(self, value: int) -> int:
+    def decode(self, value: int, scope: EvalScope, /) -> int:
         return value
 
 
@@ -415,7 +416,7 @@ def test_codec_storage_type_match_passes() -> None:
 
 
 def test_field_spec_is_frozen() -> None:
-    specs = _field_model(UInt8)._binal_specs()
+    specs = specs_of(_field_model(UInt8))
     assert len(specs) == 1
     with pytest.raises(dataclasses.FrozenInstanceError):
         specs[0].name = "other"  # type: ignore[misc]
@@ -424,8 +425,7 @@ def test_field_spec_is_frozen() -> None:
 def test_no_new_type_ignores() -> None:
     src = Path(__file__).resolve().parents[1] / "src"
     count = sum(path.read_text().count("# type: ignore") for path in src.rglob("*.py"))
-    # 20 at the start of this phase; the migration must not grow it.
-    assert count <= 20
+    assert count == 0
 
 
 # --- has_greedy_bytes over BinaryType --------------------------------

@@ -23,10 +23,9 @@ from binal._internal.btype import (
     IntType,
     ListType,
     ModelType,
-    NullTerminatedFrame,
     PrefixedFrame,
-    SizedFrame,
     StrType,
+    TerminatedFrame,
     UnionType,
     VarIntType,
     fixed_bits,
@@ -36,7 +35,7 @@ from binal._internal.btype import (
     unwrap,
 )
 from binal.fields import TaggedUnion
-from binal.types import IntegerCodec
+from binal.types import Integer
 
 
 def nested_specs(cls):
@@ -65,7 +64,7 @@ class _IntCodec:
 
 def test_kind_name():
     assert kind_name(IntType(8, False)) == "int"
-    assert kind_name(FloatType(32)) == "float"
+    assert kind_name(FloatType("binary32")) == "float"
     assert kind_name(BoolType()) == "bool"
     assert kind_name(VarIntType("uleb128", False)) == "varint"
     assert kind_name(BitType(4)) == "bit"
@@ -75,28 +74,28 @@ def test_kind_name():
     assert kind_name(ModelType(_Inner)) == "model"
     assert kind_name(EnumType(Color, IntType(8, False))) == "enum"
     assert kind_name(CodecType(_IntCodec(), IntType(8, False))) == "codec"
-    assert kind_name(UnionType((), TaggedUnion("k", {}))) == "union"
+    assert kind_name(UnionType((_Inner,), TaggedUnion("k", {1: _Inner}))) == "union"
 
 
 def test_fixed_bits():
     assert fixed_bits(IntType(24, False)) == 24
-    assert fixed_bits(FloatType(64)) == 64
+    assert fixed_bits(FloatType("binary64")) == 64
     assert fixed_bits(BoolType()) == 8
     assert fixed_bits(VarIntType("uleb128", False)) is None
     assert fixed_bits(BitType(5)) == 5
     assert fixed_bits(BytesType(FixedFrame(4))) == 32
-    assert fixed_bits(BytesType(PrefixedFrame(IntegerCodec(8)))) is None
-    assert fixed_bits(BytesType(SizedFrame("n"))) is None
+    assert fixed_bits(BytesType(PrefixedFrame(Integer(8)))) is None
+    assert fixed_bits(BytesType(FixedFrame("n", exact=True))) is None
     assert fixed_bits(BytesType()) is None
     assert fixed_bits(StrType(FixedFrame(3))) == 24
-    assert fixed_bits(StrType(NullTerminatedFrame())) is None
-    assert fixed_bits(ListType(IntType(8, False), CountFixed(3))) == 24
-    assert fixed_bits(ListType(IntType(8, False), CountPrefix(IntegerCodec(8)))) is (
-        None
+    assert (
+        fixed_bits(StrType(TerminatedFrame(b"StrType(NullTerminatedFrame())"))) is None
     )
+    assert fixed_bits(ListType(IntType(8, False), CountFixed(3))) == 24
+    assert fixed_bits(ListType(IntType(8, False), CountPrefix(Integer(8)))) is (None)
     assert fixed_bits(ListType(BitType(12), CountFixed(2))) == 24
     assert fixed_bits(EnumType(Color, IntType(16, False))) == 16
-    assert fixed_bits(UnionType((), TaggedUnion("k", {}))) is None
+    assert fixed_bits(UnionType((_Inner,), TaggedUnion("k", {1: _Inner}))) is None
     assert fixed_bits(ConstrainedType(IntType(8, False), ())) == 8
     assert fixed_bits(CodecType(_IntCodec(), IntType(8, False))) == 8
 
@@ -104,9 +103,9 @@ def test_fixed_bits():
 def test_fixed_bits_model_frames():
     assert fixed_bits(ModelType(_Inner)) == 16
     assert fixed_bits(ModelType(_Inner, FixedFrame(4))) == 32
-    assert fixed_bits(ModelType(_Inner, PrefixedFrame(IntegerCodec(16)))) == 32
-    assert fixed_bits(ModelType(_Inner, PrefixedFrame(IntegerCodec(8)))) == 24
-    assert fixed_bits(ModelType(_Inner, SizedFrame("n"))) is None
+    assert fixed_bits(ModelType(_Inner, PrefixedFrame(Integer(16)))) == 32
+    assert fixed_bits(ModelType(_Inner, PrefixedFrame(Integer(8)))) == 24
+    assert fixed_bits(ModelType(_Inner, FixedFrame("n", exact=True))) is None
 
 
 def test_unwrap_and_frozen():
@@ -121,19 +120,21 @@ def test_unwrap_and_frozen():
 
 
 def test_referenced_fields():
-    assert referenced_fields(BytesType(SizedFrame("n"))) == frozenset({"n"})
-    assert referenced_fields(StrType(SizedFrame("m"))) == frozenset({"m"})
-    assert referenced_fields(ModelType(_Inner, SizedFrame("s"))) == frozenset({"s"})
+    assert referenced_fields(BytesType(FixedFrame("n", exact=True))) == frozenset({"n"})
+    assert referenced_fields(StrType(FixedFrame("m", exact=True))) == frozenset({"m"})
     assert referenced_fields(
-        ListType(BytesType(SizedFrame("n")), CountRef("c"))
+        ModelType(_Inner, FixedFrame("s", exact=True))
+    ) == frozenset({"s"})
+    assert referenced_fields(
+        ListType(BytesType(FixedFrame("n", exact=True)), CountRef("c"))
     ) == frozenset({"n", "c"})
     assert referenced_fields(ListType(IntType(8, False), CountFixed(2))) == frozenset()
     assert referenced_fields(
-        CodecType(_IntCodec(), BytesType(SizedFrame("n")))
+        CodecType(_IntCodec(), BytesType(FixedFrame("n", exact=True)))
     ) == frozenset({"n"})
-    assert referenced_fields(UnionType((), TaggedUnion("kind", {}))) == frozenset(
-        {"kind"}
-    )
+    assert referenced_fields(
+        UnionType((_Inner,), TaggedUnion("kind", {1: _Inner}))
+    ) == frozenset({"kind"})
     assert referenced_fields(IntType(8, False)) == frozenset()
     assert (
         referenced_fields(ListType(IntType(8, False), CountTerminated(0)))
@@ -144,9 +145,7 @@ def test_referenced_fields():
 def test_is_unbounded_greedy():
     assert is_unbounded_greedy(BytesType(), nested_specs)
     assert not is_unbounded_greedy(BytesType(FixedFrame(2)), nested_specs)
-    assert not is_unbounded_greedy(
-        BytesType(PrefixedFrame(IntegerCodec(8))), nested_specs
-    )
+    assert not is_unbounded_greedy(BytesType(PrefixedFrame(Integer(8))), nested_specs)
     assert is_unbounded_greedy(ListType(IntType(8, False), CountGreedy()), nested_specs)
     assert not is_unbounded_greedy(
         ListType(IntType(8, False), CountFixed(2)), nested_specs
@@ -171,7 +170,7 @@ def test_is_unbounded_greedy_nested_and_framed():
         return {
             Outer: [ModelType(InnerGreedy)],
             InnerGreedy: [BytesType()],
-            Framed: [ModelType(InnerGreedy, PrefixedFrame(IntegerCodec(16)))],
+            Framed: [ModelType(InnerGreedy, PrefixedFrame(Integer(16)))],
         }[cls]
 
     # Nested greedy bytes are visible through an unframed model...

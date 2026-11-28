@@ -3,24 +3,37 @@
 from __future__ import annotations
 
 import copy
-import typing
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Buffer, Iterator, Mapping
 from dataclasses import field as dataclass_field
 from pathlib import Path
-from typing import Any, BinaryIO, Self, cast, dataclass_transform
+from typing import (
+    Any,
+    BinaryIO,
+    ClassVar,
+    Protocol,
+    Self,
+    dataclass_transform,
+)
 
-from ._internal.btype import UnionType, kind_name
+from ._internal.btype import IntType, kind_name, unwrap
 from ._internal.buffer import Reader, Writer
-from ._internal.compiler import compile_fields, resolve_type_hints
+from ._internal.compiler import compile_fields, resolve_type_hints, split_annotated
+from ._internal.context import check_context
 from ._internal.decoder import decode_into
 from ._internal.encoder import encode_into
+from ._internal.expr import EvalScope
+from ._internal.layout import build_layout
 from ._internal.limits_check import check_input_size, check_output_size
-from ._internal.sizes import (
-    compute_field_layout,
-    compute_fixed_size,
-    derived_length,
+from ._internal.sizes import compute_field_layout, compute_fixed_size, derived_length
+from ._internal.spec import (
+    Compiling,
+    DerivedField,
+    FieldSpec,
+    ModelConfig,
+    config_of,
+    is_compiling,
+    specs_of,
 )
-from ._internal.spec import FieldSpec
 from ._internal.stream import (
     AsyncRecordReader,
     IncrementalParser,
@@ -28,26 +41,34 @@ from ._internal.stream import (
     ensure_progress,
 )
 from ._internal.validate import validate_model
-from .context import merge_context
 from .errors import DecodeError, EncodeError, SchemaError, ValidationError
 from .layout import ModelLayout
 from .limits import Limits
 from .schema import FieldInfo, Schema
-from .types import IntegerCodec
+from .types import BitOrderName, ByteOrderName, Integer
+
+type Context = Mapping[str, object] | None
 
 
-class AsyncReader(typing.Protocol):
-    """An async byte source, e.g. ``asyncio.StreamReader``."""
+class AsyncReader(Protocol):
+    """An async byte source, such as ``asyncio.StreamReader``."""
 
-    async def read(self, n: int = -1) -> bytes: ...
+    async def read(self, n: int = -1, /) -> bytes: ...
 
 
-class AsyncWriter(typing.Protocol):
-    """An async byte sink, e.g. ``asyncio.StreamWriter``."""
+class AsyncWriter(Protocol):
+    """An async byte sink, such as ``asyncio.StreamWriter``."""
 
-    def write(self, data: bytes) -> None: ...
+    def write(self, data: bytes, /) -> object: ...
 
-    def drain(self) -> Any: ...
+    async def drain(self) -> None: ...
+
+
+class WritableStream(Protocol):
+    """A binary sink: ``write`` returns the bytes written, or ``None``
+    when a non-blocking stream could not take any."""
+
+    def write(self, data: Buffer, /) -> int | None: ...
 
 
 @dataclass_transform(
@@ -66,220 +87,165 @@ class BinaryModel:
             version: UInt8
             payload: Annotated[bytes, Prefixed(UInt16)]
 
-    The constructor is synthesized from the field declarations: every
-    declared field is a constructor parameter of its declared type,
-    in declaration order, usable positionally or by keyword. A field
-    with a class-level default is optional. Fields derived by the
-    schema -- ``Const``, ``LengthOf``, ``CountOf``, ``Checksum``,
-    ``Offset``, ``Padding`` -- take no constructor argument; mark
-    them ``= field(init=False)`` (from ``dataclasses``) so the
-    synthesized constructor excludes them. A ``When``-guarded or
-    ``Optional`` field defaults to ``None`` at runtime; give it an
-    explicit ``= None`` default so the constructor treats it as
-    optional too.
+    The constructor takes every non-derived field, in declaration order
+    (base-class fields first), positionally or by keyword; a field with
+    a class-level default is optional. Derived fields (``Const``,
+    ``LengthOf``, ``CountOf``, ``Checksum``, ``Offset``, ``Padding``)
+    are declared ``= field(init=False)`` and are read-only.
+
+    Class arguments ``byte_order``, ``bit_order``, and ``limits`` are
+    inherited by subclasses unless overridden. Models compare by value
+    and are not hashable, since they are mutable.
     """
 
-    _binal_byte_order: str = "big"
-    _binal_bit_order: str = "msb"
-    _binal_limits: Limits = Limits()
-    _binal_specs_cache: list[FieldSpec] | None = None
-    # BitModel storage (set only by BitModel.__init_subclass__):
-    # the storage width in bits, and the storage codec's own byte
-    # order when it declares one. None on every other model.
-    _binal_bit_storage_bits: int | None = None
-    _binal_bit_storage_order: str | None = None
-    _binal_compiling: bool = False
+    __binal_config__: ClassVar[ModelConfig] = ModelConfig()
+    __binal_specs__: ClassVar[tuple[FieldSpec, ...] | Compiling | None] = None
 
     def __init_subclass__(
         cls,
-        byte_order: str = "big",
-        bit_order: str = "msb",
+        *,
+        byte_order: ByteOrderName | None = None,
+        bit_order: BitOrderName | None = None,
         limits: Limits | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init_subclass__(**kwargs)
-        if byte_order not in ("big", "little"):
+        if byte_order not in (None, "big", "little"):
             raise SchemaError(
                 f"byte_order must be 'big' or 'little', got {byte_order!r}"
             )
-        if bit_order not in ("msb", "lsb"):
+        if bit_order not in (None, "msb", "lsb"):
             raise SchemaError(f"bit_order must be 'msb' or 'lsb', got {bit_order!r}")
-        cls._binal_byte_order = byte_order
-        cls._binal_bit_order = bit_order
-        cls._binal_limits = limits if limits is not None else Limits()
-        cls._binal_specs_cache = None
-        cls._binal_compiling = False
+        inherited = config_of(cls)
+        cls.__binal_config__ = ModelConfig(
+            byte_order=byte_order or inherited.byte_order,
+            bit_order=bit_order or inherited.bit_order,
+            limits=limits or inherited.limits,
+            storage_bits=inherited.storage_bits,
+            storage_order=inherited.storage_order,
+        )
+        cls.__binal_specs__ = None
         # Compile eagerly so schema mistakes fail at class definition.
-        # If the annotations cannot be resolved yet (a forward reference
-        # to a class defined later, including the class itself), defer
-        # compilation to first use. Resolution can fail with several
-        # exception types, so any failure defers.
+        # A forward reference (to a class defined later, or to the
+        # class itself) defers compilation to first use.
         try:
             hints = resolve_type_hints(cls)
-        except Exception:  # noqa: BLE001 - any resolution failure defers
+        except NameError:
             return
-        cls._binal_specs_cache = compile_fields(cls, hints=hints)
-
-    @classmethod
-    def _binal_specs(cls) -> list[FieldSpec]:
-        if cls._binal_specs_cache is None:
-            cls._binal_specs_cache = compile_fields(cls)
-        return cls._binal_specs_cache
-
-    @classmethod
-    def _binal_specs_by_name(cls) -> dict[str, FieldSpec]:
-        return {s.name: s for s in cls._binal_specs()}
+        _install_derived(cls, compile_fields(cls, hints=hints))
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        specs = self.__class__._binal_specs()
-        init_specs = [s for s in specs if s.is_init_field]
+        cls = type(self)
+        init_specs = _init_specs(cls)
         if len(args) > len(init_specs):
             raise TypeError(
-                f"{type(self).__name__} takes at most {len(init_specs)} positional arguments"
+                f"{cls.__name__}() takes {len(init_specs)} positional "
+                f"arguments but {len(args)} were given"
             )
-        values: dict[str, Any] = {}
-        for i, spec in enumerate(init_specs):
-            if i < len(args):
-                values[spec.name] = args[i]
-            elif spec.name in kwargs:
-                values[spec.name] = kwargs.pop(spec.name)
+        for spec, value in zip(init_specs, args):
+            if spec.name in kwargs:
+                raise TypeError(
+                    f"{cls.__name__}() got multiple values for argument {spec.name!r}"
+                )
+            kwargs[spec.name] = value
+        for spec in init_specs:
+            if spec.name in kwargs:
+                value = kwargs.pop(spec.name)
             elif spec.has_default:
-                values[spec.name] = copy.deepcopy(spec.default)
-            elif spec.when is not None:
-                values[spec.name] = None
+                value = copy.deepcopy(spec.default)
             else:
-                # Optional (union with None) defaults to None.
-                if isinstance(spec.btype, UnionType):
-                    values[spec.name] = None
-                else:
-                    raise TypeError(f"Missing required field: {spec.name!r}")
+                raise TypeError(
+                    f"{cls.__name__}() missing required argument {spec.name!r}"
+                )
+            object.__setattr__(self, spec.name, value)
         if kwargs:
             unknown = ", ".join(sorted(kwargs))
-            raise TypeError(f"Unknown fields for {type(self).__name__}: {unknown}")
-
-        for spec in init_specs:
-            object.__setattr__(self, spec.name, values[spec.name])
-
-        # Derived / constant fields.
-        specs_by_name = self.__class__._binal_specs_by_name()
-        for spec in specs:
-            if spec.const is not None:
-                object.__setattr__(self, spec.name, spec.const.value)
-            elif spec.padding is not None:
-                object.__setattr__(self, spec.name, b"\x00" * spec.padding.length)
-            elif spec.length_of is not None:
-                target = values.get(spec.length_of.field)
-                target_spec = specs_by_name.get(spec.length_of.field)
-                target_btype = target_spec.btype if target_spec is not None else None
-                object.__setattr__(
-                    self, spec.name, derived_length(target, target_btype)
-                )
-            elif spec.count_of is not None:
-                target = values.get(spec.count_of.field)
-                object.__setattr__(
-                    self, spec.name, len(target) if target is not None else 0
-                )
-            elif spec.checksum is not None:
-                object.__setattr__(self, spec.name, 0)
-            elif spec.offset is not None:
-                # The target's position is only known at encode time.
-                object.__setattr__(self, spec.name, 0)
-
-        # Validate. One validation function for all three paths
-        # (construction, encoding, decoding): field types, field and
-        # element constraints, nested models, derived consistency,
-        # then __binal_validate__.
-        validate_model(self, path=type(self).__name__, phase="construct")
+            raise TypeError(f"{cls.__name__}() got unexpected arguments: {unknown}")
+        validate_model(self, path=cls.__name__, phase="construct")
 
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):
             return NotImplemented
-        # Compare init fields only: derived values (lengths, counts,
-        # checksums) are functions of them, so a fresh instance and a
-        # decoded one compare equal even though their stored derived
-        # values differ (0 vs. the computed digest).
-        for spec in self.__class__._binal_specs():
-            if not spec.is_init_field:
-                continue
-            if getattr(self, spec.name, None) != getattr(other, spec.name, None):
-                return False
-        return True
-
-    # Mutable models are not hashable: mutating a field would break any
-    # set or dict keyed by the instance. __eq__ remains by value.
-    def __hash__(self) -> int:
-        raise TypeError(f"unhashable type: {type(self).__name__!r}")
+        return all(
+            getattr(self, spec.name) == getattr(other, spec.name)
+            for spec in _init_specs(type(self))
+        )
 
     def __repr__(self) -> str:
-        specs = self.__class__._binal_specs()
-        parts: list[str] = []
-        for spec in specs:
-            if not spec.is_init_field:
-                continue
-            parts.append(f"{spec.name}={getattr(self, spec.name, None)!r}")
+        parts = (
+            f"{spec.name}={getattr(self, spec.name)!r}"
+            for spec in _init_specs(type(self))
+        )
         return f"{type(self).__name__}({', '.join(parts)})"
+
+    def __binal_derived__(self, name: str) -> Any:
+        cls = type(self)
+        specs = specs_of(cls)
+        spec = next(s for s in specs if s.name == name)
+        if spec.when is not None:
+            scope = EvalScope(
+                {s.name: getattr(self, s.name) for s in specs if s.is_init_field}
+            )
+            if not spec.when.matches(scope, phase="encode"):
+                return None
+        if spec.const is not None:
+            return spec.const.value
+        if spec.padding is not None:
+            return bytes(spec.padding.length)
+        if spec.length_of is not None:
+            target = next(s for s in specs if s.name == spec.length_of.field)
+            return derived_length(getattr(self, target.name), target.btype)
+        if spec.count_of is not None:
+            items = getattr(self, spec.count_of.field)
+            return len(items) if items is not None else 0
+        # Checksum and Offset: the value encoding would write.
+        offsets: dict[str, tuple[int, int]] = {}
+        writer = self._encode_to_writer(offsets)
+        start, end = offsets[name]
+        btype = unwrap(spec.btype)
+        assert isinstance(btype, IntType)
+        order = btype.byte_order or config_of(cls).byte_order
+        return int.from_bytes(writer.data[start:end], order, signed=btype.signed)
 
     # -- Encoding / decoding -------------------------------------------------
 
-    def encode(
-        self, *, context: Mapping[str, Any] | None = None, **kwargs: Any
-    ) -> bytes:
-        """Encode this instance.
-
-        ``context`` supplies values for the model's context fields
-        (and for nested models' context fields), as a mapping or as
-        keyword arguments named after the fields.
-        """
-        writer = Writer(
-            bit_order=self.__class__._binal_bit_order,
-            limits=self.__class__._binal_limits,
-        )
+    def _encode_to_writer(
+        self, offsets: dict[str, tuple[int, int]] | None = None
+    ) -> Writer:
+        cls = type(self)
+        config = config_of(cls)
+        writer = Writer(bit_order=config.bit_order, limits=config.limits)
         try:
             encode_into(
                 self,
                 writer,
-                self.__class__._binal_byte_order,
-                type(self).__name__,
-                context=merge_context(context, kwargs),
+                config.byte_order,
+                cls.__name__,
+                offsets,
             )
         except RecursionError as exc:
             raise EncodeError(
                 "Maximum nesting depth exceeded (recursion limit reached)",
-                path=type(self).__name__,
+                path=cls.__name__,
             ) from exc
-        out = writer.bytes()
-        # max_model_size bounds a single model in either direction.
-        check_output_size(
-            len(out), self.__class__._binal_limits, path=type(self).__name__
-        )
-        return out
+        writer.flush_bits()
+        check_output_size(len(writer.data), config.limits, path=cls.__name__)
+        return writer
+
+    def encode(self) -> bytes:
+        """Encode this instance.
+
+        Every value comes from the instance itself, context fields
+        included, so encoding takes no context.
+        """
+        return bytes(self._encode_to_writer().data)
 
     @classmethod
-    def decode(
-        cls,
-        data: bytes | bytearray | memoryview,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Self:
-        """Decode one record from ``data``.
-
-        ``context`` supplies values for the model's context fields
-        (and for nested models' context fields), as a mapping or as
-        keyword arguments named after the fields. A missing required
-        context field raises ``ValidationError`` before any byte is
-        read.
-        """
-        raw = bytes(data)
-        check_input_size(len(raw), cls._binal_limits, path=cls.__name__)
-        reader = Reader(raw, bit_order=cls._binal_bit_order, limits=cls._binal_limits)
+    def _decode_reader(cls, reader: Reader, context: dict[str, object]) -> Self:
+        """Decode one record; ``context`` has passed :func:`check_context`."""
         try:
-            instance = decode_into(
-                cls,
-                reader,
-                cls._binal_byte_order,
-                cls.__name__,
-                context=merge_context(context, kwargs),
+            return decode_into(
+                cls, reader, config_of(cls).byte_order, cls.__name__, context=context
             )
         except RecursionError as exc:
             raise DecodeError(
@@ -287,9 +253,24 @@ class BinaryModel:
                 path=cls.__name__,
                 reason="Maximum nesting depth exceeded",
             ) from exc
-        # Reject trailing data.
-        remaining = reader.remaining()
-        if remaining:
+
+    @classmethod
+    def decode(cls, data: Buffer, *, context: Context = None) -> Self:
+        """Decode one record that spans all of ``data``.
+
+        ``context`` supplies the values of context fields (declared with
+        ``Context()`` anywhere in the model tree) by name; an unknown
+        name or a wrongly typed value is a ``ValidationError``.
+
+        Trailing bytes are an error; use :meth:`decode_partial` to
+        decode a record followed by other data.
+        """
+        view = memoryview(data).cast("B")
+        config = config_of(cls)
+        check_input_size(len(view), config.limits, path=cls.__name__)
+        reader = Reader(view, bit_order=config.bit_order, limits=config.limits)
+        instance = cls._decode_reader(reader, check_context(cls, context))
+        if remaining := reader.remaining():
             raise DecodeError(
                 "Unexpected trailing data",
                 path=cls.__name__,
@@ -302,115 +283,85 @@ class BinaryModel:
 
     @classmethod
     def decode_partial(
-        cls,
-        data: bytes | bytearray | memoryview,
-        offset: int = 0,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
+        cls, data: Buffer, offset: int = 0, *, context: Context = None
     ) -> tuple[Self, int]:
         """Decode one record starting at ``offset``.
 
-        Returns the instance and the number of bytes it consumed.
-        Bytes after the record are left for the caller (unlike
-        ``decode()``, which rejects trailing data). Error offsets are
-        relative to the start of ``data``, not to ``offset``.
-        ``context`` supplies values for the model's context fields,
-        as a mapping or as keyword arguments named after them.
+        Returns the instance and the number of bytes it consumed; bytes
+        after the record are left to the caller. Error offsets are
+        relative to the start of ``data``.
         """
-        raw = bytes(data)
-        if offset < 0 or offset > len(raw):
+        view = memoryview(data).cast("B")
+        if not 0 <= offset <= len(view):
             raise DecodeError(
-                f"Offset {offset} out of range for input of {len(raw)} bytes",
+                f"Offset {offset} out of range for input of {len(view)} bytes",
                 path=cls.__name__,
                 offset=offset,
-                expected=f"between 0 and {len(raw)}",
+                expected=f"between 0 and {len(view)}",
                 received=offset,
                 reason="Offset out of range",
             )
-        reader = Reader(
-            raw[offset:],
-            bit_order=cls._binal_bit_order,
-            limits=cls._binal_limits,
-        )
+        config = config_of(cls)
+        reader = Reader(view[offset:], bit_order=config.bit_order, limits=config.limits)
         try:
-            instance = decode_into(
-                cls,
-                reader,
-                cls._binal_byte_order,
-                cls.__name__,
-                context=merge_context(context, kwargs),
-            )
-        except RecursionError as exc:
-            raise DecodeError(
-                "Maximum nesting depth exceeded (recursion limit reached)",
-                path=cls.__name__,
-                reason="Maximum nesting depth exceeded",
-            ) from exc
-        except DecodeError as exc:
+            instance = cls._decode_reader(reader, check_context(cls, context))
+        except (DecodeError, ValidationError) as exc:
             if exc.offset is not None:
                 exc.offset += offset
             raise
-        except ValidationError as exc:
-            if exc.offset is not None:
-                exc.offset += offset
-            raise
-        # max_model_size is per record: the bytes this record
-        # consumed, not the size of the whole input the caller
-        # happened to hand in.
-        check_input_size(reader.bytes_consumed(), cls._binal_limits, path=cls.__name__)
-        return instance, reader.bytes_consumed()
+        consumed = reader.bytes_consumed()
+        check_input_size(consumed, config.limits, path=cls.__name__)
+        return instance, consumed
 
     @classmethod
-    def incremental_parser(
-        cls, *, context: Mapping[str, Any] | None = None, **kwargs: Any
-    ) -> IncrementalParser[Self]:
+    def incremental_parser(cls, *, context: Context = None) -> IncrementalParser[Self]:
         """A parser that decodes records from chunks fed over time.
 
-        ``context`` is parser-level: every record it produces is
-        decoded with the same context.
+        Every record it produces is decoded with ``context``.
         """
+        config = config_of(cls)
         return IncrementalParser(
             cls,
-            cls._binal_byte_order,
-            bit_order=cls._binal_bit_order,
-            limits=cls._binal_limits,
-            context=merge_context(context, kwargs),
+            config.byte_order,
+            bit_order=config.bit_order,
+            limits=config.limits,
+            context=check_context(cls, context),
         )
+
+    # -- Introspection -------------------------------------------------------
 
     @classmethod
     def fixed_size(cls) -> int | None:
-        # A recursive model has no fixed size, and asking for it while
-        # its own schema is being compiled would re-enter compilation
-        # (compile -> fixed_size -> specs -> compile). While the flag
-        # is set the size is unknown, which is the correct answer for
-        # a model that (transitively) contains itself.
-        if getattr(cls, "_binal_compiling", False):
+        """The encoded size in bytes if every instance has the same size."""
+        if is_compiling(cls):
+            # A model that contains itself has no fixed size.
             return None
-        return compute_fixed_size(cls._binal_specs(), bit_order=cls._binal_bit_order)
+        return compute_fixed_size(specs_of(cls), bit_order=config_of(cls).bit_order)
 
     def encoded_size(self) -> int:
-        return len(self.encode())
+        """The size of :meth:`encode`'s output for this instance."""
+        return len(self._encode_to_writer().data)
 
     def layout(self) -> ModelLayout:
-        """The runtime layout of this instance's encoding.
+        """Where each field of this instance lands when encoded.
 
-        Where each field actually lands: its path, byte and bit
-        offsets, byte and bit sizes, and nested layouts for nested
-        models and lists of models. Unlike ``schema()`` (static), this
-        reflects the instance's actual dynamic sizes.
+        Unlike :meth:`schema` (static), this reflects the instance's
+        actual dynamic sizes, including nested models and lists of
+        models.
         """
-        from .layout import layout_of
-
-        return layout_of(self)
+        return build_layout(self)
 
     @classmethod
     def schema(cls) -> Schema:
-        specs = cls._binal_specs()
-        layout = compute_field_layout(specs, bit_order=cls._binal_bit_order)
-        fields: list[FieldInfo] = []
-        for spec, (offset, size, bit_offset, bit_size) in zip(specs, layout):
-            fields.append(
+        """The static description of the model's fields."""
+        specs = specs_of(cls)
+        config = config_of(cls)
+        layout = compute_field_layout(specs, bit_order=config.bit_order)
+        return Schema(
+            model_name=cls.__name__,
+            byte_order=config.byte_order,
+            bit_order=config.bit_order,
+            fields=tuple(
                 FieldInfo(
                     name=spec.name,
                     type_name=_type_name(spec),
@@ -418,274 +369,186 @@ class BinaryModel:
                     size=size,
                     bit_offset=bit_offset,
                     bit_size=bit_size,
-                    metadata=tuple(spec.metadata),
+                    metadata=spec.metadata,
                 )
-            )
-        return Schema(
-            model_name=cls.__name__,
-            byte_order=cls._binal_byte_order,
-            bit_order=cls._binal_bit_order,
-            fields=fields,
+                for spec, (offset, size, bit_offset, bit_size) in zip(specs, layout)
+            ),
             fixed_size=cls.fixed_size(),
         )
 
-    # -- File I/O ------------------------------------------------------------
+    # -- Files ---------------------------------------------------------------
 
     @classmethod
-    def read_file(
-        cls,
-        path: str | Path,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Self:
-        return cls.decode(
-            Path(path).read_bytes(), context=merge_context(context, kwargs)
-        )
+    def read_file(cls, path: str | Path, *, context: Context = None) -> Self:
+        """Decode the whole file at ``path`` as one record."""
+        return cls.decode(Path(path).read_bytes(), context=context)
 
-    def write_file(
-        self,
-        path: str | Path,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        Path(path).write_bytes(self.encode(context=merge_context(context, kwargs)))
+    def write_file(self, path: str | Path) -> None:
+        """Encode this instance and write it to ``path``, replacing the file.
 
-    # -- Stream I/O ----------------------------------------------------------
-    # Streams are read incrementally: one record at a time, pulling only
-    # the bytes the record needs. read() leaves the stream positioned
-    # exactly after the record, so consecutive records can be read from
-    # the same stream.
+        The record is encoded before the file is opened, so an encoding
+        error leaves an existing file untouched.
+        """
+        Path(path).write_bytes(self.encode())
+
+    # -- Streams -------------------------------------------------------------
 
     @classmethod
-    def read(
-        cls,
-        stream: BinaryIO,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Self:
+    def read(cls, stream: BinaryIO, *, context: Context = None) -> Self:
         """Read one record from a stream.
 
-        A zero-size record raises ``DecodeError`` ("No progress"):
-        in a streaming context a record that consumes no bytes can
-        never advance the stream, so the safe single-call API for
-        a zero-size model is :meth:`decode_partial`, which returns
-        ``consumed == 0`` legitimately.
+        Only the record's bytes are read, so the stream is left
+        positioned right after it. End of stream before the record is
+        a ``DecodeError``; so is a zero-size record, which could never
+        advance a stream.
         """
-        reader = StreamReader(
-            stream,
-            bit_order=cls._binal_bit_order,
-            limits=cls._binal_limits,
-        )
+        config = config_of(cls)
+        reader = StreamReader(stream, bit_order=config.bit_order, limits=config.limits)
         if reader.at_eof():
             raise DecodeError(
                 "Unexpected end of input",
                 path=cls.__name__,
                 reason="Unexpected end of input",
+                is_incomplete=True,
             )
-        try:
-            instance = decode_into(
-                cls,
-                reader,
-                cls._binal_byte_order,
-                cls.__name__,
-                context=merge_context(context, kwargs),
-            )
-        except RecursionError as exc:
-            raise DecodeError(
-                "Maximum nesting depth exceeded (recursion limit reached)",
-                path=cls.__name__,
-                reason="Maximum nesting depth exceeded",
-            ) from exc
-        # max_model_size is per record: the bytes this record
-        # consumed. A greedy record drains the stream, so its size
-        # is checked in StreamReader.read_to_end as it drains.
-        check_input_size(reader.bytes_consumed(), cls._binal_limits, path=cls.__name__)
+        instance = cls._decode_reader(reader, check_context(cls, context))
+        check_input_size(reader.bytes_consumed(), config.limits, path=cls.__name__)
         ensure_progress(reader.bytes_consumed(), cls.__name__)
         return instance
 
-    def write(
-        self,
-        stream: BinaryIO,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        """Write this instance to a stream, then flush it.
+    def write(self, stream: WritableStream) -> None:
+        """Encode this instance and write all of it to ``stream``.
 
-        A short write is retried until the whole record is out:
-        the loop keeps writing the unwritten tail while
-        ``stream.write`` reports a positive count. A stream whose
-        ``write`` returns ``None`` is assumed to have taken the
-        whole buffer (the ``io`` contract for such streams); a
-        ``write`` that returns 0 without writing raises
-        ``OSError`` instead of spinning. The record is encoded
-        fully before any byte is written, so an encoding failure
-        writes nothing.
+        The record is encoded before any byte is written. Short writes
+        are continued until every byte is written. A non-blocking
+        stream that cannot take more data raises ``BlockingIOError``
+        whose ``characters_written`` counts the bytes already written.
+        The stream is not flushed.
         """
-        payload = self.encode(context=merge_context(context, kwargs))
-        view = memoryview(payload)
-        while view:
-            written = cast("int | None", stream.write(view))
-            if written is None:
-                break
-            if written == 0:
-                raise OSError("stream.write returned 0 without writing data")
-            view = view[written:]
-        flush = getattr(stream, "flush", None)
-        if callable(flush):
-            flush()
+        view = memoryview(self.encode())
+        written = 0
+        while written < len(view):
+            count = stream.write(view[written:])
+            if count is None:
+                raise BlockingIOError(0, "stream would block", written)
+            if count <= 0:
+                raise OSError("stream.write made no progress")
+            written += count
 
     @classmethod
-    def iter_read(
-        cls,
-        stream: BinaryIO,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Iterator[Self]:
-        reader = StreamReader(
-            stream,
-            bit_order=cls._binal_bit_order,
-            limits=cls._binal_limits,
-        )
-        merged = merge_context(context, kwargs)
+    def iter_read(cls, stream: BinaryIO, *, context: Context = None) -> Iterator[Self]:
+        """Read records from a stream until it ends cleanly between records."""
+        config = config_of(cls)
+        reader = StreamReader(stream, bit_order=config.bit_order, limits=config.limits)
+        checked = check_context(cls, context)
         while not reader.at_eof():
-            try:
-                instance = decode_into(
-                    cls, reader, cls._binal_byte_order, cls.__name__, context=merged
-                )
-            except RecursionError as exc:
-                raise DecodeError(
-                    "Maximum nesting depth exceeded (recursion limit reached)",
-                    path=cls.__name__,
-                    reason="Maximum nesting depth exceeded",
-                ) from exc
+            instance = cls._decode_reader(reader, checked)
             consumed = reader.bytes_consumed()
-            check_input_size(consumed, cls._binal_limits, path=cls.__name__)
+            check_input_size(consumed, config.limits, path=cls.__name__)
             ensure_progress(consumed, cls.__name__)
             reader.compact()
             yield instance
 
     @classmethod
-    async def read_async(
-        cls,
-        reader: AsyncReader,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> Self:
+    async def read_async(cls, reader: AsyncReader, *, context: Context = None) -> Self:
         """Read one record from an async reader.
 
-        If the read is cancelled (``asyncio.CancelledError``), the
-        underlying ``AsyncRecordReader`` keeps its buffer and stays
-        usable -- a later read resumes from the buffered bytes.
+        Only the record's bytes are requested from ``reader``, so the
+        next record stays in the stream. Cancellation discards the
+        partially read record: bytes already consumed from ``reader``
+        are lost.
         """
-        record_reader = AsyncRecordReader(
-            reader,
-            bit_order=cls._binal_bit_order,
-            limits=cls._binal_limits,
-        )
-        instance = await record_reader.read_record(
-            cls, cls._binal_byte_order, context=merge_context(context, kwargs)
+        instance = await _record_reader(cls, reader, exact=True).read_record(
+            cls, config_of(cls).byte_order, context=check_context(cls, context)
         )
         if instance is None:
             raise DecodeError(
                 "Unexpected end of input",
                 path=cls.__name__,
                 reason="Unexpected end of input",
+                is_incomplete=True,
             )
         return instance
 
-    async def write_async(
-        self,
-        writer: AsyncWriter,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        """Write this instance to an async writer, then drain it.
+    async def write_async(self, writer: AsyncWriter) -> None:
+        """Encode this instance, write it, and wait for ``writer.drain()``.
 
-        Cancellation is not atomic: if the ``await drain()`` is
-        cancelled, the record may already be partly on the wire,
-        and there is no way to take it back. The record is encoded
-        fully before any byte is written, so an encoding failure
-        writes nothing.
+        The record is encoded before any byte is written. If the drain
+        is cancelled the record may be partly sent; there is no
+        rollback.
         """
-        writer.write(self.encode(context=merge_context(context, kwargs)))
-        drain = getattr(writer, "drain", None)
-        if callable(drain):
-            result: Any = drain()
-            if result is not None:
-                await result
+        writer.write(self.encode())
+        await writer.drain()
 
     @classmethod
     async def iter_read_async(
-        cls,
-        reader: AsyncReader,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
+        cls, reader: AsyncReader, *, context: Context = None
     ) -> AsyncIterator[Self]:
-        record_reader = AsyncRecordReader(
-            reader,
-            bit_order=cls._binal_bit_order,
-            limits=cls._binal_limits,
-        )
-        merged = merge_context(context, kwargs)
-        while True:
-            instance = await record_reader.read_record(
-                cls, cls._binal_byte_order, context=merged
-            )
-            if instance is None:
-                return
+        """Read records from an async reader until it ends between records.
+
+        Reads ahead in chunks for throughput: the iterator owns
+        ``reader`` until it is exhausted. Cancellation discards
+        buffered bytes.
+        """
+        records = _record_reader(cls, reader, exact=False)
+        checked = check_context(cls, context)
+        byte_order = config_of(cls).byte_order
+        while (
+            instance := await records.read_record(cls, byte_order, context=checked)
+        ) is not None:
             yield instance
+
+
+def _record_reader(
+    cls: type[BinaryModel], reader: AsyncReader, *, exact: bool
+) -> AsyncRecordReader:
+    config = config_of(cls)
+    return AsyncRecordReader(
+        reader, bit_order=config.bit_order, limits=config.limits, exact=exact
+    )
+
+
+def _init_specs(cls: type[BinaryModel]) -> tuple[FieldSpec, ...]:
+    return tuple(spec for spec in specs_of(cls) if spec.is_init_field)
+
+
+def _install_derived(cls: type[BinaryModel], specs: tuple[FieldSpec, ...]) -> None:
+    """Replace each derived field's ``field(init=False)`` with its descriptor."""
+    for spec in specs:
+        if spec.is_derived:
+            setattr(cls, spec.name, DerivedField(spec.name))
 
 
 def _type_name(spec: FieldSpec) -> str:
     origin = spec.origin
-    if origin is not None and hasattr(origin, "__name__"):
-        return str(origin.__name__)
+    if isinstance(origin, type):
+        return origin.__name__
     return kind_name(spec.btype)
 
 
-def _resolve_bit_storage(storage: Any) -> IntegerCodec:
-    """Resolve a ``BitModel`` storage declaration to its integer codec.
+def _resolve_bit_storage(storage: object) -> Integer:
+    """Resolve a ``BitModel`` storage declaration to its integer type.
 
-    ``storage`` is an integer type (``UInt16``, ``UInt64``, or an
-    ``Annotated`` int type carrying an ``IntegerCodec``); the codec's
-    ``byte_order``, when given, is the storage byte order. The width
-    must be a whole number of bytes -- a storage is written and read
-    as whole bytes.
+    ``storage`` is an integer type such as ``UInt16`` (or an ``Integer``
+    marker). Its width must be a whole number of bytes; its byte order,
+    when given, is the storage byte order.
     """
-    codec: IntegerCodec | None = None
-    if isinstance(storage, IntegerCodec):
-        codec = storage
+    if isinstance(storage, Integer):
+        integer = storage
     else:
-        from ._internal.compiler import split_annotated
-
         _base, meta = split_annotated(storage)
-        for m in meta:
-            if isinstance(m, IntegerCodec):
-                codec = m
-                break
-    if codec is None:
-        raise SchemaError(
-            f"BitModel storage must be an integer type (e.g. UInt16), got {storage!r}"
-        )
-    if codec.bits < 1 or codec.bits % 8 != 0:
+        found = [m for m in meta if isinstance(m, Integer)]
+        if not found:
+            raise SchemaError(
+                f"BitModel storage must be an integer type (e.g. UInt16), got {storage!r}"
+            )
+        integer = found[0]
+    if integer.bits % 8 != 0:
         raise SchemaError(
             "BitModel storage width must be a whole number of bytes, "
-            f"got {codec.bits} bits"
+            f"got {integer.bits} bits"
         )
-    if codec.byte_order is not None and codec.byte_order not in ("big", "little"):
-        raise SchemaError(
-            f"BitModel storage byte_order must be 'big' or 'little', "
-            f"got {codec.byte_order!r}"
-        )
-    return codec
+    return integer
 
 
 class BitModel(BinaryModel):
@@ -693,44 +556,38 @@ class BitModel(BinaryModel):
 
     Fields use ``Annotated[int, Bits(n)]`` or ``Annotated[bool, Bits(1)]``.
 
-    ``storage`` declares the model's storage width: a bit model *is*
-    its storage, so the sum of its fields' bit widths must equal the
-    storage width -- ``storage=UInt16`` with 20 bits of fields is a
-    ``SchemaError`` at class definition. A model without ``storage``
-    keeps the open-ended packing: its fields pack contiguously and
-    the encoding is padded to a whole number of bytes. Trailing
-    padding bits are never implicit: if the fields sum to fewer bits
-    than the storage, name the padding explicitly -- e.g. a
-    ``Const(0)`` bit field, which writes zero on encode and verifies
-    zero on decode.
-
-    Multi-byte storage layout: the fields pack into one integer of
-    the storage width (the first field most significant for
-    ``bit_order="msb"``, least significant for ``"lsb"``) and that
-    integer is serialized with the storage byte order. For a
-    little-endian ``UInt16`` storage the two bytes are swapped
-    relative to the msb-first packing, and the bits within each
-    resulting byte stay msb-first. A storage model is byte-aligned
-    wherever it appears: nested in a parent it starts at the next
-    byte boundary and ends at one.
+    ``storage`` declares the model's storage integer: the fields must
+    add up to exactly its width (name unused bits explicitly, e.g. with
+    a ``Const(0)`` bit field). The fields pack into one integer -- the
+    first field most significant for ``bit_order="msb"``, least
+    significant for ``"lsb"`` -- which is written with the storage byte
+    order. Without ``storage``, fields pack contiguously and the
+    encoding is padded to whole bytes. A storage model is byte-aligned
+    wherever it appears.
     """
 
     def __init_subclass__(
         cls,
         *,
-        storage: Any = None,
-        byte_order: str = "big",
-        bit_order: str = "msb",
+        storage: object = None,
+        byte_order: ByteOrderName | None = None,
+        bit_order: BitOrderName | None = None,
         limits: Limits | None = None,
         **kwargs: Any,
     ) -> None:
         if storage is not None:
-            codec = _resolve_bit_storage(storage)
-            cls._binal_bit_storage_bits = codec.bits
-            cls._binal_bit_storage_order = codec.byte_order
+            integer = _resolve_bit_storage(storage)
+            inherited = config_of(cls)
+            cls.__binal_config__ = ModelConfig(
+                byte_order=inherited.byte_order,
+                bit_order=inherited.bit_order,
+                limits=inherited.limits,
+                storage_bits=integer.bits,
+                storage_order=integer.byte_order,
+            )
         super().__init_subclass__(
             byte_order=byte_order, bit_order=bit_order, limits=limits, **kwargs
         )
 
 
-__all__ = ["AsyncReader", "AsyncWriter", "BinaryModel", "BitModel"]
+__all__ = ["AsyncReader", "AsyncWriter", "BinaryModel", "BitModel", "WritableStream"]

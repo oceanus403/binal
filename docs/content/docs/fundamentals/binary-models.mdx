@@ -31,7 +31,7 @@ Byte order is declared per model with `byte_order="big"` or `byte_order="little"
 
 The constructor is synthesized from the field declarations: every declared field is a constructor parameter of its declared type, in declaration order, usable positionally or by keyword. A field with a class-level default is optional. Type checkers see the synthesized signature, so a wrong argument type, an unknown keyword, or a missing required field is a static error, and IDEs complete parameter names.
 
-Derived fields (`Const`, `LengthOf`, `CountOf`, `Checksum`, `Offset`, `Padding`) take no constructor argument; mark them `= field(init=False)` (from `dataclasses`) so the synthesized constructor excludes them. A `When`-guarded or `Optional` field defaults to `None` at runtime; give it an explicit `= None` default so the constructor treats it as optional too.
+Derived fields (`Const`, `LengthOf`, `CountOf`, `Checksum`, `Offset`, `Padding`) take no constructor argument; mark them `= field(init=False)` (from `dataclasses`) so the synthesized constructor excludes them; a derived field without it is a `SchemaError`. A derived value is read-only and computed from the instance's current values on every access, so it never goes stale. A `When`-guarded field is annotated `X | None` and is `None` exactly when its condition is false; it is required like any other field unless it has a default such as `= None`. A field without a default cannot follow one with a default.
 
 ```python
 from dataclasses import field
@@ -64,4 +64,4 @@ Maybe(has_extra=0)  # extra defaults to None, absent on the wire
 
 A nested model keeps its own configuration: a nested model's own class-level `byte_order` / `bit_order` win over its parent's, and a field-level `ByteOrder` marker on the field that holds the nested model wins over both. A model encodes identically standalone and nested under equivalent configuration.
 
-Models are hashable, consistently with `__eq__` over the init fields. They stay mutable, so a hash is only stable while the instance is not mutated — do not mutate a model while it is a dict key or a set member.
+Models compare by their init fields and are mutable, so they are not hashable.

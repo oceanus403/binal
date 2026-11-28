@@ -18,6 +18,7 @@ expected bytes in the test), and a truncated file fails loudly.
 from __future__ import annotations
 
 import struct
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -35,7 +36,7 @@ from binal.errors import BinalError
 
 
 class Header(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"SLOG")]
+    magic: Annotated[bytes, Const(b"SLOG")] = field(init=False)
     version: UInt8
     count: UInt16
 

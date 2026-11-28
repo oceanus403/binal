@@ -12,6 +12,7 @@ Every binal error is a subclass of `BinalError`, so catching `BinalError` catche
 - `DecodeError` — binary data cannot be decoded. Carries `path`, `offset`, `expected`, `available` (a byte count), `received` (an offending value), and `reason` (a short machine-readable string such as `"Unexpected end of input"`, `"Unexpected trailing data"`, or `"Missing terminator"`). `is_incomplete` marks an error that means the input ended mid-field, and `claimed` is the byte count the failing read needed.
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
 from binal import (
@@ -30,7 +31,7 @@ class Packet(BinaryModel, byte_order="big"):
 
 
 class SizedPacket(BinaryModel, byte_order="big"):
-    length: Annotated[UInt16, LengthOf("payload")]
+    length: Annotated[UInt16, LengthOf("payload")] = field(init=False)
     payload: Annotated[bytes, Sized("length")]
 
 

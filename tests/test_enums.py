@@ -30,6 +30,6 @@ def test_enum_unknown_raises():
 
 def test_enum_unknown_keep():
     class Header(BinaryModel, byte_order="big"):
-        kind: Annotated[MessageType, EnumField(UInt8, on_unknown="keep")]
+        kind: Annotated[MessageType | int, EnumField(UInt8, on_unknown="keep")]
 
     assert Header.decode(b"\x09").kind == 9

@@ -3,143 +3,193 @@
 Each type is an ``Annotated`` alias pairing a Python value type with its
 binary representation, so static typing and runtime encoding agree::
 
-    UInt8 = Annotated[int, IntegerCodec(bits=8, signed=False)]
+    UInt8 = Annotated[int, Integer(8)]
+
+A custom width uses the same spelling directly::
+
+    sample: Annotated[int, Integer(20, signed=True)]
 """
 
 from __future__ import annotations
 
-from typing import Annotated, cast
+from dataclasses import dataclass
+from typing import Annotated, Literal
+
+from .errors import SchemaError
+
+type ByteOrderName = Literal["big", "little"]
+type BitOrderName = Literal["msb", "lsb"]
+type VarIntKind = Literal["uleb128", "sleb128", "vlq"]
+type FloatFormat = Literal[
+    "e4m3", "e5m2", "binary16", "bfloat16", "binary32", "binary64", "x87", "binary128"
+]
 
 
-class IntegerCodec:
-    """Binary representation of an integer: width in bits and signedness."""
+@dataclass(frozen=True, slots=True)
+class Integer:
+    """Integer representation: width in bits, signedness, byte order.
 
-    def __init__(
-        self,
-        bits: int,
-        signed: bool = False,
-        byte_order: str | None = None,
-    ) -> None:
-        self.bits = bits
-        self.signed = signed
-        self.byte_order = byte_order
+    Use it as ``Annotated`` metadata on an ``int``:
+    ``Annotated[int, Integer(24, signed=True)]``. Widths that are not
+    a whole number of bytes are bit-packed. ``byte_order`` overrides
+    the model's byte order for this field.
+    """
 
-    def __repr__(self) -> str:
-        order = f", byte_order={self.byte_order!r}" if self.byte_order else ""
-        return f"IntegerCodec(bits={self.bits}, signed={self.signed}{order})"
+    bits: int
+    signed: bool = False
+    byte_order: ByteOrderName | None = None
 
-
-class FloatCodec:
-    """Binary representation of a floating-point value."""
-
-    def __init__(self, bits: int) -> None:
-        self.bits = bits
-
-    def __repr__(self) -> str:
-        return f"FloatCodec(bits={self.bits})"
+    def __post_init__(self) -> None:
+        if type(self.bits) is not int or self.bits < 1:
+            raise SchemaError(f"Integer bits must be a positive int, got {self.bits!r}")
+        if self.byte_order not in (None, "big", "little"):
+            raise SchemaError(
+                f"Integer byte_order must be 'big' or 'little', got {self.byte_order!r}"
+            )
 
 
+@dataclass(frozen=True, slots=True)
+class Float:
+    """Binary floating-point representation of a ``float``.
+
+    ``format`` is one of ``"binary16"``, ``"binary32"``, ``"binary64"``
+    (IEEE 754), ``"bfloat16"``, ``"e4m3"`` / ``"e5m2"`` (OCP 8-bit;
+    E4M3 has no infinity), ``"x87"`` (80-bit extended precision, with
+    an explicit integer bit), or ``"binary128"``. Encoding rounds to
+    the nearest representable value; a finite value beyond the
+    format's range is an error. The x87 and binary128 formats are wider
+    than a Python ``float``: every ``float`` encodes exactly, and
+    decoding rounds to the nearest ``float``. ``byte_order`` overrides
+    the model's byte order for this field.
+    """
+
+    format: FloatFormat
+    byte_order: ByteOrderName | None = None
+
+    def __post_init__(self) -> None:
+        if self.format not in (
+            "e4m3",
+            "e5m2",
+            "binary16",
+            "bfloat16",
+            "binary32",
+            "binary64",
+            "x87",
+            "binary128",
+        ):
+            raise SchemaError(f"Float format {self.format!r} is not supported")
+        if self.byte_order not in (None, "big", "little"):
+            raise SchemaError(
+                f"Float byte_order must be 'big' or 'little', got {self.byte_order!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class BoolCodec:
-    """Binary representation of a boolean (one byte, 0/1)."""
-
-    def __repr__(self) -> str:
-        return "BoolCodec()"
+    """A boolean as one byte: 0 or 1."""
 
 
-class VarIntCodec:
-    """Variable-length integer encoding.
+@dataclass(frozen=True, slots=True)
+class VarInt:
+    """Variable-length integer: 7 value bits per byte, high bit = "more".
 
-    ``bits`` bounds zigzag-encoded values: a zigzag varint with
-    ``bits=32`` only accepts values in the int32 range (and encodes to at
-    most 5 bytes); ``bits=64`` accepts the int64 range (at most 10 bytes).
-    Plain ULEB128/SLEB128 values (``bits=None``) are arbitrary precision,
-    bounded only by the configured varint byte limit.
+    ``kind`` is ``"uleb128"`` (least significant group first),
+    ``"sleb128"`` (signed, two's complement), or ``"vlq"`` (most
+    significant group first, as in MIDI). ``zigzag=True`` maps signed
+    values to unsigned ones before encoding (0, -1, 1, -2 -> 0, 1, 2, 3).
+    ``bits`` bounds a zigzag value to that two's complement width
+    (``bits=32`` accepts the int32 range, encoding to at most 5 bytes);
+    without it a value is arbitrary precision, bounded only by
+    ``Limits.max_varint_bytes``.
     """
 
-    def __init__(
-        self,
-        kind: str = "uleb128",
-        zigzag: bool = False,
-        bits: int | None = None,
-    ) -> None:
-        self.kind = kind
-        self.zigzag = zigzag
-        self.bits = bits
+    kind: VarIntKind = "uleb128"
+    zigzag: bool = False
+    bits: int | None = None
 
-    def __repr__(self) -> str:
-        bits = f", bits={self.bits}" if self.bits is not None else ""
-        return f"VarIntCodec(kind={self.kind!r}, zigzag={self.zigzag}{bits})"
-
-
-def Integer(bits: int, signed: bool = False) -> Annotated[int, IntegerCodec]:
-    """Custom-width integer type, e.g. ``Integer(24, signed=False)``.
-
-    This is the one spelling for a custom-width integer: pass
-    ``signed=True`` for a signed value instead of a separate
-    ``Signed``/``Unsigned`` helper.
-    """
-    # The returned object is the annotation itself, not an int value; the
-    # cast tells the type checker the field it annotates is an int.
-    return cast(
-        Annotated[int, IntegerCodec],
-        Annotated[int, IntegerCodec(bits=bits, signed=signed)],
-    )
+    def __post_init__(self) -> None:
+        if self.kind not in ("uleb128", "sleb128", "vlq"):
+            raise SchemaError(
+                f"VarInt kind must be 'uleb128', 'sleb128', or 'vlq', got {self.kind!r}"
+            )
+        if self.bits is not None and (type(self.bits) is not int or self.bits < 1):
+            raise SchemaError(f"VarInt bits must be a positive int, got {self.bits!r}")
+        if self.bits is not None and not self.zigzag:
+            raise SchemaError("VarInt bits only bounds zigzag values")
+        if self.zigzag and self.kind == "sleb128":
+            raise SchemaError(
+                "VarInt zigzag values are unsigned; use 'uleb128' or 'vlq'"
+            )
 
 
-def Float(bits: int) -> Annotated[float, FloatCodec]:
-    """Custom-width floating-point type, e.g. ``Float(24)``.
+UInt8 = Annotated[int, Integer(8)]
+Int8 = Annotated[int, Integer(8, signed=True)]
+UInt16 = Annotated[int, Integer(16)]
+Int16 = Annotated[int, Integer(16, signed=True)]
+UInt24 = Annotated[int, Integer(24)]
+Int24 = Annotated[int, Integer(24, signed=True)]
+UInt32 = Annotated[int, Integer(32)]
+Int32 = Annotated[int, Integer(32, signed=True)]
+UInt48 = Annotated[int, Integer(48)]
+Int48 = Annotated[int, Integer(48, signed=True)]
+UInt64 = Annotated[int, Integer(64)]
+Int64 = Annotated[int, Integer(64, signed=True)]
+UInt128 = Annotated[int, Integer(128)]
+Int128 = Annotated[int, Integer(128, signed=True)]
 
-    Only 16, 32, and 64 bits are supported; any other width is a
-    ``SchemaError`` at class definition.
-    """
-    return cast(
-        Annotated[float, FloatCodec],
-        Annotated[float, FloatCodec(bits=bits)],
-    )
-
-
-UInt8 = Annotated[int, IntegerCodec(bits=8, signed=False)]
-Int8 = Annotated[int, IntegerCodec(bits=8, signed=True)]
-UInt16 = Annotated[int, IntegerCodec(bits=16, signed=False)]
-Int16 = Annotated[int, IntegerCodec(bits=16, signed=True)]
-UInt24 = Annotated[int, IntegerCodec(bits=24, signed=False)]
-Int24 = Annotated[int, IntegerCodec(bits=24, signed=True)]
-UInt32 = Annotated[int, IntegerCodec(bits=32, signed=False)]
-Int32 = Annotated[int, IntegerCodec(bits=32, signed=True)]
-UInt64 = Annotated[int, IntegerCodec(bits=64, signed=False)]
-Int64 = Annotated[int, IntegerCodec(bits=64, signed=True)]
-
-Float16 = Annotated[float, FloatCodec(bits=16)]
-Float32 = Annotated[float, FloatCodec(bits=32)]
-Float64 = Annotated[float, FloatCodec(bits=64)]
+Float8E4M3 = Annotated[float, Float("e4m3")]
+Float8E5M2 = Annotated[float, Float("e5m2")]
+Float16 = Annotated[float, Float("binary16")]
+BFloat16 = Annotated[float, Float("bfloat16")]
+Float32 = Annotated[float, Float("binary32")]
+Float64 = Annotated[float, Float("binary64")]
+Float80 = Annotated[float, Float("x87")]
+Float128 = Annotated[float, Float("binary128")]
 
 Bool8 = Annotated[bool, BoolCodec()]
 
-# Variable-length integers.
-ULEB128 = Annotated[int, VarIntCodec(kind="uleb128")]
-SLEB128 = Annotated[int, VarIntCodec(kind="sleb128")]
-ZigZag32 = Annotated[int, VarIntCodec(kind="uleb128", zigzag=True, bits=32)]
-ZigZag64 = Annotated[int, VarIntCodec(kind="uleb128", zigzag=True, bits=64)]
+ULEB128 = Annotated[int, VarInt("uleb128")]
+SLEB128 = Annotated[int, VarInt("sleb128")]
+ZigZag32 = Annotated[int, VarInt("uleb128", zigzag=True, bits=32)]
+ZigZag64 = Annotated[int, VarInt("uleb128", zigzag=True, bits=64)]
+ZigZag = Annotated[int, VarInt("uleb128", zigzag=True)]
+VLQ = Annotated[int, VarInt("vlq")]
 
 __all__ = [
     "SLEB128",
     "ULEB128",
+    "VLQ",
+    "BFloat16",
+    "BitOrderName",
     "Bool8",
+    "ByteOrderName",
     "Float",
+    "Float8E4M3",
+    "Float8E5M2",
     "Float16",
     "Float32",
     "Float64",
+    "Float80",
+    "Float128",
+    "FloatFormat",
     "Int8",
     "Int16",
     "Int24",
     "Int32",
+    "Int48",
     "Int64",
+    "Int128",
     "Integer",
     "UInt8",
     "UInt16",
     "UInt24",
     "UInt32",
+    "UInt48",
     "UInt64",
+    "UInt128",
+    "VarInt",
+    "VarIntKind",
+    "ZigZag",
     "ZigZag32",
     "ZigZag64",
 ]

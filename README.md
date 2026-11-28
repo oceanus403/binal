@@ -44,7 +44,7 @@ decoding, validation, and layout from the same declaration.
 
 ## Installation
 
-binal supports Python 3.13 and newer, with zero runtime dependencies.
+binal supports Python 3.13 and newer. It depends on fastcrc (CRC checksums) and tibs (bfloat16 and 8-bit floats), both with prebuilt wheels.
 
 Add it to a uv project:
 

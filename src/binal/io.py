@@ -31,14 +31,16 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, BinaryIO, Self, cast
+from typing import IO, TYPE_CHECKING, BinaryIO, Literal, Self
 
 from ._internal.buffer import Reader, Writer
+from ._internal.context import check_context
 from ._internal.decoder import decode_into
 from ._internal.limits_check import check_field_length, check_input_size
-from .context import merge_context
+from ._internal.spec import config_of
 from .errors import DecodeError, EncodeError
 from .limits import Limits
+from .types import BitOrderName
 
 if TYPE_CHECKING:
     from .model import BinaryModel
@@ -108,7 +110,7 @@ class BinaryReader(Reader):
 
     ``BinaryReader(data)`` reads from ``data`` (bytes, bytearray, or
     memoryview). ``read_int(bits, signed, byte_order)``,
-    ``read_float(bits, byte_order)``, ``read_varint(kind, zigzag)``,
+    ``read_float(format, byte_order)``, ``read_varint(kind, zigzag)``,
     ``read_bits(width)``, and ``read_bytes(n)`` consume input and
     raise :class:`~binal.DecodeError` on truncation or overlong
     varints. ``seek(pos)`` moves to an absolute byte position;
@@ -128,7 +130,7 @@ class BinaryReader(Reader):
     def __init__(
         self,
         data: bytes | bytearray | memoryview = b"",
-        bit_order: str = "msb",
+        bit_order: BitOrderName = "msb",
         limits: Limits | None = None,
         *,
         _file: BinaryIO | None = None,
@@ -142,7 +144,7 @@ class BinaryReader(Reader):
     # -- File ownership ---------------------------------------------------
 
     @classmethod
-    def open(cls, path: str | Path, *, limits: Limits | None = None) -> BinaryReader:
+    def open(cls, path: str | Path, *, limits: Limits | None = None) -> Self:
         """Open a file for random-access reading.
 
         Returns a reader that owns the file object: it is closed by
@@ -322,6 +324,37 @@ class BinaryReader(Reader):
             check_input_size(len(out), self.limits, path=path)
         return bytes(out)
 
+    # -- Models -------------------------------------------------------------
+
+    def read_model[ModelT: BinaryModel](
+        self, model: type[ModelT], *, context: Mapping[str, object] | None = None
+    ) -> ModelT:
+        """Decode one record at the current position and move past it.
+
+        The record starts at the next byte boundary and is decoded with
+        the model's own bit order and limits, exactly as
+        :meth:`BinaryModel.decode_partial` would.
+        """
+        self._check_open(model.__name__)
+        config = config_of(model)
+        self.align_byte()
+        saved_order, saved_limits = self.bit_order, self.limits
+        start = self.pos
+        self.bit_order, self.limits = config.bit_order, config.limits
+        try:
+            instance = decode_into(
+                model,
+                self,
+                config.byte_order,
+                model.__name__,
+                context=check_context(model, context),
+            )
+        finally:
+            self.bit_order, self.limits = saved_order, saved_limits
+        self.align_byte()
+        check_input_size(self.pos - start, config.limits, path=model.__name__)
+        return instance
+
     # -- Random access ------------------------------------------------------
 
     def read_at[ModelT: BinaryModel](
@@ -330,8 +363,7 @@ class BinaryReader(Reader):
         offset: int,
         size: int | None = None,
         *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
+        context: Mapping[str, object] | None = None,
     ) -> ModelT:
         """Decode one record at an absolute offset.
 
@@ -340,10 +372,8 @@ class BinaryReader(Reader):
         whole file is never loaded: a file-backed reader reads
         exactly ``size`` bytes with ``os.pread``, an in-memory
         reader takes a ``memoryview`` slice without copying. The
-        record is decoded with the supplied context (a mapping, or
-        keyword arguments named after the model's context fields --
-        so ``reader.read_at(Record, offset=entry.offset,
-        size=entry.size, flags=entry.flags)`` works).
+        record is decoded with ``context``, as in
+        :meth:`BinaryModel.decode`.
 
         Bounds are validated *before* reading, as a structured
         :class:`~binal.DecodeError` carrying the offset and size,
@@ -381,7 +411,7 @@ class BinaryReader(Reader):
             total = self._file_size
         else:
             total = len(self._data)
-        limits = cast(Any, model)._binal_limits
+        limits = config_of(model).limits
         if offset < 0 or offset > total:
             raise DecodeError(
                 f"Offset {offset} out of range for input of {total} bytes",
@@ -412,7 +442,7 @@ class BinaryReader(Reader):
                     reason="Window out of range",
                 )
             check_input_size(size, limits, path=model.__name__)
-        merged = merge_context(context, kwargs)
+        merged = check_context(model, context)
         checkpoint = self.checkpoint()
         try:
             if size is not None:
@@ -425,14 +455,14 @@ class BinaryReader(Reader):
                     window = memoryview(self._data)[offset : offset + size]
                 reader = Reader(
                     window,
-                    bit_order=cast(Any, model)._binal_bit_order,
+                    bit_order=config_of(model).bit_order,
                     limits=limits,
                 )
                 try:
                     instance = decode_into(
                         model,
                         reader,
-                        cast(Any, model)._binal_byte_order,
+                        config_of(model).byte_order,
                         model.__name__,
                         context=merged,
                     )
@@ -473,14 +503,14 @@ class BinaryReader(Reader):
                 window = memoryview(self._data)[offset : offset + cap]
             reader = Reader(
                 window,
-                bit_order=cast(Any, model)._binal_bit_order,
+                bit_order=config_of(model).bit_order,
                 limits=limits,
             )
             try:
                 instance = decode_into(
                     model,
                     reader,
-                    cast(Any, model)._binal_byte_order,
+                    config_of(model).byte_order,
                     model.__name__,
                     context=merged,
                 )
@@ -506,7 +536,7 @@ class BinaryWriter(Writer):
     """A sequential binary writer: ints, floats, varints, bits, bytes.
 
     ``write_int(value, bits, signed, byte_order)``,
-    ``write_float(value, bits, byte_order)``,
+    ``write_float(value, format, byte_order)``,
     ``write_varint(value, kind, zigzag)``, ``write_bits(value, width)``,
     and ``write_bytes(value)`` append to the output; ``bytes()``
     returns the accumulated bytes. ``tell()`` is the current byte
@@ -523,7 +553,7 @@ class BinaryWriter(Writer):
 
     def __init__(
         self,
-        bit_order: str = "msb",
+        bit_order: BitOrderName = "msb",
         limits: Limits | None = None,
         *,
         _file: IO[bytes] | None = None,
@@ -536,7 +566,7 @@ class BinaryWriter(Writer):
     # -- File ownership ---------------------------------------------------
 
     @classmethod
-    def open(cls, path: str | Path, mode: str = "wb") -> BinaryWriter:
+    def open(cls, path: str | Path, mode: Literal["wb", "r+b"] = "wb") -> Self:
         """Open a file for random-access writing.
 
         ``mode`` is ``"wb"`` (truncate/create) or ``"r+b"``
@@ -606,20 +636,26 @@ class BinaryWriter(Writer):
         self.flush()
         self._file_pos = pos
 
+    # -- Models -------------------------------------------------------------
+
+    def write_model(self, value: BinaryModel) -> int:
+        """Encode ``value`` at the next byte boundary; return its size."""
+        payload = value.encode()
+        self.flush_bits()
+        self.write_bytes(payload)
+        return len(payload)
+
     # -- Random access ------------------------------------------------------
 
     def write_at(
         self,
         value: BinaryModel | bytes | bytearray | memoryview,
         offset: int,
-        *,
-        context: Mapping[str, Any] | None = None,
-        **kwargs: Any,
     ) -> int:
         """Write ``value`` at an absolute file offset.
 
-        ``value`` is a :class:`~binal.BinaryModel` instance (encoded
-        with the supplied context) or raw bytes. The logical
+        ``value`` is a :class:`~binal.BinaryModel` instance or raw
+        bytes. The logical
         position is restored afterwards, on success and on failure
         alike. Pending sequential bytes are flushed first, so the
         file reflects them before the out-of-order write lands.
@@ -637,7 +673,7 @@ class BinaryWriter(Writer):
         if isinstance(value, bytes | bytearray | memoryview):
             payload = bytes(value)
         else:
-            payload = value.encode(context=merge_context(context, kwargs))
+            payload = value.encode()
         self.flush()
         saved = self._file_pos
         try:

@@ -1,13 +1,16 @@
 [project]
 name = "binal"
-version = "0.4.0"
+version = "0.5.0"
 description = "Declarative binary modeling for Python. Define a format once. Get encoding, decoding, validation, and layout from the same declaration."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Oceanus", email = "295322314+oceanus403@users.noreply.github.com" }]
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "fastcrc>=0.5",
+    "tibs>=2.0.2",
+]
 keywords = [
     "binary",
     "binary-format",

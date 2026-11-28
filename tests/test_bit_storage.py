@@ -27,7 +27,7 @@ from binal import (
     When,
 )
 from binal.errors import DecodeError, SchemaError, ValidationError
-from binal.types import IntegerCodec
+from binal.types import Integer
 
 
 class Pack16(BitModel, storage=UInt16, byte_order="little", bit_order="msb"):
@@ -101,7 +101,7 @@ def test_storage_width_mismatch_is_schema_error():
 def test_storage_must_be_whole_bytes():
     with pytest.raises(SchemaError):
 
-        class Odd(BitModel, storage=IntegerCodec(bits=12)):
+        class Odd(BitModel, storage=Integer(bits=12)):
             a: Annotated[int, Bits(12)]
 
 
@@ -233,7 +233,7 @@ def test_storage_out_of_range_rejected():
 def test_storage_byte_order_from_codec():
     # An explicit storage byte order (on the storage codec) wins for
     # that storage, even when the model default differs.
-    storage = Annotated[int, IntegerCodec(bits=16, byte_order="little")]
+    storage = Annotated[int, Integer(bits=16, byte_order="little")]
 
     class Pack(BitModel, storage=storage, byte_order="big"):
         a: Annotated[int, Bits(8)]

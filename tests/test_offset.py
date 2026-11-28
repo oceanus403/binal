@@ -1,14 +1,15 @@
 """Offset/pointer fields (P2)."""
 
+from dataclasses import field
 from typing import Annotated
 
 import pytest
 
 from binal import (
     BinaryModel,
-    Exact,
     Offset,
     Prefixed,
+    Sized,
     UInt8,
     UInt16,
 )
@@ -17,7 +18,7 @@ from binal.errors import DecodeError, SchemaError
 
 class Pkt(BinaryModel):
     version: UInt8
-    payload_off: Annotated[UInt16, Offset("payload")]
+    payload_off: Annotated[UInt16, Offset("payload")] = field(init=False)
     payload: Annotated[bytes, Prefixed(UInt16)]
 
 
@@ -31,7 +32,7 @@ def test_offset_absolute_from_start():
 
 class PktSelf(BinaryModel):
     version: UInt8
-    payload_off: Annotated[UInt16, Offset("payload", base="self")]
+    payload_off: Annotated[UInt16, Offset("payload", base="self")] = field(init=False)
     payload: Annotated[bytes, Prefixed(UInt16)]
 
 
@@ -44,9 +45,9 @@ def test_offset_relative_to_self():
 
 
 class Gap(BinaryModel):
-    off: Annotated[UInt16, Offset("data")]
-    gap: Annotated[bytes, Exact(3)]
-    data: Annotated[bytes, Exact(2)]
+    off: Annotated[UInt16, Offset("data")] = field(init=False)
+    gap: Annotated[bytes, Sized(3)]
+    data: Annotated[bytes, Sized(2)]
 
 
 def test_offset_round_trip_sequential():
@@ -77,24 +78,24 @@ def test_offset_target_must_be_declared_after():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            data: Annotated[bytes, Exact(2)]
-            off: Annotated[UInt16, Offset("data")]
+            data: Annotated[bytes, Sized(2)]
+            off: Annotated[UInt16, Offset("data")] = field(init=False)
 
 
 def test_offset_field_needs_an_integer_type():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            off: Annotated[bytes, Offset("data")]
-            data: Annotated[bytes, Exact(2)]
+            off: Annotated[bytes, Offset("data")] = field(init=False)
+            data: Annotated[bytes, Sized(2)]
 
 
 def test_offset_target_must_exist():
     with pytest.raises(SchemaError):
 
         class Bad(BinaryModel):
-            off: Annotated[UInt16, Offset("nope")]
-            data: Annotated[bytes, Exact(2)]
+            off: Annotated[UInt16, Offset("nope")] = field(init=False)
+            data: Annotated[bytes, Sized(2)]
 
 
 def test_offset_is_derived_not_a_constructor_arg():
@@ -111,9 +112,9 @@ def test_offset_decode_partial_reports_consumed():
 
 
 class Back(BinaryModel):
-    head: Annotated[bytes, Exact(4)]
-    off: Annotated[UInt16, Offset("data")]
-    data: Annotated[bytes, Exact(4)]
+    head: Annotated[bytes, Sized(4)]
+    off: Annotated[UInt16, Offset("data")] = field(init=False)
+    data: Annotated[bytes, Sized(4)]
     tail: UInt8
 
 

@@ -1,7 +1,16 @@
 from datetime import UTC, datetime
 from typing import Annotated
 
-from binal import SLEB128, ULEB128, BinaryModel, Codec, UInt32, UInt64, ZigZag32
+from binal import (
+    SLEB128,
+    ULEB128,
+    BinaryModel,
+    Codec,
+    EvalScope,
+    UInt32,
+    UInt64,
+    ZigZag32,
+)
 
 
 def test_varint_round_trip():
@@ -19,10 +28,10 @@ def test_custom_codec():
     class TimestampCodec(Codec[datetime, int]):
         storage = UInt64
 
-        def encode(self, value: datetime) -> int:
+        def encode(self, value: datetime, scope: EvalScope, /) -> int:
             return int(value.timestamp())
 
-        def decode(self, value: int) -> datetime:
+        def decode(self, value: int, scope: EvalScope, /) -> datetime:
             return datetime.fromtimestamp(value, tz=UTC)
 
     Timestamp = Annotated[datetime, TimestampCodec()]

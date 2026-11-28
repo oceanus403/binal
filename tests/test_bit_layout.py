@@ -24,7 +24,7 @@ def _assert_schema_layout_agree(cls, instance):
     schema = cls.schema()
     lay = instance.layout()
     assert schema.fixed_size == len(instance.encode()) == lay.total_bytes
-    assert lay.total_bits <= lay.total_bits_padded == lay.total_bytes * 8
+    assert lay.total_bits <= lay.total_bytes * 8
     for info, field in zip(schema.fields, lay.fields):
         assert info.name == field.name
         assert info.offset == field.byte_offset, info.name
@@ -44,7 +44,7 @@ def test_d5_total_bits_is_logical_not_flushed():
     m = NineBits(a=1, b=2)
     lay = m.layout()
     assert lay.total_bits == 9
-    assert lay.total_bits_padded == 16
+    assert lay.total_bytes == 2
     assert lay.total_bytes == 2
     assert len(m.encode()) == 2
     assert NineBits.schema().fixed_size == 2
@@ -143,7 +143,7 @@ def test_layout_bit_span_includes_trailing_alignment():
     assert m.encode() == bytes.fromhex("100230")
     lay = m.layout()
     assert lay.total_bits == 20
-    assert lay.total_bits_padded == 24
+    assert lay.total_bytes == 3
     assert lay.total_bytes == 3
     assert lay.fields[0].bit_offset == 0 and lay.fields[0].bit_size == 4
     assert lay.fields[1].bit_offset == 8 and lay.fields[1].bit_size == 8

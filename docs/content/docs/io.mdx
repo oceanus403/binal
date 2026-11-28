@@ -70,7 +70,7 @@ with BinaryReader.open("dataset.bin") as reader:
     record = reader.read_at(Record, offset=entry.offset, size=entry.size)
     # or, with context from the index entry:
     record = reader.read_at(
-        Record, offset=entry.offset, size=entry.size, flags=entry.flags
+        Record, offset=entry.offset, size=entry.size, context={"flags": entry.flags}
     )
 
 with BinaryWriter.open("dataset.bin", "r+b") as writer:
@@ -83,10 +83,11 @@ No indexed-file framework is needed: read an index model, then `read_at` per ent
 
 The async API works with any async reader/writer pair, e.g.
 `asyncio.StreamReader` / `asyncio.StreamWriter`. `read_async()` reads
-one record; `iter_read_async()` reads records until end of stream. Use
-the iterator (not repeated `read_async()` calls) to read several
-records from one stream, so bytes buffered past one record's end are
-kept for the next.
+one record and requests no byte past its end, so the stream can be
+handed on afterwards; `iter_read_async()` reads records until end of
+stream, reading ahead in chunks, so it owns the stream until it is
+exhausted. `write_async()` writes the encoded record and awaits
+`drain()`.
 
 ```python
 import asyncio

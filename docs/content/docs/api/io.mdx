@@ -39,15 +39,21 @@ final = parser.close()  # the last record, or None
 
 ## `iter_read` / `iter_read_async`
 
-`Packet.iter_read(stream)` yields records from a binary stream until end of stream, buffering only the current record. `Packet.iter_read_async(reader)` is the async equivalent, for any async reader such as `asyncio.StreamReader`. Use the iterators (not repeated `read()` / `read_async()` calls) to read several records from one stream, so bytes buffered past one record's end are kept for the next. A record that makes no progress raises `DecodeError` instead of looping forever.
+`Packet.iter_read(stream)` yields records from a binary stream until end of stream, buffering only the current record. `Packet.iter_read_async(reader)` is the async equivalent, for any async reader such as `asyncio.StreamReader`; it reads ahead in chunks, so it owns the reader until it is exhausted. `read()` and `read_async()` read one record and never request a byte past its end. A record that makes no progress raises `DecodeError` instead of looping forever.
+
+## `write` / `write_async`
+
+`packet.write(stream)` encodes the record and writes it, calling `stream.write` again after a short write. A `write` that returns `None` (a non-blocking raw stream with no room) raises `BlockingIOError` whose `characters_written` counts the bytes already written; a `write` that returns `0` raises `OSError`. The stream is not flushed. `await packet.write_async(writer)` calls `writer.write()` once and awaits `writer.drain()`.
 
 ## `BinaryReader` / `BinaryWriter`
 
 The low-level primitives `BinaryModel` is built on, for code that needs to read or write a binary format without declaring a model: custom codecs, ad-hoc parsers, and formats whose shape is only known at runtime. For declarative modeling, use `BinaryModel` instead.
 
-`BinaryReader(data)` reads from bytes, bytearray, or memoryview. `read_int(bits, signed, byte_order)`, `read_float(bits, byte_order)`, `read_varint(kind, zigzag, bits=None)`, `read_bits(width)`, `read_bytes(n)`, and `read_byte()` consume input and raise `DecodeError` on truncation or an overlong varint. `seek(pos)` moves to an absolute byte position; `remaining()`, `at_eof()`, `bytes_consumed()`, and `bits_consumed()` report position. Limits (`max_field_length`, `max_varint_bytes`, ...) come from `Limits` and are checked before allocation.
+`BinaryReader(data)` reads from bytes, bytearray, or memoryview. `read_int(bits, signed, byte_order)`, `read_float(format, byte_order)` (a `Float` format name such as `"binary32"` or `"bfloat16"`), `read_varint(kind, zigzag, bits=None)` (kind `"uleb128"`, `"sleb128"`, or `"vlq"`), `read_bits(width)`, `read_bytes(n)`, and `read_byte()` consume input and raise `DecodeError` on truncation or an overlong varint. `seek(pos)` moves to an absolute byte position; `remaining()`, `at_eof()`, `bytes_consumed()`, and `bits_consumed()` report position. Limits (`max_field_length`, `max_varint_bytes`, ...) come from `Limits` and are checked before allocation.
 
-`BinaryWriter()` accumulates output. `write_int(value, bits, signed, byte_order)`, `write_float(value, bits, byte_order)`, `write_varint(value, kind, zigzag, bits=None)`, `write_bits(value, width)`, and `write_bytes(value)` append; `bytes()` returns the accumulated bytes. `tell()` is the current byte position (a pending partial byte counts); `tell_bits()` is the bit position. `flush_bits()` pads the current partial byte.
+`read_model(Model, context=None)` decodes one record at the next byte boundary and moves past it, with the model's own bit order and limits; `BinaryWriter.write_model(instance)` is its counterpart and returns the record's size. Together they mix declared records with hand-written fields in one buffer.
+
+`BinaryWriter()` accumulates output. `write_int(value, bits, signed, byte_order)`, `write_float(value, format, byte_order)`, `write_varint(value, kind, zigzag, bits=None)`, `write_bits(value, width)`, and `write_bytes(value)` append; `bytes()` returns the accumulated bytes. `tell()` is the current byte position (a pending partial byte counts); `tell_bits()` is the bit position. `flush_bits()` pads the current partial byte.
 
 ```python
 from binal import BinaryReader, BinaryWriter
@@ -76,7 +82,7 @@ from binal import BinaryReader, BinaryWriter
 with BinaryReader.open("dataset.bin") as reader:
     record = reader.read_at(Record, offset=entry.offset, size=entry.size)
     record = reader.read_at(
-        Record, offset=entry.offset, size=entry.size, flags=entry.flags
+        Record, offset=entry.offset, size=entry.size, context={"flags": entry.flags}
     )
 
 with BinaryWriter.open("dataset.bin", "r+b") as writer:

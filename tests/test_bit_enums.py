@@ -1,6 +1,6 @@
 """Bit-level modeling (§6): enum and flag bit fields (D1).
 
-An enum is a *value* type, ``Bits``/``IntegerCodec`` is the
+An enum is a *value* type, ``Bits``/``Integer`` is the
 *representation*: ``Annotated[TraceOp, Bits(2)]`` compiles to a
 2-bit field carrying the enum -- never silently widened to an 8-bit
 ``UInt8`` field -- converting via the enum on decode and via
@@ -152,12 +152,9 @@ def test_enum_bit_field_out_of_range_raises():
     # 2 is in range for 2 bits but not a member of TwoVal.
     with pytest.raises(DecodeError):
         M.decode(b"\x80")
-    # A raw int in range is accepted (it is what on_unknown="keep"
-    # produces), and round-trips.
-    assert M(op=2).encode() == b"\x80"  # type: ignore[arg-type]
-    # A raw int outside the bit range is rejected.
+    # Without on_unknown="keep" only members are values.
     with pytest.raises(ValidationError):
-        M(op=4).encode()  # type: ignore[arg-type]
+        M(op=2)  # type: ignore[arg-type]
 
     class BigVal(enum.IntEnum):
         BIG = 5
@@ -177,7 +174,7 @@ def test_enum_bit_field_on_unknown_keep():
         Y = 1
 
     class M(BitModel):
-        op: Annotated[TwoVal, Bits(2, on_unknown="keep")]
+        op: Annotated[TwoVal | int, Bits(2, on_unknown="keep")]
 
     decoded = M.decode(b"\x80")
     assert decoded.op == 2
@@ -215,12 +212,12 @@ def test_bits_on_unknown_requires_enum():
         class Bad(BitModel):
             f: Annotated[int, Bits(4, on_unknown="keep")]
 
-    with pytest.raises(ValueError):
-        Bits(4, on_unknown="drop")
+    with pytest.raises(SchemaError):
+        Bits(4, on_unknown="drop")  # type: ignore[arg-type]
 
 
 def test_enum_underlying_from_integer_codec():
-    # An IntegerCodec on an enum field is now its underlying type
+    # An Integer on an enum field is now its underlying type
     # (previously it was ignored and UInt8 was used silently).
     class Color(enum.IntEnum):
         RED = 1

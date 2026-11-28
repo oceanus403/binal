@@ -38,11 +38,11 @@ Masked(bits=[1, 0, 1], items=[10, 20]).encode()
 # b'\x01\x00\x01\x00\x0a\x00\x14'
 ```
 
-The same callable spelling works for sizes (`Sized`), offsets (`Offset`), alignments (`Align`), lengths (`Exact` / `Padded`), and bit widths (`Bits`). A callable may declare what it reads via a `depends_on` attribute, so the compiler can check the reference at class definition; without it, reading a missing key raises a structured error naming the field, never a bare `KeyError`.
+The same callable spelling works for sizes (`Sized`), offsets (`Offset`), alignments (`Align`), lengths (`Sized` / `Padded`), and bit widths (`Bits`). A callable may declare what it reads via a `depends_on` attribute, so the compiler can check the reference at class definition; without it, reading a missing key raises a structured error naming the field, never a bare `KeyError`.
 
 ## Terminated collections
 
-`Terminated(0xFFFF)` reads elements until one equals the sentinel value. The terminator is consumed but not included in the result, unless `include=True`. If the input ends without the terminator, decoding fails with `DecodeError`. A callable sentinel is a predicate: reading stops at the first element for which it returns `True`.
+`Terminated(0xFFFF)` reads elements until one equals the sentinel value. The terminator is consumed but not included in the result, unless `include=True`. If the input ends without the terminator, decoding fails with `DecodeError`. On encode, a list without `include=True` must not contain the sentinel (the encoder appends it); with `include=True` it must end with the sentinel and contain it nowhere else, so the bytes always decode back to the same list. A callable sentinel is a predicate: reading stops at the first element for which it returns `True`; the encoder cannot invent such an element, so a predicate requires `include=True`.
 
 ```python
 from typing import Annotated
@@ -73,4 +73,38 @@ class Tail(BinaryModel, byte_order="big"):
 
 
 Tail.decode(b"\x09\x01\x02\x03").rest  # [1, 2, 3]
+```
+
+## Length-bounded collections
+
+`Sized(n)` or `Prefixed(UInt16)` on a list bounds it by a byte length rather than an element count: decode reads elements until the frame is used up, and the frame must end on an element boundary. `LengthOf` on such a list gives its encoded byte length. A byte-bounded list takes no `Array` or `Terminated`.
+
+```python
+from dataclasses import field
+from typing import Annotated
+
+from binal import BinaryModel, LengthOf, Sized, UInt8, UInt16
+
+
+class Block(BinaryModel, byte_order="big"):
+    size: Annotated[UInt8, LengthOf("words")] = field(init=False)
+    words: Annotated[list[UInt16], Sized("size")]
+
+
+Block(words=[1, 2]).encode()  # b'\x04\x00\x01\x00\x02'
+```
+
+## Tuples
+
+`tuple[A, B, ...]` is a fixed sequence of differently typed items, written in order with no count, exactly like the same fields written out. Each item is any type a field can have; the tuple takes the model's byte and bit order.
+
+```python
+from binal import BinaryModel, Float32, UInt16
+
+
+class Point(BinaryModel, byte_order="little"):
+    position: tuple[UInt16, UInt16, Float32]
+
+
+Point(position=(3, 4, 0.5)).encode()
 ```

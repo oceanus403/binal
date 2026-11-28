@@ -10,6 +10,7 @@ from binal import (
     Terminated,
     UInt8,
     UInt16,
+    ValidationError,
 )
 from binal.errors import DecodeError, SchemaError
 
@@ -25,10 +26,17 @@ def test_terminated_value_sentinel_round_trips():
     assert M.decode(enc).vals == [1, 2, 3]
 
 
-def test_terminated_encoder_does_not_double_append():
-    # A list that already ends with the sentinel is written as-is.
-    m = M(vals=[1, 0xFFFF])
-    assert m.encode() == bytes.fromhex("0001ffff")
+def test_terminated_sentinel_inside_excluded_list_rejected():
+    # Decoding would stop at the sentinel, so it cannot be data.
+    with pytest.raises(ValidationError):
+        M(vals=[1, 0xFFFF]).encode()
+
+
+def test_terminated_include_needs_sentinel_last():
+    with pytest.raises(ValidationError):
+        MInclude(vals=[1, 2]).encode()
+    with pytest.raises(ValidationError):
+        MInclude(vals=[0xFFFF, 2, 0xFFFF]).encode()
 
 
 class MInclude(BinaryModel):
@@ -54,12 +62,18 @@ def test_terminated_empty_input_rejected():
 
 def test_terminated_predicate_sentinel():
     class MP(BinaryModel):
-        vals: Annotated[list[UInt8], Terminated(lambda x: x == 0)]
+        vals: Annotated[list[UInt8], Terminated(lambda x: x == 0, include=True)]
 
     m = MP(vals=[5, 6, 0])
     enc = m.encode()
     assert enc == bytes.fromhex("050600")
-    assert MP.decode(enc).vals == [5, 6]
+    assert MP.decode(enc) == m
+
+
+def test_terminated_predicate_needs_include():
+    # Without the terminator in the list there is no value to write.
+    with pytest.raises(SchemaError):
+        Terminated(lambda x: x == 0)
 
 
 def test_terminated_conflicts_with_array():

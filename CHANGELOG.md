@@ -5,6 +5,115 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-11-28
+
+### Changed
+
+- Python 3.13 is the minimum supported version.
+- Models are not hashable: they compare by value and are mutable.
+- Context is decode-only and passed as `context={...}`; context
+  keyword arguments are gone. `encode()`, `write()`, `write_file()`,
+  `write_async()`, and `BinaryWriter.write_at()` take no context,
+  since an instance already holds its context fields' values. An
+  unknown context key, or a context that is not a mapping, is a
+  `ValidationError`.
+- A context field is required unless it has a class-level default;
+  `Context(default=...)` is removed and allowing `None` in the
+  annotation no longer makes the field optional.
+- Codecs have one signature, `encode(value, scope, /)` and
+  `decode(value, scope, /)`, where `scope` is the `EvalScope` of
+  earlier fields and context. A codec must be used as an instance.
+- Derived fields (`Const`, `LengthOf`, `CountOf`, `Checksum`,
+  `Offset`, `Padding`) must be declared `= field(init=False)`. Their
+  values are read-only and computed from the instance on every
+  access, so `LengthOf`/`CountOf` never go stale and `Checksum`/
+  `Offset` report the encoded value instead of `0`.
+- A `When` field must be annotated `X | None`; it is `None` exactly
+  when its condition is false, has no implicit `None` default, and a
+  value given while the condition is false is a `ValidationError`. A
+  `When(predicate)` field is present when the predicate's result is
+  truthy.
+- A field whose size or count comes from a conditional field must
+  share that field's `When`; the implicit "read to the end of the
+  input when the length is absent" fallback is removed.
+- A field without a default cannot follow a field with one.
+- `Integer` is public field metadata (`Annotated[int, Integer(24)]`)
+  with an optional `byte_order`.
+- An enum field only accepts members. `on_unknown="keep"` requires an
+  `Enum | int` annotation, since unknown values decode as `int`.
+- `TaggedUnion` variants must be exactly the union's members, given as
+  classes; string variant names are removed.
+- `Terminated` rejects a list that would not decode back to itself: a
+  sentinel inside a list without `include=True`, or a list with
+  `include=True` that does not end with exactly one sentinel. A
+  predicate sentinel requires `include=True`.
+- A stripped `Padded` value that decoding would not give back
+  unchanged (for example one ending with the pad byte) is a
+  `ValidationError`.
+- `Pattern` matches the whole string (`re.fullmatch`).
+- Field markers validate their arguments when constructed and raise
+  `SchemaError`.
+- `BinaryModel.write()` retries short writes, raises
+  `BlockingIOError` when the stream returns `None` and `OSError` when
+  it returns `0`, and no longer flushes the stream.
+- `read_async()` requests no byte past the record, so the stream can
+  be handed on after it.
+- `Schema` and `FieldInfo` are frozen; `Schema.fields` is a tuple.
+- Binal depends on `fastcrc`, which computes every built-in CRC, and
+  `tibs`, which encodes bfloat16 and the 8-bit float formats.
+- `BinaryReader.read_float()` / `BinaryWriter.write_float()` take a
+  float format name (`"binary32"`, `"bfloat16"`, ...) instead of a
+  bit width, and `read_varint()` / `write_varint()` accept the
+  `"vlq"` kind.
+- A union field without `TaggedUnion` is an untagged union instead of
+  a `SchemaError`.
+- `Sized` / `Prefixed` on a list bound it by byte length instead of
+  being rejected.
+- `NullTerminated` and `Terminated(delimiter)` apply to `bytes` and
+  `str` fields, and `Greedy()` to `str` fields.
+- The varint representation is `VarInt`, and `Float` takes a format
+  name instead of a bit width (`Float(format, byte_order=None)`);
+  both are public.
+
+### Added
+
+- `BinaryReader.read_model()` and `BinaryWriter.write_model()` read
+  and write one model record at the current position.
+- `WritableStream`, the protocol `BinaryModel.write()` accepts.
+- `binal.types.ByteOrderName` and `binal.types.BitOrderName`.
+- Integers: `UInt48`, `Int48`, `UInt128`, `Int128`.
+- Floats: `Float8E4M3`, `Float8E5M2`, `BFloat16`, `Float80` (x87
+  extended), and `Float128` (binary128).
+- Decimal floating point: `Decimal32BID`, `Decimal32DPD`,
+  `Decimal64BID`, `Decimal64DPD`, `Decimal128BID`, `Decimal128DPD`,
+  and `DecimalFloat(bits, encoding)`; encoding is exact.
+- Varints: `VLQ` and the arbitrary-precision `ZigZag`.
+- Fixed point: `FixedPoint(bits, fraction_bits, signed=True)`,
+  `Q(m, n)`, and `DecimalFixed(bits, scale, signed=True)`.
+- `BCD(digits, packed=True, signed=False)`, packed and unpacked.
+- `Bit` and `Bool1`, one-bit integer and boolean aliases.
+- `tuple[A, B, ...]` fields.
+- Recursive models defined inside a function.
+- Semantic types: `UUID`, `GUID`, `IPv4`, `IPv6`, `MAC`, `Complex64`,
+  `Complex128`, `Timestamp`, `DateTime`, `Date`, `Time`, `Duration`,
+  and `Rational`, with their codec classes (`UUIDCodec`,
+  `IPv4Codec`, `IPv6Codec`, `MACCodec`, `ComplexCodec`).
+- Checksums: `CRC8`, `CRC16Modbus`, `CRC32C`, and `CRC64`.
+
+### Removed
+
+- `Exact`, `layout_of`, and `ModelLayout.total_bits_padded`.
+- The `binal.bits` and `binal.collections` modules.
+
+### Fixed
+
+- Inherited fields are ordered base first, and `byte_order`,
+  `bit_order`, and `limits` are inherited by subclasses.
+- `NullTerminated` writes and reads a NUL code unit of the encoding's
+  width (two bytes for UTF-16), rejects a string containing NUL, and
+  rejects encodings whose NUL is not a run of zero bytes.
+- `None` for a required field is rejected at construction.
+
 ## [0.4.0] - 2026-11-26
 
 ### Added
@@ -28,9 +137,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `layout_of(instance)` is now exported from the top level
   (`from binal import layout_of`): it was already public in
   `binal.layout` but missing from `binal.__all__`.
-- Migration guide for 0.3.0 → 0.4.0 in the docs (Advanced /
-  Migrating from 0.3.0 to 0.4.0), with before/after code for every
-  breaking change in this release.
 - Random-access I/O: `BinaryReader.open(path)` returns a reader
   that owns its file (closed by the context manager or `close()`)
   and reads through `os.pread` without loading the file, and

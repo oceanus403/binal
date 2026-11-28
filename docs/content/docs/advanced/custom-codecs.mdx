@@ -7,16 +7,16 @@ description: Separate Python and binary representations
 from datetime import datetime, timezone
 from typing import Annotated
 
-from binal import BinaryModel, Codec, UInt32, UInt64
+from binal import BinaryModel, Codec, EvalScope, UInt32, UInt64
 
 
 class TimestampCodec(Codec[datetime, int]):
     storage = UInt64
 
-    def encode(self, value: datetime, context=None) -> int:
+    def encode(self, value: datetime, scope: EvalScope, /) -> int:
         return int(value.timestamp())
 
-    def decode(self, value: int, context=None) -> datetime:
+    def decode(self, value: int, scope: EvalScope, /) -> datetime:
         return datetime.fromtimestamp(value, tz=timezone.utc)
 
 
@@ -28,4 +28,4 @@ class Event(BinaryModel, byte_order="big"):
     timestamp: Timestamp
 ```
 
-A codec may see the external context: declare an optional `context` parameter — `def encode(self, value, context=None)` / `def decode(self, value, context=None)` — and the encoder/decoder pass the context mapping supplied to the entry point (or `None` when no context was supplied). A codec written without it keeps working and is called without context.
+`scope` is a read-only mapping of the fields before this one and the context fields, so a codec that depends on another value reads it as `scope["name"]`.

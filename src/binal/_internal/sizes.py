@@ -25,11 +25,15 @@ validator needs it without importing the encoder.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, cast
 
+from ..errors import SchemaError
+from ..types import BitOrderName
 from .btype import (
     BinaryType,
     BitType,
+    CodecType,
     CountFixed,
     CountPrefix,
     EnumType,
@@ -40,7 +44,8 @@ from .btype import (
     fixed_bits,
     unwrap,
 )
-from .spec import FieldSpec
+from .generated import BoundedListCodec
+from .spec import FieldSpec, config_of, is_compiling, specs_of
 
 
 def derived_length(target_value: Any, target_btype: BinaryType | None) -> int:
@@ -54,6 +59,13 @@ def derived_length(target_value: Any, target_btype: BinaryType | None) -> int:
             if isinstance(unwrapped, StrType):
                 encoding = unwrapped.encoding
         return len(target_value.encode(encoding))
+    if target_btype is not None:
+        unwrapped = unwrap(target_btype)
+        if isinstance(unwrapped, CodecType) and isinstance(
+            unwrapped.codec, BoundedListCodec
+        ):
+            # A byte-bounded list: its length is the bytes it encodes to.
+            return len(unwrapped.codec.storage(target_value).encode())
     if isinstance(target_value, (list, tuple)):
         return len(cast(Any, target_value))
     if target_value is None:
@@ -61,7 +73,9 @@ def derived_length(target_value: Any, target_btype: BinaryType | None) -> int:
     # Nested model: encoded size.
     if hasattr(target_value, "encoded_size"):
         return int(target_value.encoded_size())
-    return int(target_value) if isinstance(target_value, int) else len(target_value)  # type: ignore[arg-type]
+    if isinstance(target_value, int):
+        return target_value
+    return len(target_value)
 
 
 def _round_up(value: int, multiple: int) -> int:
@@ -69,7 +83,7 @@ def _round_up(value: int, multiple: int) -> int:
 
 
 def starts_bit_packed(
-    btype: BinaryType, order: str, seen: frozenset[Any] = frozenset()
+    btype: BinaryType, order: BitOrderName, seen: frozenset[Any] = frozenset()
 ) -> bool:
     """Whether a field of this type starts at the current bit position.
 
@@ -94,9 +108,9 @@ def starts_bit_packed(
         case ModelType(cls=cls, frame=frame):
             if frame is not None:
                 return False
-            if getattr(cls, "_binal_bit_storage_bits", None) is not None:
+            if config_of(cls).storage_bits is not None:
                 return False
-            if getattr(cls, "_binal_bit_order", "msb") != order:
+            if config_of(cls).bit_order != order:
                 return False
             return _model_starts_bit_packed(cls, order, seen)
         case _:
@@ -104,7 +118,7 @@ def starts_bit_packed(
 
 
 def _model_starts_bit_packed(
-    cls: Any, order: str, seen: frozenset[Any] = frozenset()
+    cls: Any, order: BitOrderName, seen: frozenset[Any] = frozenset()
 ) -> bool:
     """Whether a nested model's first unconditional field packs bits.
 
@@ -114,11 +128,11 @@ def _model_starts_bit_packed(
     whose specs cannot be read is assumed not to pack -- the size is
     unknown there anyway.
     """
-    if cls in seen or getattr(cls, "_binal_compiling", False):
+    if cls in seen or is_compiling(cls):
         return False
     try:
-        specs = cls._binal_specs()
-    except Exception:  # noqa: BLE001 - any specs failure means not packed
+        specs = specs_of(cls)
+    except (SchemaError, NameError):
         return False
     seen = seen | {cls}
     for spec in specs:
@@ -135,15 +149,12 @@ def _nested_bit_order(btype: BinaryType) -> str | None:
     unwrapped = unwrap(btype)
     if isinstance(unwrapped, ModelType):
         cls = unwrapped.cls
-        if (
-            unwrapped.frame is None
-            and getattr(cls, "_binal_bit_storage_bits", None) is None
-        ):
-            return getattr(cls, "_binal_bit_order", "msb")
+        if unwrapped.frame is None and config_of(cls).storage_bits is None:
+            return config_of(cls).bit_order
     return None
 
 
-def _consumed_bits(btype: BinaryType, size_bits: int, order: str) -> int:
+def _consumed_bits(btype: BinaryType, size_bits: int, order: BitOrderName) -> int:
     """Bits a field actually consumes on the wire.
 
     Usually its fixed size, but a fixed-count list of unframed
@@ -157,10 +168,10 @@ def _consumed_bits(btype: BinaryType, size_bits: int, order: str) -> int:
         if (
             isinstance(elem, ModelType)
             and elem.frame is None
-            and getattr(elem.cls, "_binal_bit_storage_bits", None) is None
+            and config_of(elem.cls).storage_bits is None
             and isinstance(unwrapped.count, CountFixed)
         ):
-            elem_order = getattr(elem.cls, "_binal_bit_order", "msb")
+            elem_order = config_of(elem.cls).bit_order
             if elem_order != order:
                 elem_bits = fixed_bits(elem)
                 if elem_bits is not None:
@@ -169,7 +180,7 @@ def _consumed_bits(btype: BinaryType, size_bits: int, order: str) -> int:
 
 
 def _simulate(
-    specs: list[FieldSpec], bit_order: str = "msb"
+    specs: Sequence[FieldSpec], bit_order: BitOrderName = "msb"
 ) -> tuple[list[tuple[int | None, int | None]], int | None]:
     """Walk the specs as the writer would.
 
@@ -223,7 +234,9 @@ def _simulate(
     return entries, None if dynamic else pos_bits
 
 
-def compute_fixed_bits(specs: list[FieldSpec], bit_order: str = "msb") -> int | None:
+def compute_fixed_bits(
+    specs: Sequence[FieldSpec], bit_order: BitOrderName = "msb"
+) -> int | None:
     """Total fixed size in bits (logical), or None if any field is dynamic.
 
     The bit position at the end of the last field, before the final
@@ -235,7 +248,9 @@ def compute_fixed_bits(specs: list[FieldSpec], bit_order: str = "msb") -> int | 
     return final_pos
 
 
-def compute_fixed_size(specs: list[FieldSpec], bit_order: str = "msb") -> int | None:
+def compute_fixed_size(
+    specs: Sequence[FieldSpec], bit_order: BitOrderName = "msb"
+) -> int | None:
     """Total fixed size in bytes, or None if any field is dynamic.
 
     Simulates the writer exactly (see :func:`_simulate`): bit fields
@@ -251,7 +266,7 @@ def compute_fixed_size(specs: list[FieldSpec], bit_order: str = "msb") -> int | 
 
 
 def compute_field_layout(
-    specs: list[FieldSpec], bit_order: str = "msb"
+    specs: Sequence[FieldSpec], bit_order: BitOrderName = "msb"
 ) -> list[tuple[int | None, int | None, int | None, int | None]]:
     """Byte offset, byte size, bit offset, and bit size per field.
 

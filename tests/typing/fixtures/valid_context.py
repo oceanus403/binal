@@ -33,10 +33,10 @@ reveal_type(record)
 reveal_type(record.flags)
 reveal_type(record.mode)
 
-decoded = Record.decode(b"\x01data", flags=RecordFlags.HAS_PAYLOAD)
+decoded = Record.decode(b"\x01data", context={"flags": RecordFlags.HAS_PAYLOAD})
 reveal_type(decoded)
 decoded_mapped = Record.decode(b"\x01data", context={"flags": RecordFlags.HAS_PAYLOAD})
 reveal_type(decoded_mapped)
 
-encoded = record.encode(flags=RecordFlags.HAS_PAYLOAD)
+encoded = record.encode()
 reveal_type(encoded)

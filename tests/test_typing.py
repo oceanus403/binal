@@ -95,6 +95,8 @@ def _diagnostics_by_file() -> dict[str, list[dict[str, object]]]:
             "-m",
             "pyright",
             "--outputjson",
+            "--pythonpath",
+            sys.executable,
             *[str(path) for path in sorted(FIXTURES.glob("*.py"))],
         ],
         cwd=TYPING_DIR,

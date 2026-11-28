@@ -3,73 +3,56 @@ title: Codecs
 description: Custom codecs and the built-in codec primitives
 ---
 
-A codec separates a field's Python representation from its binary storage. Subclass `Codec[PyT, StorageT]`, set `storage` to the binary type used on the wire, and implement `encode` (Python value to storage value) and `decode` (storage value to Python value). Codec errors are wrapped in `EncodeError` / `DecodeError` with the original exception as `__cause__`.
+A codec separates a field's Python representation from its binary storage. Subclass `Codec[PyT, StorageT]`, set `storage` to the binary type used on the wire, and implement `encode` (Python value to storage value) and `decode` (storage value to Python value). Both take the value and the evaluation scope, positionally. Codec errors are wrapped in `EncodeError` / `DecodeError` with the original exception as `__cause__`.
 
 ```python
-from datetime import datetime, timezone
 from typing import Annotated
 
-from binal import BinaryModel, Codec, UInt32, UInt64
+from binal import BinaryModel, Codec, EvalScope, Int16, UInt32
 
 
-class TimestampCodec(Codec[datetime, int]):
-    storage = UInt64
+class Celsius(Codec[float, int]):
+    storage = Int16
 
-    def encode(self, value: datetime) -> int:
-        return int(value.timestamp())
+    def encode(self, value: float, scope: EvalScope, /) -> int:
+        return round(value * 100)
 
-    def decode(self, value: int) -> datetime:
-        return datetime.fromtimestamp(value, tz=timezone.utc)
-
-
-Timestamp = Annotated[datetime, TimestampCodec()]
+    def decode(self, value: int, scope: EvalScope, /) -> float:
+        return value / 100
 
 
-class Event(BinaryModel, byte_order="big"):
+class Reading(BinaryModel, byte_order="big"):
     id: UInt32
-    timestamp: Timestamp
+    temperature: Annotated[float, Celsius()]
 ```
 
-A codec's storage width and length come from the storage annotation's own markers when it has them, and otherwise are inherited from the field — so `Annotated[str, UpperCodec(), Prefixed(UInt8)]` (bytes storage) and `Annotated[int, RaisingCodec(), UInt8]` (int storage, width from the field) both work. An int-storage codec requires an integer type on the field or on the storage annotation. A codec's storage must be self-delimiting: bytes or str storage needs `Exact`, `Padded`, `Prefixed`, `NullTerminated`, or `Sized`.
+A codec is always used as an instance (`Celsius()`); a bare class in the metadata is a `SchemaError`. `storage` may also be set per instance in `__init__`, for a codec whose width is a parameter.
 
-A codec may see the external context: declare an optional `context` parameter — `def encode(self, value, context=None)` / `def decode(self, value, context=None)` — and the encoder/decoder pass the context mapping supplied to the entry point (or `None` when no context was supplied). A codec written without it keeps working and is called without context.
+The scope is a read-only mapping of the fields before this one plus the context fields, the same scope `When` predicates and computed lengths receive. A codec that depends on a context field reads it as `scope["base"]`.
 
-```python
-from datetime import datetime, timezone
-from typing import Annotated
-
-from binal import BinaryModel, Codec, UInt32, UInt64
-
-
-class TimestampCodec(Codec[datetime, int]):
-    storage = UInt64
-
-    def encode(self, value: datetime, context=None) -> int:
-        return int(value.timestamp())
-
-    def decode(self, value: int, context=None) -> datetime:
-        return datetime.fromtimestamp(value, tz=timezone.utc)
-```
+A codec's storage width and length come from the storage annotation's own markers when it has them, and otherwise are inherited from the field — so `Annotated[str, UpperCodec(), Prefixed(UInt8)]` (bytes storage) and `Annotated[int, RaisingCodec(), UInt8]` (int storage, width from the field) both work. An int-storage codec requires an integer type on the field or on the storage annotation. A codec's storage must be self-delimiting: bytes or str storage needs `Sized`, `Padded`, `Prefixed`, or `NullTerminated`. Constraints on the storage type are checked on the storage value when encoding and decoding.
 
 ## Codec primitives
 
-The built-in types are `Annotated` aliases pairing a Python type with a binary representation. Custom widths and encodings use the factories, not the representation objects directly — the representation classes live in `binal.types` for the compiler and are not part of the public API:
+The built-in types are `Annotated` aliases pairing a Python type with a binary representation:
 
-- `Integer(bits, signed=False)` — a custom-width integer. `signed=True` is the signed spelling; there is no separate `Signed` / `Unsigned` helper.
-- `Float(bits)` — a custom-width floating-point value: 16, 32, or 64 bits.
+- `Integer(bits, signed=False, byte_order=None)` — integer metadata of any width: `Annotated[int, Integer(24)]`. `UInt8` … `Int128` are aliases of it.
+- `Float(format, byte_order=None)` — binary floating point; `Float16`, `BFloat16`, `Float8E4M3`, … `Float128` are aliases of it.
 - `Bool8` — a boolean as one byte, 0 or 1.
-- `ULEB128` / `SLEB128` — variable-length integers, arbitrary precision, bounded only by the configured varint byte limit. `ZigZag32` / `ZigZag64` zigzag-encode first and are bounded to the int32 / int64 range (at most 5 / 10 bytes).
+- `VarInt(kind, zigzag=False, bits=None)` — variable-length integers; `ULEB128`, `SLEB128`, `ZigZag32`, `ZigZag64`, `ZigZag`, and `VLQ` are aliases of it.
+
+The built-in semantic types — `UUID`, `IPv4`, `Timestamp`, `FixedPoint`, `DecimalFloat`, `BCD`, `Rational`, and the rest — are codecs too, documented under [Binary Types](/docs/binary-types).
 
 ```python
 from typing import Annotated
 
-from binal import BinaryModel, Float, Integer
+from binal import BinaryModel, Float32, Integer
 
 
 class CustomWidth(BinaryModel, byte_order="big"):
-    a: Integer(24)
-    b: Float(32)
-    c: Integer(12, signed=True)
+    a: Annotated[int, Integer(24)]
+    b: Float32
+    c: Annotated[int, Integer(12, signed=True)]
 ```
 
-`ZigZag32` and `ZigZag64` are genuinely distinct widths, not aliases. The varint rules, including the acceptance of non-canonical encodings on decode, are in the Integers page.
+The varint rules, including the acceptance of non-canonical encodings on decode, are in the Integers page.

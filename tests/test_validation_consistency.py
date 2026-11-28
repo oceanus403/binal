@@ -9,6 +9,7 @@ bytes.
 
 import io
 import zlib
+from dataclasses import field
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -20,7 +21,7 @@ from binal import (
     BinaryModel,
     Checksum,
     Codec,
-    Exact,
+    EvalScope,
     LengthOf,
     Prefixed,
     Range,
@@ -91,10 +92,10 @@ def test_nested_mutation_construction_defers_to_encode():
 class TimestampCodec(Codec[datetime, int]):
     storage = UInt64
 
-    def encode(self, value: datetime) -> int:
+    def encode(self, value: datetime, scope: EvalScope, /) -> int:
         return int(value.timestamp())
 
-    def decode(self, value: int) -> datetime:
+    def decode(self, value: int, scope: EvalScope, /) -> datetime:
         return datetime.fromtimestamp(value, tz=UTC)
 
 
@@ -119,10 +120,10 @@ def test_codec_field_wrong_type_construction():
 class SmallCodec(Codec[int, int]):
     storage = Annotated[int, UInt8, Range(0, 10)]
 
-    def encode(self, value: int) -> int:
+    def encode(self, value: int, scope: EvalScope, /) -> int:
         return value
 
-    def decode(self, value: int) -> int:
+    def decode(self, value: int, scope: EvalScope, /) -> int:
         return value
 
 
@@ -130,16 +131,14 @@ class Coded(BinaryModel):
     x: Annotated[int, SmallCodec()]
 
 
-def test_codec_storage_range_on_all_paths():
+def test_codec_storage_range_on_encode_and_decode():
+    # The storage value only exists once the codec has run, so its
+    # constraints are checked when encoding and decoding.
     assert Coded(x=5).encode() == b"\x05"
     with pytest.raises(ValidationError):
-        Coded(x=50)
+        Coded(x=50).encode()
     with pytest.raises(ValidationError):
         Coded.decode(b"\x32")
-    coded = Coded(x=5)
-    coded.x = 50
-    with pytest.raises(ValidationError):
-        coded.encode()
 
 
 class LE(BinaryModel):
@@ -181,7 +180,7 @@ def test_field_error_precedes_model_error():
 
 class Guarded(BinaryModel):
     data: Annotated[bytes, Prefixed(UInt16)]
-    cks: Annotated[UInt32, Checksum(CRC32, fields=("data",))]
+    cks: Annotated[UInt32, Checksum(CRC32, fields=("data",))] = field(init=False)
 
     def __binal_validate__(self) -> None:
         if self.data == b"evil":
@@ -280,7 +279,7 @@ class Point(BinaryModel):
 
 
 class Blob(BinaryModel):
-    data: Annotated[bytes, Exact(2)]
+    data: Annotated[bytes, Sized(2)]
 
 
 def test_mutable_models_not_hashable():
@@ -318,7 +317,7 @@ def test_dangling_sized_and_array_are_schema_errors():
     with pytest.raises(SchemaError):
 
         class BadArrayBytes(BinaryModel):
-            x: Annotated[bytes, Exact(2), Array(2)]
+            x: Annotated[bytes, Sized(2), Array(2)]
 
     with pytest.raises(SchemaError):
 
@@ -335,24 +334,18 @@ def test_dangling_sized_and_array_are_schema_errors():
 
 
 class SizedPacket(BinaryModel):
-    length: Annotated[UInt8, LengthOf("data")]
+    length: Annotated[UInt8, LengthOf("data")] = field(init=False)
     data: Annotated[bytes, Prefixed(UInt16)]
 
 
-def test_derived_length_mismatch_on_encode():
+def test_derived_length_follows_its_target():
     packet = SizedPacket(data=b"ab")
     assert packet.length == 2
     packet.data = b"abcd"
-    with pytest.raises(ValidationError) as excinfo:
-        packet.encode()
-    assert "SizedPacket.length" in str(excinfo.value)
-    # Restoring the target restores encodability.
-    packet.data = b"ab"
-    assert packet.encode() == SizedPacket(data=b"ab").encode()
-    # Setting the derived field itself to a wrong value also fails.
-    packet.length = 99
-    with pytest.raises(ValidationError):
-        packet.encode()
+    assert packet.length == 4
+    assert packet.encode() == SizedPacket(data=b"abcd").encode()
+    with pytest.raises(AttributeError):
+        packet.length = 99  # type: ignore[misc]
 
 
 class Rng(BinaryModel):

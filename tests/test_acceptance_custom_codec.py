@@ -26,30 +26,30 @@ from typing import Annotated
 
 import pytest
 
-from binal import ULEB128, BinaryModel, Codec, UInt16, UInt32
+from binal import ULEB128, BinaryModel, Codec, EvalScope, UInt16, UInt32
 from binal.errors import BinalError
 
 
 class DateCodec(Codec[date, int]):
     storage = UInt32
 
-    def encode(self, value: date) -> int:
+    def encode(self, value: date, scope: EvalScope, /) -> int:
         return value.toordinal()
 
-    def decode(self, value: int) -> date:
+    def decode(self, value: int, scope: EvalScope, /) -> date:
         return date.fromordinal(value)
 
 
 class MoneyCodec(Codec[Decimal, int]):
     storage = ULEB128
 
-    def encode(self, value: Decimal) -> int:
+    def encode(self, value: Decimal, scope: EvalScope, /) -> int:
         cents = int(value * 100)
         if cents != value * 100:
             raise ValueError("amount has sub-cent precision")
         return cents
 
-    def decode(self, value: int) -> Decimal:
+    def decode(self, value: int, scope: EvalScope, /) -> Decimal:
         return Decimal(value) / 100
 
 

@@ -15,7 +15,7 @@ Constraints are used inside `Annotated` metadata. They are checked when an insta
 
 ## `Pattern`
 
-`Pattern(r"^[A-Za-z]+$")` requires a string value to match a regular expression. The match is a search (`re.search`), not a full match — anchor the pattern with `^` and `$` when the whole string must match.
+`Pattern(r"[A-Za-z]+")` requires the whole string to match a regular expression (`re.fullmatch`).
 
 ## `Custom`
 
@@ -44,7 +44,7 @@ class Packet(BinaryModel, byte_order="big"):
         Prefixed(UInt8),
         MinLength(1),
         MaxLength(10),
-        Pattern(r"^[A-Za-z]+$"),
+        Pattern(r"[A-Za-z]+"),
     ]
     tag: Annotated[UInt8, Custom(lambda v: v % 2 == 0, "even number")]
 

@@ -9,21 +9,22 @@ Field markers are used inside `Annotated` metadata. They say how a field is fram
 
 ### `LengthOf` / `CountOf` / `Sized`
 
-`LengthOf("payload")` on an integer field makes it derived: its value is the length of the named field, computed at construction and written on encode. `CountOf("items")` is the same for the element count of a list. `Sized("length")` on a bytes or str field reads its size from an earlier integer field.
+`LengthOf("payload")` on an integer field makes it derived: its value is the length of the named field's current value, computed on every access and written on encode. `CountOf("items")` is the same for the element count of a list. `Sized("length")` on a bytes or str field reads its size from an earlier integer field.
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
 from binal import Array, BinaryModel, CountOf, LengthOf, Sized, UInt8, UInt16
 
 
 class Packet(BinaryModel, byte_order="big"):
-    length: Annotated[UInt16, LengthOf("payload")]
+    length: Annotated[UInt16, LengthOf("payload")] = field(init=False)
     payload: Annotated[bytes, Sized("length")]
 
 
 class Batch(BinaryModel, byte_order="big"):
-    n: Annotated[UInt8, CountOf("items")]
+    n: Annotated[UInt8, CountOf("items")] = field(init=False)
     items: Annotated[list[UInt16], Array(count="n")]
 
 
@@ -32,7 +33,7 @@ packet.length  # 5
 packet.encode()  # b'\x00\x05Hello'
 ```
 
-Derived fields take no constructor argument. A derived value is computed when the instance is built, so a length that does not fit its integer type is stored as-is and only fails at encode, with `ValidationError`.
+Derived fields take no constructor argument and cannot be assigned. A length that does not fit its integer type fails at encode, with `ValidationError`.
 
 `Sized` also accepts a literal size (`Sized(4)`) and a callable over the evaluation scope (`Sized(lambda scope: scope["length"] - 4)`). The computed size is validated before any byte is read or written, and `fixed_size()` is `None` when any expression is present.
 
@@ -54,18 +55,18 @@ class Message(BinaryModel, byte_order="big"):
     text: Annotated[str, Prefixed(UInt16, encoding="utf-8")]
 ```
 
-### `Exact`
+### `Sized`
 
-`Exact(n)` is an exact-length field: the value is always exactly `n` bytes. On decode, an exact bytes field returns all `n` bytes as-is (trailing zeros are data, not padding), and an exact string decodes all `n` bytes with no NUL splitting or stripping. On encode, a value whose length is not exactly `n` raises `ValidationError` -- a short value is never silently padded.
+`Sized(n)` is an exact-length field: the value is always exactly `n` bytes. On decode, an exact bytes field returns all `n` bytes as-is (trailing zeros are data, not padding), and an exact string decodes all `n` bytes with no NUL splitting or stripping. On encode, a value whose length is not exactly `n` raises `ValidationError` -- a short value is never silently padded. The length may also be a field name (`Sized("length")`) or a callable over the evaluation scope.
 
 ```python
 from typing import Annotated
 
-from binal import BinaryModel, Exact
+from binal import BinaryModel, Sized
 
 
 class Record(BinaryModel, byte_order="big"):
-    tag: Annotated[bytes, Exact(4)]
+    tag: Annotated[bytes, Sized(4)]
 
 
 Record(tag=b"AB\x00\x00").encode()  # b'AB\x00\x00'
@@ -74,7 +75,7 @@ Record.decode(b"AB\x00\x00").tag  # b'AB\x00\x00'
 
 ### `Padded`
 
-`Padded(n, pad=b"\x00", strip=True)` is a fixed-length field with explicit padding: encode pads a short value with `pad` (repeated to fill the field) and decode strips trailing pad bytes when `strip` is True, preserving them when it is False. For strings with the default NUL pad, decode splits at the first NUL and raises if non-zero bytes follow it (UTF-16/32 strings strip trailing NUL characters instead).
+`Padded(n, pad=b"\x00", strip=True)` is a fixed-length field with explicit padding: encode pads a short value with `pad` (repeated to fill the field) and decode strips trailing pad bytes when `strip` is True, preserving them when it is False. For strings with the default NUL pad, decode splits at the first NUL and raises if non-zero bytes follow it (UTF-16/32 strings strip trailing NUL characters instead). With `strip=True`, encoding a value that decoding would not give back unchanged (one that ends with the pad byte, for example) raises `ValidationError`.
 
 ```python
 from typing import Annotated
@@ -114,7 +115,7 @@ class Matrix(BinaryModel, byte_order="big"):
 
 ### `Terminated`
 
-`Terminated(0xFFFF)` on a list field reads elements until one equals the sentinel value. The terminator is consumed but not included in the result, unless `include=True`. If the input ends without the terminator, decoding fails with `DecodeError`. A callable sentinel is a predicate: reading stops at the first element for which it returns `True`. For a value sentinel the encoder appends it when the list does not already end with it; for a predicate sentinel the encoder cannot synthesize one, so the list must already end with a matching element.
+`Terminated(0xFFFF)` on a list field reads elements until one equals the sentinel value. The terminator is consumed but not included in the result, unless `include=True`. If the input ends without the terminator, decoding fails with `DecodeError`. On encode, a list without `include=True` must not contain the sentinel (the encoder appends it); with `include=True` it must end with the sentinel and contain it nowhere else, so the bytes always decode back to the same list. A callable sentinel is a predicate: reading stops at the first element for which it returns `True`; the encoder cannot invent such an element, so a predicate requires `include=True`.
 
 ```python
 from typing import Annotated
@@ -151,17 +152,18 @@ Tail.decode(b"\x09\x01\x02\x03").rest  # [1, 2, 3]
 
 ### `Const`
 
-`Const(value)` is a constant field for any type — int, float, bool, bytes, str, or enum. The field is derived (no constructor argument); the encoder writes the constant regardless of the stored value, and the decoder raises `DecodeError` on mismatch. An int constant needs an integer type, e.g. `Annotated[UInt8, Const(1)]`. For bytes/str without a length mechanism, the length is inferred from the constant.
+`Const(value)` is a constant field for any type — int, float, bool, bytes, str, or enum. The field is derived (no constructor argument); the encoder writes the constant, and the decoder raises `DecodeError` on mismatch. An int constant needs an integer type, e.g. `Annotated[UInt8, Const(1)]`. For bytes/str without a length mechanism, the length is inferred from the constant.
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
 from binal import BinaryModel, Const, Prefixed, UInt8, UInt16
 
 
 class File(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"BINA")]
-    version: Annotated[UInt8, Const(1)]
+    magic: Annotated[bytes, Const(b"BINA")] = field(init=False)
+    version: Annotated[UInt8, Const(1)] = field(init=False)
     body: Annotated[bytes, Prefixed(UInt16)]
 
 
@@ -177,6 +179,7 @@ File(body=b"data").encode()  # b'BINA\x01\x00\x04data'
 `Align(4)` aligns the next field to a multiple of 4 bytes. The alignment is relative to the start of the model, and the pad bytes are validated as zeros on decode. The alignment may also be a field name or a callable over the evaluation scope.
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
 from binal import Align, BinaryModel, Padding, UInt8, UInt32
@@ -184,7 +187,7 @@ from binal import Align, BinaryModel, Padding, UInt8, UInt32
 
 class Aligned(BinaryModel, byte_order="big"):
     a: UInt8
-    pad: Annotated[bytes, Padding(3)]
+    pad: Annotated[bytes, Padding(3)] = field(init=False)
     b: Annotated[UInt32, Align(4)]
 
 
@@ -213,18 +216,19 @@ Mixed(a=1, b=2).encode()  # b'\x00\x01\x02\x00\x00\x00'
 
 ### `Offset`
 
-`Offset("payload")` on an integer field makes it a pointer: its value is the byte position of the named target field. `base="start"` (default) measures from the start of the model; `base="self"` measures from the offset field's own position. The field is derived (computed on encode, no constructor argument) and must be declared before its target. The target must not be a bit field and must not be conditional; the offset field itself must not be conditional. The offset value points at the target field's start — for a `Prefixed` target, that includes its length prefix.
+`Offset("payload")` on an integer field makes it a pointer: its value is the byte position of the named target field. `base="start"` (default) measures from the start of the model; `base="self"` measures from the offset field's own position. The field is derived (no constructor argument; reading it encodes the instance to find the position) and must be declared before its target. The target must not be a bit field and must not be conditional; the offset field itself must not be conditional. The offset value points at the target field's start — for a `Prefixed` target, that includes its length prefix.
 
 On decode, the target is read from the recorded offset and the reader position is restored, so data that lives elsewhere in the input (a gap, an out-of-order section) still decodes. The target may also be computed: `Offset(16)` is a fixed byte position, and `Offset(lambda scope: ...)` computes the position from the evaluation scope; with a computed target the field it points at is the field declared immediately after the offset field, and `base` must be `"start"`.
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
 from binal import BinaryModel, Offset, Prefixed, UInt16
 
 
 class Packet(BinaryModel, byte_order="big"):
-    off: Annotated[UInt16, Offset("payload")]
+    off: Annotated[UInt16, Offset("payload")] = field(init=False)
     payload: Annotated[bytes, Prefixed(UInt16)]
 
 
@@ -237,7 +241,7 @@ Packet.decode(b"\x00\x08\x00\x00\x00\x00\x00\x00\x00\x02AB").payload  # b'AB'
 
 ### `When`
 
-`When("has_extra", equals=1)` includes the field only when the named field equals the given value. `When(predicate)` takes a callable receiving the evaluation scope — the already-decoded values plus context, a mapping (not a `dict`), so `values["flag"]` and `values.get("flag")` keep working — and returning whether the field is present. This is how multi-field, compound, and custom conditions are written, in plain Python, with no separate expression language. A predicate may only read fields declared before the conditional field. A field whose condition is false is absent on the wire; its value is stored but not validated.
+`When("has_extra", equals=1)` includes the field only when the named field equals the given value. `When(predicate)` takes a callable receiving the evaluation scope — the already-decoded values plus context, a mapping (not a `dict`), so `values["flag"]` and `values.get("flag")` keep working — and the field is present when its result is truthy. This is how multi-field, compound, and custom conditions are written, in plain Python, with no separate expression language. A predicate may only read fields declared before the conditional field. A conditional field is annotated `X | None`: it is `None` exactly when its condition is false, and a value given while the condition is false raises `ValidationError` rather than being silently dropped. A size or count that comes from a conditional field needs the same `When`.
 
 ```python
 from typing import Annotated
@@ -247,24 +251,24 @@ from binal import BinaryModel, UInt8, UInt16, When
 
 class Maybe(BinaryModel, byte_order="big"):
     has_extra: UInt8
-    extra: Annotated[UInt16, When("has_extra", equals=1)]
+    extra: Annotated[UInt16 | None, When("has_extra", equals=1)]
     total: UInt8
 
 
 class Compound(BinaryModel, byte_order="big"):
     a: UInt8
     b: UInt8
-    c: Annotated[UInt16, When(lambda v: v["a"] == 1 and v["b"] == 2)]
+    c: Annotated[UInt16 | None, When(lambda v: v["a"] == 1 and v["b"] == 2)]
 
 
 Maybe(has_extra=1, extra=7, total=3).encode()  # b'\x01\x00\x07\x03'
-Maybe(has_extra=0, total=3).encode()  # b'\x00\x03'
+Maybe(has_extra=0, extra=None, total=3).encode()  # b'\x00\x03'
 Compound(a=1, b=2, c=9).encode()  # b'\x01\x02\x00\x09'
 ```
 
 ### `TaggedUnion`
 
-`TaggedUnion(discriminator="kind", variants={1: Circle, 2: Square})` selects the variant model from the value of the discriminator field. The discriminator must be a field of the containing model, read from already-decoded values — not a field of the variants. Variant names may be strings, so a recursive union can name a class still being defined; the name is resolved against the model's module at first use.
+`TaggedUnion(discriminator="kind", variants={1: Circle, 2: Square})` selects the variant model from the value of the discriminator field. The discriminator must be a field of the containing model, read from already-decoded values — not a field of the variants. For a recursive union, quote the whole annotation so the variant classes are looked up at first use.
 
 ```python
 from typing import Annotated
@@ -293,7 +297,7 @@ Shape(kind=2, shape=Square(side=5)).encode()  # b'\x02\x00\x05'
 
 ### `EnumField`
 
-`EnumField(UInt8, on_unknown="raise")` is an enumeration field backed by an integer type. `on_unknown` controls decoding of values not in the enum: `"raise"` (default) raises a decode error, `"keep"` keeps the raw integer value. On encode, members of the declared enum and raw integers in range are accepted.
+`EnumField(UInt8, on_unknown="raise")` is an enumeration field backed by an integer type. `on_unknown` controls decoding of values not in the enum: `"raise"` (default) raises a decode error, `"keep"` keeps the raw integer value, so the field must be annotated `Enum | int`. Without `"keep"` only enum members are valid values; with it, raw integers in range are accepted too.
 
 ```python
 from enum import IntEnum
@@ -308,7 +312,7 @@ class Color(IntEnum):
 
 
 class Pixel(BinaryModel, byte_order="big"):
-    color: Annotated[Color, EnumField(UInt8, on_unknown="keep")]
+    color: Annotated[Color | int, EnumField(UInt8, on_unknown="keep")]
 
 
 Pixel(color=Color.RED).encode()  # b'\x01'
@@ -319,9 +323,9 @@ Pixel.decode(b"\x07").color  # 7
 
 ### `Context`
 
-`Context()` on a field declares it as external context: it takes a constructor argument, occupies zero bytes on the wire, and is not derived. Its value is supplied to the entry point as `context={...}` or as keyword arguments named after the field (keyword arguments win on a duplicate name). A missing required context field raises `ValidationError` before any byte is read or written. A context field is required unless the annotation is `Optional` or a default is given — `Context(default=...)` is a runtime-only default, while a class-level default is what makes it optional in the statically-checked constructor.
+`Context()` on a field declares it as external context: it takes a constructor argument, occupies zero bytes on the wire, and is not derived. When decoding, its value is supplied as `context={...}`; a missing required context field, an unknown key, or a wrongly typed value raises `ValidationError` before any byte is read. Encoding reads the value from the instance and takes no context. A context field is required unless it has a class-level default.
 
-Context is passed down the nesting tree by default; a nested model may declare its own context fields, satisfied from the same context by name. Precedence for one nested context field: an explicitly supplied value beats a value inherited from the enclosing model's values, which beats the field's default. The context object lives for exactly one `decode` / `encode` / `read` / `feed`-record call, with no global or thread-local state.
+Context is passed down the nesting tree; a nested model may declare its own context fields, satisfied from the same context by name. Precedence for one nested context field: a value in the context mapping beats a value inherited from the enclosing model's values, which beats the field's default. The mapping lives for exactly one decode call, with no global or thread-local state.
 
 ```python
 from enum import IntFlag
@@ -344,12 +348,12 @@ class Record(BinaryModel):
     ]
 
 
-Record.decode(b"\x01abcd", flags=RecordFlags.HAS_PAYLOAD)
-Record.decode(b"\x01", flags=RecordFlags(0))
-Record.decode(b"\x01abcd")  # ValidationError: missing context 'flags'
+Record.decode(b"\x01abcd", context={"flags": RecordFlags.HAS_PAYLOAD})
+Record.decode(b"\x01", context={"flags": RecordFlags(0)})
+Record.decode(b"\x01abcd")  # ValidationError: Missing required context field 'flags'
 ```
 
-Context is visible to `When` predicates, computed expressions, `LengthOf` / `CountOf` targets, validators (as `self.<field>`), and codecs (via an optional `context` parameter).
+Context is visible to `When` predicates, computed expressions, `LengthOf` / `CountOf` targets, validators (as `self.<field>`), and codecs (through their `scope` argument).
 
 ## Bit fields
 

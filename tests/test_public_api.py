@@ -19,56 +19,92 @@ import pytest
 
 import binal
 
-#: The exact public surface. The order is the historical one from
-#: 0.3.0, preserved with new names inserted in place; ``__version__``
-#: is the one dunder a package exports, and ``layout_of`` sorts after
-#: it. The test pins the list exactly, so the order is covered too.
+#: The exact public surface. ``__version__`` is the one dunder the
+#: package exports. The test pins the list exactly, so the order is
+#: covered too.
 EXPECTED_ALL = [
+    "BCD",
+    "CRC8",
     "CRC16",
     "CRC32",
+    "CRC32C",
+    "CRC64",
+    "GUID",
+    "MAC",
     "SLEB128",
     "ULEB128",
+    "UUID",
+    "VLQ",
     "Adler32",
     "Align",
     "Array",
     "AsyncReader",
     "AsyncWriter",
+    "BFloat16",
     "BinalError",
     "BinaryModel",
     "BinaryReader",
     "BinaryWriter",
+    "Bit",
     "BitModel",
     "Bits",
+    "Bool1",
     "Bool8",
     "ByteOrder",
+    "CRC16Modbus",
     "Checksum",
     "ChecksumAlgorithm",
     "Codec",
+    "Complex64",
+    "Complex128",
+    "ComplexCodec",
     "Const",
     "Context",
     "CountOf",
     "Custom",
+    "Date",
+    "DateTime",
+    "Decimal32BID",
+    "Decimal32DPD",
+    "Decimal64BID",
+    "Decimal64DPD",
+    "Decimal128BID",
+    "Decimal128DPD",
+    "DecimalFixed",
+    "DecimalFloat",
     "DecodeError",
+    "Duration",
     "EncodeError",
     "EnumField",
     "EvalScope",
-    "Exact",
     "FieldInfo",
     "FieldLayout",
+    "FixedPoint",
     "Float",
+    "Float8E4M3",
+    "Float8E5M2",
     "Float16",
     "Float32",
     "Float64",
+    "Float80",
+    "Float128",
     "Greedy",
+    "IPv4",
+    "IPv4Codec",
+    "IPv6",
+    "IPv6Codec",
     "IncrementalParser",
     "Int8",
     "Int16",
     "Int24",
     "Int32",
+    "Int48",
     "Int64",
+    "Int128",
     "Integer",
     "LengthOf",
     "Limits",
+    "MACCodec",
     "MaxLength",
     "MinLength",
     "ModelLayout",
@@ -78,33 +114,40 @@ EXPECTED_ALL = [
     "Padding",
     "Pattern",
     "Prefixed",
+    "Q",
     "Range",
+    "Rational",
     "Schema",
     "SchemaError",
     "Sized",
     "TaggedUnion",
     "Terminated",
+    "Time",
+    "Timestamp",
     "UInt8",
     "UInt16",
     "UInt24",
     "UInt32",
+    "UInt48",
     "UInt64",
+    "UInt128",
+    "UUIDCodec",
     "ValidationError",
+    "VarInt",
     "When",
+    "WritableStream",
+    "ZigZag",
     "ZigZag32",
     "ZigZag64",
     "__version__",
-    "layout_of",
 ]
 
 #: Public submodules whose ``__all__`` is the source of truth for
 #: what the package exposes (``binal._internal`` is excluded: it is
 #: private by construction).
 PUBLIC_MODULES = [
-    "bits",
     "checksum",
     "codecs",
-    "collections",
     "constraints",
     "context",
     "errors",
@@ -117,16 +160,17 @@ PUBLIC_MODULES = [
     "types",
 ]
 
-#: Names a submodule declares public that are deliberately
-#: module-level helpers, not top-level API: context/codec plumbing
-#: used by the library itself and reachable as
-#: ``binal.context.merge_context`` / ``binal.codecs.encode_with_context``.
+#: Names a submodule declares public that are deliberately not
+#: top-level API: the ``Literal`` aliases for annotating string
+#: arguments (byte and bit order, float format, varint kind, time
+#: unit, UUID layout) live in their modules.
 MODULE_ONLY = {
-    "check_context_value",
-    "decode_with_context",
-    "encode_with_context",
-    "merge_context",
-    "resolve_context_field",
+    "BitOrderName",
+    "ByteOrderName",
+    "FloatFormat",
+    "VarIntKind",
+    "TimeUnit",
+    "UUIDLayout",
 }
 
 #: Names whose implementation lives in ``binal._internal`` but that
@@ -135,12 +179,12 @@ MODULE_ONLY = {
 #: and re-exported from ``binal``.
 INTERNAL_IMPLEMENTED = {"IncrementalParser", "EvalScope"}
 REMOVED_NAMES = [
-    "IntegerCodec",
-    "FloatCodec",
+    "Exact",
+    "layout_of",
     "BoolCodec",
+    "FloatCodec",
     "VarIntCodec",
     "VarUInt",
-    "VarInt",
     "Signed",
     "Unsigned",
 ]

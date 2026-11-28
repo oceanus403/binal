@@ -9,6 +9,7 @@ computed value is validated before anything acts on it.
 
 from __future__ import annotations
 
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -19,7 +20,6 @@ from binal import (
     BinaryModel,
     Bits,
     DecodeError,
-    Exact,
     LengthOf,
     Limits,
     Offset,
@@ -82,7 +82,9 @@ def test_computed_offset() -> None:
 
     class Blob(BinaryModel):
         name: Annotated[bytes, Prefixed(UInt8)]
-        offset: Annotated[UInt32, Offset(lambda scope: len(scope["name"]) + 5)]
+        offset: Annotated[UInt32, Offset(lambda scope: len(scope["name"]) + 5)] = field(
+            init=False
+        )
         payload: Annotated[bytes, Prefixed(UInt8)]
 
     blob = Blob(name=b"abc", payload=b"data")
@@ -99,7 +101,7 @@ def test_computed_offset_fixed_position() -> None:
     class Blob(BinaryModel):
         tag: UInt8
         version: UInt16
-        offset: Annotated[UInt32, Offset(7)]
+        offset: Annotated[UInt32, Offset(7)] = field(init=False)
         payload: Annotated[bytes, Prefixed(UInt8)]
 
     blob = Blob(tag=1, version=2, payload=b"xy")
@@ -112,7 +114,9 @@ def test_computed_offset_encode_mismatch() -> None:
 
     class Blob(BinaryModel):
         name: Annotated[bytes, Prefixed(UInt8)]
-        offset: Annotated[UInt32, Offset(lambda scope: len(scope["name"]) + 99)]
+        offset: Annotated[UInt32, Offset(lambda scope: len(scope["name"]) + 99)] = (
+            field(init=False)
+        )
         payload: Annotated[bytes, Prefixed(UInt8)]
 
     with pytest.raises(ValidationError):
@@ -125,7 +129,7 @@ def test_computed_offset_encode_mismatch() -> None:
 def test_computed_exact_length() -> None:
     class Record(BinaryModel):
         n: UInt8
-        data: Annotated[bytes, Exact(lambda scope: scope["n"])]
+        data: Annotated[bytes, Sized(lambda scope: scope["n"])]
 
     record = Record(n=3, data=b"abc")
     assert record.encode() == b"\x03abc"
@@ -137,7 +141,7 @@ def test_computed_exact_length() -> None:
 def test_computed_exact_length_from_field_name() -> None:
     class Record(BinaryModel):
         n: UInt8
-        data: Annotated[bytes, Exact("n")]
+        data: Annotated[bytes, Sized("n")]
 
     assert Record(n=2, data=b"ab").encode() == b"\x02ab"
     assert Record.decode(b"\x02ab") == Record(n=2, data=b"ab")
@@ -376,8 +380,8 @@ def test_circular_length_of_dependency() -> None:
     with pytest.raises(SchemaError) as excinfo:
 
         class Circular(BinaryModel):
-            a: Annotated[UInt8, LengthOf("b")]
-            b: Annotated[UInt8, LengthOf("a")]
+            a: Annotated[UInt8, LengthOf("b")] = field(init=False)
+            b: Annotated[UInt8, LengthOf("a")] = field(init=False)
 
     assert "Circular field dependency" in str(excinfo.value)
 
@@ -387,8 +391,8 @@ def test_circular_offset_length_dependency() -> None:
     with pytest.raises(SchemaError) as excinfo:
 
         class Circular(BinaryModel):
-            off: Annotated[UInt32, Offset("n")]
-            n: Annotated[UInt16, LengthOf("off")]
+            off: Annotated[UInt32, Offset("n")] = field(init=False)
+            n: Annotated[UInt16, LengthOf("off")] = field(init=False)
 
     assert "Circular field dependency" in str(excinfo.value)
     assert "off -> n -> off" in str(excinfo.value)
@@ -446,7 +450,7 @@ def test_fixed_size_none_with_computed_expressions() -> None:
 
     class Literal(BinaryModel):
         n: UInt8
-        data: Annotated[bytes, Exact(3)]
+        data: Annotated[bytes, Sized(3)]
 
     assert Literal.fixed_size() == 4
 

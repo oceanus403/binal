@@ -18,7 +18,7 @@ from binal import (
 class Pred(BinaryModel):
     a: UInt8
     b: UInt8
-    x: Annotated[UInt16, When(lambda v: v["a"] == 1 and v["b"] == 2)]
+    x: Annotated[UInt16 | None, When(lambda v: v["a"] == 1 and v["b"] == 2)] = None
 
 
 def test_when_predicate_compound():
@@ -33,7 +33,7 @@ def test_when_predicate_compound():
 def test_when_predicate_custom():
     class M(BinaryModel):
         a: UInt8
-        y: Annotated[UInt16, When(lambda v: v["a"] > 10)]
+        y: Annotated[UInt16 | None, When(lambda v: v["a"] > 10)] = None
 
     assert M(a=11, y=7).encode() == bytes.fromhex("0b0007")
     assert M(a=5).encode() == bytes.fromhex("05")
@@ -116,7 +116,7 @@ class SNode(BinaryModel):
     kind: UInt8
     payload: Annotated[
         SLeaf | SBranch,
-        TaggedUnion(discriminator="kind", variants={1: "SLeaf", 2: "SBranch"}),
+        TaggedUnion(discriminator="kind", variants={1: SLeaf, 2: SBranch}),
     ]
 
 

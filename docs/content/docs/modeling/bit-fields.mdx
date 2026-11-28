@@ -81,4 +81,31 @@ A nested model's own class-level `byte_order` / `bit_order` win over its parent'
 
 ## Bit-accurate layout
 
-`schema()` reports `bit_offset` / `bit_size` per field, and `layout()` reports the logical bit count in `total_bits` with the flushed count in `total_bits_padded` (`total_bytes * 8`). The static size simulation mirrors the writer exactly, so schema offsets, layout offsets, and `fixed_size()` agree with `len(encode())` for bit fields, non-byte-multiple integers, and nested bit models.
+`schema()` reports `bit_offset` / `bit_size` per field, and `layout()` reports the logical bit count in `total_bits` next to `total_bytes`. The static size simulation mirrors the writer exactly, so schema offsets, layout offsets, and `fixed_size()` agree with `len(encode())` for bit fields, non-byte-multiple integers, and nested bit models.
+
+## Bits, booleans, and masks
+
+`Bit` is a one-bit unsigned integer and `Bool1` a one-bit boolean (`Annotated[int, Bits(1)]` and `Annotated[bool, Bits(1)]`). `Bits(width, signed=True)` is a two's complement bit field. A bit sequence is a list of `Bool1` with a count, and a bit mask is an `enum.Flag` (or `IntFlag`) on a `Bits` or integer field.
+
+```python
+from enum import Flag
+from typing import Annotated
+
+from binal import Array, BitModel, Bits, Bool1
+
+
+class Perm(Flag):
+    R = 4
+    W = 2
+    X = 1
+
+
+class Header(BitModel):
+    flag: Bool1
+    mask: Annotated[Perm, Bits(3)]
+    level: Annotated[int, Bits(4, signed=True)]
+    seq: Annotated[list[Bool1], Array(8)]
+
+
+Header(flag=True, mask=Perm.R | Perm.X, level=-3, seq=[True, False] * 4).encode()
+# b'\xdd\xaa'

@@ -24,6 +24,7 @@ encoded layout.
 
 from __future__ import annotations
 
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -50,8 +51,8 @@ class DataSection(BinaryModel):
 
 
 class Archive(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"ARC1")]
-    data_off: Annotated[UInt16, Offset("data")]
+    magic: Annotated[bytes, Const(b"ARC1")] = field(init=False)
+    data_off: Annotated[UInt16, Offset("data")] = field(init=False)
     names: Annotated[list[NameEntry], Array(count_prefix=UInt8)]
     data: DataSection
 
@@ -82,8 +83,9 @@ def test_gapped_archive_decodes() -> None:
     archive = Archive.decode(raw)
     assert archive.data.payload == b"PAYLOAD"
     assert [entry.name for entry in archive.names] == ["alpha", "beta"]
-    # Header (6) + name table (1 + 6 + 5 = 12) + gap (4).
-    assert archive.data_off == 22
+    # The wire offset was header (6) + name table (12) + gap (4) = 22;
+    # a derived field reports the instance's own (gapless) encoding.
+    assert archive.data_off == 18
 
 
 def test_read_at_data_section(tmp_path) -> None:

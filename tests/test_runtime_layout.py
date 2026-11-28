@@ -1,5 +1,6 @@
 """P3: bit arrays and runtime layout introspection."""
 
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -28,7 +29,7 @@ def test_bit_array_fixed_crosses_byte_boundary():
 
 
 class BitArrSigned(BinaryModel):
-    count: Annotated[UInt8, CountOf("vals")]
+    count: Annotated[UInt8, CountOf("vals")] = field(init=False)
     vals: Annotated[list[Annotated[int, Bits(3, signed=True)]], Array("count")]
 
 

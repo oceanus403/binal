@@ -2,22 +2,21 @@
 
 Every model below is encoded and its bytes compared against a literal
 captured from the pre-refactor implementation (0.3.0 + typing phase).
-A one-bit change in ``Bits`` packing or a one-byte change in ``Exact``/
+A one-bit change in ``Bits`` packing or a one-byte change in ``Sized``/
 ``Padded`` padding is a silent breaking change for existing users'
 files, so this test must pass unchanged throughout the
 unified-representation refactor. If it fails, the refactor changed
 the wire format: stop and fix the refactor, not the expectations.
 
-0.4.0 migration note (``Fixed`` split): the models below used
-``Fixed`` in 0.3.0. They were migrated deliberately, keeping the
-*exact same golden bytes*:
+Models that used ``Fixed`` before it was split keep the *exact same
+golden bytes*:
 
 - ``GBytes.fixed`` / ``GStrs.fixed``: ``Fixed(4)`` -> ``Padded(4)``.
   The values (``b"\\x01\\x02"``, ``"ab"``) are shorter than the field
   and rely on NUL padding + stripping on decode -- the ``Padded``
-  rule, not ``Exact``.
-- ``GNested.fixed``: ``Fixed(3)`` -> ``Exact(3)``. A nested-model
-  frame must be fully consumed either way; ``Exact`` states that.
+  rule, not ``Sized``.
+- ``GNested.fixed``: ``Fixed(3)`` -> ``Sized(3)``. A nested-model
+  frame must be fully consumed either way; ``Sized`` states that.
 - ``HexCodec`` storage: ``Fixed(4)`` -> ``Padded(4)``, preserving
   the old decode (trailing NULs stripped) for a codec whose storage
   was ``Fixed`` before.
@@ -52,7 +51,7 @@ from binal import (
     Const,
     CountOf,
     EnumField,
-    Exact,
+    EvalScope,
     Float16,
     Float32,
     Float64,
@@ -142,7 +141,7 @@ class GNested(BinaryModel, byte_order="big"):
     prefixed: Annotated[GInner, Prefixed(UInt8)]
     sized_n: UInt8
     sized: Annotated[GInner, Sized("sized_n")]
-    fixed: Annotated[GInner, Exact(3)]
+    fixed: Annotated[GInner, Sized(3)]
 
 
 class Color(enum.IntEnum):
@@ -158,7 +157,7 @@ class Flag(enum.IntFlag):
 class GEnums(BinaryModel, byte_order="big"):
     color: Color
     flag: Annotated[Flag, EnumField(UInt16)]
-    raw: Annotated[Color, EnumField(UInt8, on_unknown="keep")]
+    raw: Annotated[Color | int, EnumField(UInt8, on_unknown="keep")]
 
 
 class ShapeA(BinaryModel):
@@ -180,35 +179,35 @@ class GUnion(BinaryModel, byte_order="big"):
 class TimestampCodec(Codec[datetime, int]):
     storage = UInt64
 
-    def encode(self, value: datetime) -> int:
+    def encode(self, value: datetime, scope: EvalScope, /) -> int:
         return int(value.timestamp())
 
-    def decode(self, value: int) -> datetime:
+    def decode(self, value: int, scope: EvalScope, /) -> datetime:
         return datetime.fromtimestamp(value, tz=UTC)
 
 
 class UpperCodec(Codec[str, str]):
     storage = Annotated[str, Prefixed(UInt8)]
 
-    def encode(self, value: str) -> str:
+    def encode(self, value: str, scope: EvalScope, /) -> str:
         return value.upper()
 
-    def decode(self, value: str) -> str:
+    def decode(self, value: str, scope: EvalScope, /) -> str:
         return value.lower()
 
 
 class HexCodec(Codec[str, bytes]):
     storage = Annotated[bytes, Padded(4)]
 
-    def encode(self, value: str) -> bytes:
+    def encode(self, value: str, scope: EvalScope, /) -> bytes:
         return bytes.fromhex(value)
 
-    def decode(self, value: bytes) -> str:
+    def decode(self, value: bytes, scope: EvalScope, /) -> str:
         return value.hex()
 
 
 class GDerived(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"DATA")]
+    magic: Annotated[bytes, Const(b"DATA")] = field(init=False)
     version: UInt8
     has_extra: Bool8
     length: Annotated[UInt16, LengthOf("payload")] = field(init=False)
@@ -232,10 +231,10 @@ class GLittle(BinaryModel, byte_order="little"):
 class GModelCodec(Codec[GInner, GInner]):
     storage = GInner
 
-    def encode(self, value: GInner) -> GInner:
+    def encode(self, value: GInner, scope: EvalScope, /) -> GInner:
         return value
 
-    def decode(self, value: GInner) -> GInner:
+    def decode(self, value: GInner, scope: EvalScope, /) -> GInner:
         return value
 
 

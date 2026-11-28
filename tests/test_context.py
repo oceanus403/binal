@@ -1,16 +1,16 @@
 """External context (§4): values that come from outside the wire.
 
 A ``Context()`` field takes a constructor argument, occupies zero
-bytes on the wire, and is not derived. Its value is supplied to the
-entry point -- ``decode(data, flags=index.flags)`` or
-``decode(data, context={"flags": ...})`` -- and is passed down the
-nesting tree.
+bytes on the wire, and is not derived. On decode its value is
+supplied to the entry point -- ``decode(data, context={"flags": ...})``
+-- and is passed down the nesting tree.
 """
 
 from __future__ import annotations
 
 import asyncio
 import io
+from dataclasses import field
 from enum import IntFlag
 from typing import Annotated, Any
 
@@ -24,6 +24,7 @@ from binal import (
     Codec,
     Const,
     Context,
+    EvalScope,
     LengthOf,
     Offset,
     SchemaError,
@@ -60,34 +61,30 @@ def test_context_record_illustration() -> None:
     index_flags = RecordFlags.HAS_PAYLOAD
     record = Record(flags=index_flags, kind=1, payload=b"data")
     assert record.encode() == b"\x01data"
-    assert Record.decode(b"\x01data", flags=index_flags) == record
-    # The same flags via the mapping spelling.
     assert Record.decode(b"\x01data", context={"flags": index_flags}) == record
     # An index entry says this record has no payload.
-    bare = Record.decode(b"\x01", flags=RecordFlags(0))
+    bare = Record.decode(b"\x01", context={"flags": RecordFlags(0)})
     assert bare.payload is None
     assert bare.encode() == b"\x01"
     # Round-trip both ways.
-    assert Record.decode(record.encode(), flags=index_flags) == record
-    assert Record.decode(bare.encode(), flags=RecordFlags(0)) == bare
+    assert Record.decode(record.encode(), context={"flags": index_flags}) == record
+    assert Record.decode(bare.encode(), context={"flags": RecordFlags(0)}) == bare
 
 
-def test_context_kwargs_win_over_mapping() -> None:
-    record = Record.decode(
-        b"\x01data",
-        context={"flags": RecordFlags(0)},
-        flags=RecordFlags.HAS_PAYLOAD,
-    )
-    assert record.payload == b"data"
+def test_context_unknown_key_is_rejected() -> None:
+    # Only context fields of the model (or a model nested in it) are
+    # accepted, so a misspelt name cannot be silently ignored.
+    with pytest.raises(ValidationError) as excinfo:
+        Record.decode(
+            b"\x01data",
+            context={"flags": RecordFlags.HAS_PAYLOAD, "flagz": RecordFlags(0)},
+        )
+    assert "flagz" in str(excinfo.value)
 
 
-def test_context_extra_keys_are_ignored() -> None:
-    # Extra keys pass down for nested models; a typo'd name is not
-    # an error (documented behaviour).
-    record = Record.decode(
-        b"\x01data", flags=RecordFlags.HAS_PAYLOAD, flagz=RecordFlags(0)
-    )
-    assert record.payload == b"data"
+def test_context_must_be_a_mapping() -> None:
+    with pytest.raises(ValidationError):
+        Record.decode(b"\x01data", context=[("flags", 1)])  # type: ignore[arg-type]
 
 
 # --- Missing / wrong-type context --------------------------------------------
@@ -105,49 +102,33 @@ def test_context_missing_required_before_any_io() -> None:
 
 def test_context_wrong_type() -> None:
     with pytest.raises(ValidationError) as excinfo:
-        Record.decode(b"\x01data", flags="nope")
+        Record.decode(b"\x01data", context={"flags": "nope"})
     assert "flags" in str(excinfo.value)
     with pytest.raises(ValidationError):
-        Record.decode(b"\x01data", flags=1)  # an int is not a RecordFlags
+        Record.decode(b"\x01data", context={"flags": 1})  # an int is not a RecordFlags
     # A wrong-type value at construction is caught by validation too.
     with pytest.raises(ValidationError):
         Record(flags="nope", kind=1, payload=None)  # type: ignore[arg-type]
 
 
 def test_context_optional_and_defaults() -> None:
-    class WithOptional(BinaryModel):
+    class Required(BinaryModel):
         mode: Annotated[int | None, Context()]
         value: UInt8
 
-    assert WithOptional.decode(b"\x05").mode is None
-    assert WithOptional.decode(b"\x05", mode=3).mode == 3
+    # Allowing None does not make a field optional.
+    with pytest.raises(ValidationError):
+        Required.decode(b"\x05")
+    assert Required.decode(b"\x05", context={"mode": None}).mode is None
+    assert Required.decode(b"\x05", context={"mode": 3}).mode == 3
 
-    class WithMarkerDefault(BinaryModel):
-        mode: Annotated[int, Context(default=7)]
+    class WithDefault(BinaryModel):
         value: UInt8
-
-    assert WithMarkerDefault.decode(b"\x05").mode == 7
-    assert WithMarkerDefault.decode(b"\x05", mode=9).mode == 9
-
-    class WithClassDefault(BinaryModel):
         mode: Annotated[int, Context()] = 7
-        value: UInt8
 
-    assert WithClassDefault.decode(b"\x05").mode == 7
-
-    class WithNoneDefault(BinaryModel):
-        mode: Annotated[int, Context(default=None)]
-        value: UInt8
-
-    assert WithNoneDefault.decode(b"\x05").mode is None
-
-
-def test_context_conflicting_defaults() -> None:
-    with pytest.raises(SchemaError):
-
-        class Conflicting(BinaryModel):
-            mode: Annotated[int, Context(default=1)] = 2
-            value: UInt8
+    assert WithDefault.decode(b"\x05").mode == 7
+    assert WithDefault.decode(b"\x05", context={"mode": 9}).mode == 9
+    assert WithDefault(value=5).mode == 7
 
 
 def test_context_declaration_errors() -> None:
@@ -166,7 +147,7 @@ def test_context_declaration_errors() -> None:
     with pytest.raises(SchemaError):
 
         class WithConst(BinaryModel):
-            mode: Annotated[int, Context(), Const(1)]
+            mode: Annotated[int, Context(), Const(1)] = field(init=False)
             value: UInt8
 
     with pytest.raises(SchemaError):
@@ -176,7 +157,7 @@ def test_context_declaration_errors() -> None:
             value: UInt8
             check: Annotated[
                 UInt32, Checksum(fields=["mode", "value"], algorithm=CRC32)
-            ]
+            ] = field(init=False)
 
 
 def test_offset_target_cannot_be_context() -> None:
@@ -184,7 +165,7 @@ def test_offset_target_cannot_be_context() -> None:
 
         class OffsetToContext(BinaryModel):
             mode: Annotated[int, Context()]
-            off: Annotated[UInt32, Offset("mode")]
+            off: Annotated[UInt32, Offset("mode")] = field(init=False)
             value: UInt8
 
 
@@ -205,15 +186,15 @@ class Outer(BinaryModel):
 
 
 def test_context_visible_to_nested_model() -> None:
-    outer = Outer.decode(b"\x01ab\x09", flags=RecordFlags.HAS_PAYLOAD)
+    outer = Outer.decode(b"\x01ab\x09", context={"flags": RecordFlags.HAS_PAYLOAD})
     assert outer.inner.flags == RecordFlags.HAS_PAYLOAD
     assert outer.inner.value == b"ab"
     assert outer.tail == 9
-    assert outer.encode(flags=RecordFlags.HAS_PAYLOAD) == b"\x01ab\x09"
+    assert outer.encode() == b"\x01ab\x09"
     # Without the flag the nested payload is absent.
-    bare = Outer.decode(b"\x01\x09", flags=RecordFlags(0))
+    bare = Outer.decode(b"\x01\x09", context={"flags": RecordFlags(0)})
     assert bare.inner.value is None
-    assert bare.encode(flags=RecordFlags(0)) == b"\x01\x09"
+    assert bare.encode() == b"\x01\x09"
 
 
 class _InnerIntFlag(BinaryModel):
@@ -231,7 +212,7 @@ def test_context_explicit_beats_inherited() -> None:
 
     # The parent's wire value is 0 (no payload), but the context
     # explicitly says the nested record has one.
-    parent = Parent.decode(b"\x00ab", flags=1)
+    parent = Parent.decode(b"\x00ab", context={"flags": 1})
     assert parent.flags == 0
     assert parent.inner.value == b"ab"
     # Without an explicit context, the nested field inherits the
@@ -242,19 +223,22 @@ def test_context_explicit_beats_inherited() -> None:
 
 
 def test_context_not_leaking_between_decodes() -> None:
-    with_flags = Record.decode(b"\x01data", flags=RecordFlags.HAS_PAYLOAD)
+    with_flags = Record.decode(b"\x01data", context={"flags": RecordFlags.HAS_PAYLOAD})
     assert with_flags.payload == b"data"
     # The next call does not inherit the previous call's context.
     with pytest.raises(ValidationError):
         Record.decode(b"\x01data")
-    other = Record.decode(b"\x01", flags=RecordFlags(0))
+    other = Record.decode(b"\x01", context={"flags": RecordFlags(0)})
     assert other.payload is None
     # Deterministic re-decode with the same context.
-    assert Record.decode(b"\x01data", flags=RecordFlags.HAS_PAYLOAD) == with_flags
+    assert (
+        Record.decode(b"\x01data", context={"flags": RecordFlags.HAS_PAYLOAD})
+        == with_flags
+    )
 
 
 def test_context_not_leaking_between_parser_records() -> None:
-    parser = Record.incremental_parser(flags=RecordFlags.HAS_PAYLOAD)
+    parser = Record.incremental_parser(context={"flags": RecordFlags.HAS_PAYLOAD})
     records = parser.feed(b"\x01data\x01data")
     assert [r.payload for r in records] == [b"data", b"data"]
     # A parser built without context fails on the first record, and
@@ -262,29 +246,32 @@ def test_context_not_leaking_between_parser_records() -> None:
     bare_parser = Record.incremental_parser()
     with pytest.raises(ValidationError):
         bare_parser.feed(b"\x01data")
-    other_parser = Record.incremental_parser(flags=RecordFlags(0))
+    other_parser = Record.incremental_parser(context={"flags": RecordFlags(0)})
     assert [r.payload for r in other_parser.feed(b"\x01\x01")] == [None, None]
 
 
 def test_context_via_stream_and_file(tmp_path: Any) -> None:
     stream = io.BytesIO(b"\x01data\x01")
-    first = Record.read(stream, flags=RecordFlags.HAS_PAYLOAD)
+    first = Record.read(stream, context={"flags": RecordFlags.HAS_PAYLOAD})
     assert first.payload == b"data"
-    second = Record.read(stream, flags=RecordFlags(0))
+    second = Record.read(stream, context={"flags": RecordFlags(0)})
     assert second.payload is None
 
     stream2 = io.BytesIO(b"\x01data\x01data")
-    records = list(Record.iter_read(stream2, flags=RecordFlags.HAS_PAYLOAD))
+    records = list(
+        Record.iter_read(stream2, context={"flags": RecordFlags.HAS_PAYLOAD})
+    )
     assert [r.payload for r in records] == [b"data", b"data"]
 
     path = tmp_path / "record.bin"
     Record(flags=RecordFlags.HAS_PAYLOAD, kind=1, payload=b"data").write_file(path)
-    assert Record.read_file(path, flags=RecordFlags.HAS_PAYLOAD).payload == b"data"
+    assert (
+        Record.read_file(path, context={"flags": RecordFlags.HAS_PAYLOAD}).payload
+        == b"data"
+    )
 
     out = io.BytesIO()
-    Record(flags=RecordFlags.HAS_PAYLOAD, kind=1, payload=b"data").write(
-        out, flags=RecordFlags.HAS_PAYLOAD
-    )
+    Record(flags=RecordFlags.HAS_PAYLOAD, kind=1, payload=b"data").write(out)
     assert out.getvalue() == b"\x01data"
 
 
@@ -299,13 +286,13 @@ def test_context_async() -> None:
 
     async def main() -> None:
         first = await Record.read_async(
-            _Reader(b"\x01data"), flags=RecordFlags.HAS_PAYLOAD
+            _Reader(b"\x01data"), context={"flags": RecordFlags.HAS_PAYLOAD}
         )
         assert first.payload == b"data"
         records = [
             record
             async for record in Record.iter_read_async(
-                _Reader(b"\x01data\x01data"), flags=RecordFlags.HAS_PAYLOAD
+                _Reader(b"\x01data\x01data"), context={"flags": RecordFlags.HAS_PAYLOAD}
             )
         ]
         assert [r.payload for r in records] == [b"data", b"data"]
@@ -315,7 +302,7 @@ def test_context_async() -> None:
 
 def test_context_decode_partial() -> None:
     record, consumed = Record.decode_partial(
-        b"\xff\x01data", offset=1, flags=RecordFlags.HAS_PAYLOAD
+        b"\xff\x01data", offset=1, context={"flags": RecordFlags.HAS_PAYLOAD}
     )
     assert consumed == 5
     assert record.payload == b"data"
@@ -355,19 +342,19 @@ def test_context_visible_to_computed_expression() -> None:
         items: Annotated[list[UInt8], Array(count=lambda values: values["n"])]
 
     packet = Packet(n=2, data=b"ab", items=[1, 2])
-    assert packet.encode(n=2) == b"ab\x01\x02"
-    assert Packet.decode(b"ab\x01\x02", n=2) == packet
+    assert packet.encode() == b"ab\x01\x02"
+    assert Packet.decode(b"ab\x01\x02", context={"n": 2}) == packet
 
 
 def test_context_visible_to_length_of() -> None:
     class Packet(BinaryModel):
         n: Annotated[int, Context()]
-        length: Annotated[UInt8, LengthOf("data")]
+        length: Annotated[UInt8, LengthOf("data")] = field(init=False)
         data: Annotated[bytes, Sized(lambda values: values["n"])]
 
     packet = Packet(n=3, data=b"abc")
-    assert packet.encode(n=3) == b"\x03abc"
-    assert Packet.decode(b"\x03abc", n=3) == packet
+    assert packet.encode() == b"\x03abc"
+    assert Packet.decode(b"\x03abc", context={"n": 3}) == packet
 
 
 # --- Context visible to a codec -------------------------------------------------
@@ -376,21 +363,11 @@ def test_context_visible_to_length_of() -> None:
 class _OffsetCodec(Codec[int, int]):
     storage = UInt16
 
-    def encode(self, value: int, context: dict[str, Any] | None = None) -> int:
-        return value - (context or {}).get("base", 0)
+    def encode(self, value: int, scope: EvalScope, /) -> int:
+        return value - scope["base"]
 
-    def decode(self, value: int, context: dict[str, Any] | None = None) -> int:
-        return value + (context or {}).get("base", 0)
-
-
-class _DoubleCodec(Codec[int, int]):
-    storage = UInt16
-
-    def encode(self, value: int) -> int:
-        return value * 2
-
-    def decode(self, value: int) -> int:
-        return value // 2
+    def decode(self, value: int, scope: EvalScope, /) -> int:
+        return value + scope["base"]
 
 
 def test_context_visible_to_codec() -> None:
@@ -399,19 +376,9 @@ def test_context_visible_to_codec() -> None:
         value: Annotated[int, _OffsetCodec()]
 
     reading = Reading(base=100, value=150)
-    wire = reading.encode(context={"base": 100})
+    wire = reading.encode()
     assert wire == (50).to_bytes(2, "big")
-    assert Reading.decode(wire, base=100) == reading
-
-
-def test_old_style_codec_without_context_still_works() -> None:
-    """A codec written before the context parameter keeps working."""
-
-    class Reading(BinaryModel):
-        value: Annotated[int, _DoubleCodec()]
-
-    assert Reading(value=21).encode() == (42).to_bytes(2, "big")
-    assert Reading.decode((42).to_bytes(2, "big")) == Reading(value=21)
+    assert Reading.decode(wire, context={"base": 100}) == reading
 
 
 # --- Context ordering -----------------------------------------------------------
@@ -442,8 +409,11 @@ def test_context_field_available_from_the_start() -> None:
         ]
         flags: Annotated[RecordFlags, Context()]
 
-    assert Late.decode(b"data", flags=RecordFlags.HAS_PAYLOAD).payload == b"data"
-    assert Late.decode(b"", flags=RecordFlags(0)).payload is None
+    assert (
+        Late.decode(b"data", context={"flags": RecordFlags.HAS_PAYLOAD}).payload
+        == b"data"
+    )
+    assert Late.decode(b"", context={"flags": RecordFlags(0)}).payload is None
 
 
 def test_context_field_in_init_signature() -> None:

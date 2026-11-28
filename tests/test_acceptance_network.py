@@ -21,6 +21,7 @@ truncated payload all fail loudly.
 from __future__ import annotations
 
 import zlib
+from dataclasses import field
 from typing import Annotated
 
 import pytest
@@ -48,13 +49,13 @@ class Data(BinaryModel):
 
 
 class Message(BinaryModel, byte_order="big"):
-    length: Annotated[UInt16, LengthOf("body")]
+    length: Annotated[UInt16, LengthOf("body")] = field(init=False)
     kind: UInt8
     body: Annotated[
         Ping | Data,
         TaggedUnion(discriminator="kind", variants={1: Ping, 2: Data}),
     ]
-    checksum: Annotated[UInt32, Checksum(CRC32, fields=("body",))]
+    checksum: Annotated[UInt32, Checksum(CRC32, fields=("body",))] = field(init=False)
 
 
 def _expected(kind: int, body: bytes) -> bytes:

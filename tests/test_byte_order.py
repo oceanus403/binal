@@ -80,7 +80,7 @@ def test_byte_order_value_must_be_big_or_little():
 def test_per_field_byte_order_marker_is_canonical():
     """The ``ByteOrder`` marker is the only public per-field spelling.
 
-    (0.4.0: the ``IntegerCodec(byte_order=...)`` spelling lost its
+    (0.4.0: the ``Integer(byte_order=...)`` spelling lost its
     top-level export with the codec classes; the representation
     objects remain in ``binal.types`` for the compiler, but users
     spell a per-field override with ``ByteOrder``.)

@@ -12,6 +12,7 @@ A file is a fixed header, an index of bit-packed entries, and the puzzle records
 ```python
 import enum
 from pathlib import Path
+from dataclasses import field
 from typing import Annotated
 
 from binal import (
@@ -22,7 +23,7 @@ from binal import (
     Bits,
     Const,
     Context,
-    Exact,
+    Sized,
     Range,
     Sized,
     UInt8,
@@ -57,7 +58,7 @@ class IndexEntry(BitModel, storage=UInt64, byte_order="little"):
 
 
 class Header(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"SUD1")]
+    magic: Annotated[bytes, Const(b"SUD1")] = field(init=False)
     version: UInt16
     index_count: UInt16
     flags: UInt8
@@ -88,7 +89,7 @@ class Puzzle(BinaryModel, byte_order="little"):
     solution: Annotated[
         bytes | None,
         When(lambda v: v["flags"] & RecordFlags.HAS_SOLUTION),
-        Exact(81),
+        Sized(81),
     ]
     trace: Annotated[
         list[TraceStep] | None,
@@ -171,7 +172,7 @@ with BinaryReader.open(path) as reader:
         end = offsets[i + 1] if i + 1 < len(offsets) else reader.file_size
         puzzle = reader.read_at(
             Puzzle, offset=entry.offset, size=end - entry.offset,
-            flags=entry.flags,
+            context={"flags": entry.flags},
         )
         assert puzzle == puzzles[i]
         assert puzzle.payload == puzzles[i].payload

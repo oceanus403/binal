@@ -24,4 +24,4 @@ Packet(version=1, payload=b"hi").encoded_size()
 
 `fixed_size()` returns the total size in bytes for fixed-size models, or `None` for dynamic models — including any model with a computed expression (a callable size, count, offset, or width). Field offsets are available when all preceding fields have a known fixed size.
 
-`schema()` reports `bit_offset` / `bit_size` per field. `layout()` reports the logical bit count in `total_bits` with the flushed count in `total_bits_padded` (`total_bytes * 8`). `layout_of(instance)` is the top-level spelling of `instance.layout()`.
+`schema()` reports `bit_offset` / `bit_size` per field. `layout()` reports the logical bit count in `total_bits` next to `total_bytes`.
