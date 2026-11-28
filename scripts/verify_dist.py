@@ -64,8 +64,13 @@ def main(version: str) -> None:
     license_value = fields.get("License") or fields.get("License-Expression")
     if license_value != "MIT":
         fail(f"wheel METADATA license is {license_value!r}, expected 'MIT'")
-    if fields.get("Author-email") != "Oceanus <295322314+oceanus403@users.noreply.github.com>":
-        fail(f"wheel METADATA Author-email is {fields.get('Author-email')!r}, expected 'Oceanus <295322314+oceanus403@users.noreply.github.com>'")
+    if (
+        fields.get("Author-email")
+        != "Oceanus <295322314+oceanus403@users.noreply.github.com>"
+    ):
+        fail(
+            f"wheel METADATA Author-email is {fields.get('Author-email')!r}, expected 'Oceanus <295322314+oceanus403@users.noreply.github.com>'"
+        )
     if "binal/py.typed" not in wheel_names:
         fail("wheel is missing binal/py.typed")
     if not any(name.startswith("binal/__init__.py") for name in wheel_names):
