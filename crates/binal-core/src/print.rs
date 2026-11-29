@@ -52,6 +52,9 @@ fn type_def(out: &mut String, def: &TypeDef) {
                         let _ = write!(out, "bit_order {}", if *o == BitOrder::Msb { "msb" } else { "lsb" });
                     }
                     Member::Field(f) => field(out, f),
+                    Member::Let { name, value } => {
+                        let _ = write!(out, "let {name} = {}", expr(value));
+                    }
                 }
                 out.push_str(",\n");
             }
@@ -307,6 +310,7 @@ mod tests {
                 items: [u8; until it == 0] at 16 align 4,
                 _: u32le = crc32(bytesof(kind, len)) where (1 + 2) * 3 > 0,
                 next: [Kind; terminated Kind.ack],
+                let double = len * 2,
                 x: u8 = len > 3 ? 1 : 2,
             }
         "#;

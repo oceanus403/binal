@@ -1,0 +1,110 @@
+// SQLite 3 database file (https://sqlite.org/fileformat2.html).
+//
+// The file is an array of pages; page n starts at (n - 1) * page_size,
+// except that page 1 holds the 100-byte database header first. Tables
+// are b-trees of pages: interior pages point to child pages, leaf pages
+// hold rows as records. Decode a table by its root page with `Table`.
+//
+// Covered: table b-trees with payloads that fit in their page. Index
+// b-trees and overflow pages are rejected by checks, not misread.
+
+struct Database {
+    byte_order big,
+    header: Header,
+    let page_size = header.page_size == 1 ? 65536 : header.page_size,
+    schema: Page(1, page_size, page_size - header.reserved_space) at 100,
+}
+
+// One table's b-tree, for a root page found in the schema table.
+struct Table(root: int, page_size: int, usable: int) {
+    byte_order big,
+    root_page: Page(root, page_size, usable) at (root - 1) * page_size + (root == 1 ? 100 : 0),
+}
+
+struct Header {
+    magic: bytes size 16 where magic == b"SQLite format 3\x00",
+    page_size: u16 where page_size == 1 || page_size >= 512 && page_size <= 32768 && (page_size & page_size - 1) == 0,
+    write_version: u8,
+    read_version: u8,
+    reserved_space: u8,
+    max_payload_fraction: u8 where max_payload_fraction == 64,
+    min_payload_fraction: u8 where min_payload_fraction == 32,
+    leaf_payload_fraction: u8 where leaf_payload_fraction == 32,
+    change_counter: u32,
+    page_count: u32,
+    first_freelist_page: u32,
+    freelist_pages: u32,
+    schema_cookie: u32,
+    schema_format: u32,
+    default_cache_size: u32,
+    largest_root_page: u32,
+    text_encoding: u32 where text_encoding == 1,
+    user_version: u32,
+    incremental_vacuum: u32,
+    application_id: u32,
+    reserved: bytes size 20,
+    version_valid_for: u32,
+    sqlite_version: u32,
+}
+
+struct Page(number: int, page_size: int, usable: int) {
+    // Table b-tree pages only: 5 = interior, 13 = leaf.
+    type: u8 where type == 5 || type == 13,
+    first_freeblock: u16,
+    cell_count: u16,
+    content_start: u16,
+    fragmented_bytes: u8,
+    right_child: u32 if type == 5,
+    cell_pointers: [u16; cell_count],
+    let base = (number - 1) * page_size,
+    cells: [Cell(type, base + cell_pointers[index()], page_size, usable); cell_count],
+    right: Page(right_child, page_size, usable) at (right_child - 1) * page_size if type == 5,
+}
+
+struct Cell(type: int, pos: int, page_size: int, usable: int) {
+    cell: match type {
+        5 => InteriorCell(page_size, usable),
+        13 => LeafCell(usable),
+    } at pos,
+}
+
+struct InteriorCell(page_size: int, usable: int) {
+    left_child: u32,
+    key: sqlite_varint,
+    child: Page(left_child, page_size, usable) at (left_child - 1) * page_size,
+}
+
+struct LeafCell(usable: int) {
+    // Larger payloads spill to overflow pages, which are not covered.
+    payload_size: sqlite_varint where payload_size <= usable - 35,
+    rowid: sqlite_varint,
+    record: Record size payload_size,
+}
+
+struct Record {
+    header_size: sqlite_varint,
+    serial_types: [sqlite_varint; rest] size header_size - sizeof(header_size),
+    values: [Column(serial_types[index()]); len(serial_types)],
+}
+
+// A column value by its serial type: 0 is NULL, 8 and 9 are the
+// constants 0 and 1 (all three occupy no bytes), 1-6 are integers,
+// 7 is a float, and from 12 even types are blobs and odd types text.
+type Column(serial_type: int) = match serial_type >= 12 {
+    true => match serial_type % 2 {
+        0 => bytes size (serial_type - 12) / 2,
+        _ => str size (serial_type - 13) / 2,
+    },
+    false => match serial_type {
+        1 => i8,
+        2 => i16,
+        3 => i24,
+        4 => i32,
+        5 => i48,
+        6 => i64,
+        7 => f64,
+        0 => bytes size 0,
+        8 => bytes size 0,
+        9 => bytes size 0,
+    },
+}

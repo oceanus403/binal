@@ -1,0 +1,72 @@
+// ZIP archive (PKWARE APPNOTE), without ZIP64 or encryption.
+//
+// A reader starts at the end: the end-of-central-directory record is
+// the last occurrence of its signature. It gives the central directory,
+// whose entries give each local file record. Every file's contents are
+// checked against their CRC-32, inflating deflated (method 8) data.
+
+struct Zip {
+    byte_order little,
+    end: EndOfCentralDirectory at rfind(b"PK\x05\x06"),
+    directory: [CentralEntry; end.entries] at end.directory_offset,
+    files: [LocalFileAt(directory[index()].local_offset); end.entries],
+}
+
+struct EndOfCentralDirectory {
+    signature: u32 where signature == 0x06054b50,
+    disk: u16,
+    directory_disk: u16,
+    disk_entries: u16,
+    entries: u16,
+    directory_size: u32,
+    directory_offset: u32,
+    comment_length: u16 = sizeof(comment),
+    comment: bytes size comment_length,
+}
+
+struct CentralEntry {
+    signature: u32 where signature == 0x02014b50,
+    version_made_by: u16,
+    version_needed: u16,
+    flags: u16,
+    method: u16,
+    mod_time: u16,
+    mod_date: u16,
+    crc: u32,
+    compressed_size: u32,
+    size: u32,
+    name_length: u16 = sizeof(name),
+    extra_length: u16 = sizeof(extra),
+    comment_length: u16 = sizeof(comment),
+    disk: u16,
+    internal_attributes: u16,
+    external_attributes: u32,
+    local_offset: u32,
+    name: bytes size name_length,
+    extra: bytes size extra_length,
+    comment: bytes size comment_length,
+}
+
+struct LocalFileAt(pos: int) {
+    file: LocalFile at pos,
+}
+
+struct LocalFile {
+    signature: u32 where signature == 0x04034b50,
+    version_needed: u16,
+    flags: u16 where flags & 8 == 0,
+    method: u16 where method == 0 || method == 8,
+    mod_time: u16,
+    mod_date: u16,
+    crc: u32,
+    compressed_size: u32,
+    size: u32,
+    name_length: u16 = sizeof(name),
+    extra_length: u16 = sizeof(extra),
+    name: bytes size name_length,
+    extra: bytes size extra_length,
+    data: bytes size compressed_size
+        where method != 0 || crc32(data) == crc
+        where method != 8 || crc32(inflate(data)) == crc
+        where method != 8 || len(inflate(data)) == size,
+}

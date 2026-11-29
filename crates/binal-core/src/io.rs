@@ -267,7 +267,18 @@ impl Writer {
         Ok(())
     }
 
-    /// The written bytes; gaps nothing was written to are zero.
+    /// A writer over existing bytes: gaps keep their original contents.
+    pub fn over(base: Vec<u8>, max_size: u64) -> Self {
+        let claimed = vec![0; base.len()];
+        Writer {
+            buf: base,
+            claimed,
+            ..Writer::new(max_size)
+        }
+    }
+
+    /// The written bytes; gaps nothing was written to are zero (or, for
+    /// a writer made with [`Writer::over`], the original bytes).
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
     }

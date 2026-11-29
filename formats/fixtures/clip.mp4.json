@@ -1,0 +1,17 @@
+{
+  "duration": 1.0,
+  "streams": [
+    {
+      "codec_type": "video",
+      "duration_ts": 10240,
+      "nb_frames": 10,
+      "time_base": "1/10240"
+    },
+    {
+      "codec_type": "audio",
+      "duration_ts": 44100,
+      "nb_frames": 45,
+      "time_base": "1/44100"
+    }
+  ]
+}

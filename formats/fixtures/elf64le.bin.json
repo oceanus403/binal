@@ -1,0 +1,200 @@
+{
+  "class": "ELF64",
+  "data": "little endian",
+  "entry": 4176,
+  "machine": "Advanced Micro Devices X86-64",
+  "phnum": 13,
+  "sections": [
+    {
+      "name": "",
+      "offset": 0,
+      "size": 0
+    },
+    {
+      "name": ".interp",
+      "offset": 792,
+      "size": 28
+    },
+    {
+      "name": ".note.gnu.property",
+      "offset": 824,
+      "size": 48
+    },
+    {
+      "name": ".note.gnu.build-id",
+      "offset": 872,
+      "size": 36
+    },
+    {
+      "name": ".note.ABI-tag",
+      "offset": 908,
+      "size": 32
+    },
+    {
+      "name": ".gnu.hash",
+      "offset": 944,
+      "size": 36
+    },
+    {
+      "name": ".dynsym",
+      "offset": 984,
+      "size": 144
+    },
+    {
+      "name": ".dynstr",
+      "offset": 1128,
+      "size": 136
+    },
+    {
+      "name": ".gnu.version",
+      "offset": 1264,
+      "size": 12
+    },
+    {
+      "name": ".gnu.version_r",
+      "offset": 1280,
+      "size": 48
+    },
+    {
+      "name": ".rela.dyn",
+      "offset": 1328,
+      "size": 192
+    },
+    {
+      "name": ".init",
+      "offset": 4096,
+      "size": 27
+    },
+    {
+      "name": ".plt",
+      "offset": 4128,
+      "size": 16
+    },
+    {
+      "name": ".plt.got",
+      "offset": 4144,
+      "size": 16
+    },
+    {
+      "name": ".text",
+      "offset": 4160,
+      "size": 249
+    },
+    {
+      "name": ".fini",
+      "offset": 4412,
+      "size": 13
+    },
+    {
+      "name": ".rodata",
+      "offset": 8192,
+      "size": 4
+    },
+    {
+      "name": ".eh_frame_hdr",
+      "offset": 8196,
+      "size": 44
+    },
+    {
+      "name": ".eh_frame",
+      "offset": 8240,
+      "size": 136
+    },
+    {
+      "name": ".init_array",
+      "offset": 11760,
+      "size": 8
+    },
+    {
+      "name": ".fini_array",
+      "offset": 11768,
+      "size": 8
+    },
+    {
+      "name": ".dynamic",
+      "offset": 11776,
+      "size": 448
+    },
+    {
+      "name": ".got",
+      "offset": 12224,
+      "size": 64
+    },
+    {
+      "name": ".data",
+      "offset": 12288,
+      "size": 16
+    },
+    {
+      "name": ".bss",
+      "offset": 12304,
+      "size": 8
+    },
+    {
+      "name": ".comment",
+      "offset": 12304,
+      "size": 45
+    },
+    {
+      "name": ".shstrtab",
+      "offset": 12349,
+      "size": 252
+    }
+  ],
+  "segments": [
+    {
+      "filesz": 728,
+      "offset": 64
+    },
+    {
+      "filesz": 28,
+      "offset": 792
+    },
+    {
+      "filesz": 1520,
+      "offset": 0
+    },
+    {
+      "filesz": 329,
+      "offset": 4096
+    },
+    {
+      "filesz": 184,
+      "offset": 8192
+    },
+    {
+      "filesz": 544,
+      "offset": 11760
+    },
+    {
+      "filesz": 448,
+      "offset": 11776
+    },
+    {
+      "filesz": 48,
+      "offset": 824
+    },
+    {
+      "filesz": 68,
+      "offset": 872
+    },
+    {
+      "filesz": 48,
+      "offset": 824
+    },
+    {
+      "filesz": 44,
+      "offset": 8196
+    },
+    {
+      "filesz": 0,
+      "offset": 0
+    },
+    {
+      "filesz": 528,
+      "offset": 11760
+    }
+  ],
+  "shnum": 27,
+  "shstrndx": 26
+}

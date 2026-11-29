@@ -110,6 +110,9 @@ pub(crate) struct Encoder<'p> {
     deferred: Vec<Deferred<'p>>,
     /// The path of the field being encoded, for deferred errors.
     path: Vec<String>,
+    /// Set once every byte is written: input-dependent expressions such
+    /// as `rfind` then read the output, as a decoder would read it.
+    finished: bool,
 }
 
 struct Scope<'a, 'p> {
@@ -159,7 +162,7 @@ impl Facts for Scope<'_, '_> {
         Ok(Bytes::copy_from_slice(&self.enc.w.buf[(s / 8) as usize..e.div_ceil(8) as usize]))
     }
     fn input(&self) -> Option<&[u8]> {
-        None
+        self.enc.finished.then_some(&self.enc.w.buf[..])
     }
     fn max_field_length(&self) -> u64 {
         self.enc.limits.max_field_length
@@ -181,15 +184,20 @@ impl Order {
 
 impl<'p> Encoder<'p> {
     pub fn new(prog: &'p Program, limits: Limits) -> Self {
+        Self::with_writer(prog, limits, Writer::new(limits.max_input_size))
+    }
+
+    pub fn with_writer(prog: &'p Program, limits: Limits, w: Writer) -> Self {
         Encoder {
             prog,
             limits,
-            w: Writer::new(limits.max_input_size),
+            w,
             depth: 0,
             patches: Vec::new(),
             placements: Vec::new(),
             deferred: Vec::new(),
             path: Vec::new(),
+            finished: false,
         }
     }
 
@@ -197,6 +205,7 @@ impl<'p> Encoder<'p> {
         self.encode_type(id, args, value, Order(None))?;
         self.place_allocated()?;
         self.apply_patches()?;
+        self.finished = true;
         self.verify_deferred()
     }
 
@@ -271,6 +280,12 @@ impl<'p> Encoder<'p> {
             match member {
                 MemberPlan::ByteOrder(e) => order = Order(Some(byte_order_value(&self.eval_now(e, &frame, None)?)?)),
                 MemberPlan::BitOrder(o) => self.w.set_bit_order(*o),
+                MemberPlan::Let(slot, e) => {
+                    let v = self.eval_now(e, &frame, None).map_err(|e| e.within(&plan.fields[*slot].name))?;
+                    let mut f = frame.borrow_mut();
+                    f.values[*slot] = v;
+                    f.known[*slot] = true;
+                }
                 MemberPlan::Field(slot) => {
                     let field = &plan.fields[*slot];
                     self.path.push(field.name.to_string());

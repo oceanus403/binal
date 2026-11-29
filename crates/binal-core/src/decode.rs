@@ -209,6 +209,10 @@ impl<'p> Decoder<'p> {
                     order = Order(Some(byte_order_value(&self.eval(e, &frame, None)?)?));
                 }
                 MemberPlan::BitOrder(o) => r.set_bit_order(*o),
+                MemberPlan::Let(slot, e) => {
+                    let v = self.eval(e, &frame, None).map_err(|e| e.within(&plan.fields[*slot].name))?;
+                    frame.values[*slot] = v;
+                }
                 MemberPlan::Field(slot) => {
                     let field = &plan.fields[*slot];
                     self.decode_field(field, *slot, &mut frame, r, order).map_err(|e| e.within(&field.name))?;
@@ -347,7 +351,7 @@ impl<'p> Decoder<'p> {
                 let window = &self.input[start..r.end as usize];
                 match scalar::varint_decode(window, *kind, self.limits.max_varint_bytes).map_err(|m| invalid(m).at(at))? {
                     Some((v, len)) => {
-                        r.pos += len as u64 * 8;
+                        r.take(len as u64)?;
                         v
                     }
                     None => {
@@ -477,7 +481,11 @@ impl<'p> Decoder<'p> {
             })
             .at(region_start));
         }
-        r.first = r.first.or(sub.first);
+        // The frame starts the value even when its region is empty
+        // (an empty terminated string still occupies its terminator).
+        if size + skip > 0 {
+            r.first.get_or_insert(region_start * 8);
+        }
         r.pos = (sub.end + skip) * 8;
         Ok(value)
     }

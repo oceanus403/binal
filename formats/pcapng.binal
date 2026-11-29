@@ -1,0 +1,67 @@
+// PCAP Next Generation capture file (draft-ietf-opsawg-pcapng).
+//
+// A section starts with a Section Header Block whose byte-order magic
+// decides the byte order of every block in the section. The magic sits
+// after the block length, so it is read ahead (at offset 8) before the
+// length is read in the right order. One section per file: a second
+// Section Header Block is reported rather than misread.
+
+struct Pcapng {
+    section: Section,
+}
+
+struct Section {
+    magic: bytes size 4 at start() + 8,
+    byte_order magic == b"\x4d\x3c\x2b\x1a" ? little : big,
+    type: u32 where type == 0x0a0d0d0a,
+    length: u32 = sizeof(header) + 12,
+    header: SectionHeader size length - 12,
+    trailer: u32 = length,
+    blocks: [Block; rest],
+}
+
+struct SectionHeader {
+    magic: bytes size 4 where magic == b"\x4d\x3c\x2b\x1a" || magic == b"\x1a\x2b\x3c\x4d",
+    major_version: u16 where major_version == 1,
+    minor_version: u16,
+    section_length: i64,
+    options: [Option; rest],
+}
+
+struct Block {
+    type: u32 where type != 0x0a0d0d0a,
+    length: u32 = sizeof(body) + 12,
+    body: BlockBody(type) size length - 12,
+    trailer: u32 = length,
+}
+
+type BlockBody(type: int) = match type {
+    1 => InterfaceDescription,
+    6 => EnhancedPacket,
+    _ => bytes,
+}
+
+struct InterfaceDescription {
+    link_type: u16,
+    reserved: u16,
+    snap_length: u32,
+    options: [Option; rest],
+}
+
+struct EnhancedPacket {
+    interface: u32,
+    timestamp_high: u32,
+    timestamp_low: u32,
+    captured_length: u32 = sizeof(data),
+    original_length: u32,
+    data: bytes size captured_length,
+    _: bytes size (4 - captured_length % 4) % 4 = zeros((4 - captured_length % 4) % 4),
+    options: [Option; rest],
+}
+
+struct Option {
+    code: u16,
+    length: u16 = sizeof(value),
+    value: bytes size length,
+    _: bytes size (4 - length % 4) % 4 = zeros((4 - length % 4) % 4),
+}

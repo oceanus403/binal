@@ -1,0 +1,29 @@
+{
+  "comment": "binal fixture",
+  "files": [
+    {
+      "compressed_size": 15,
+      "crc": 2810871976,
+      "method": 8,
+      "name": "readme.txt",
+      "offset": 0,
+      "size": 200
+    },
+    {
+      "compressed_size": 256,
+      "crc": 688229491,
+      "method": 0,
+      "name": "data/raw.bin",
+      "offset": 55,
+      "size": 256
+    },
+    {
+      "compressed_size": 0,
+      "crc": 0,
+      "method": 0,
+      "name": "data/empty",
+      "offset": 353,
+      "size": 0
+    }
+  ]
+}

@@ -1,0 +1,95 @@
+// MP4 / ISO base media file format (ISO/IEC 14496-12): a tree of boxes.
+//
+// A box's size covers its header: 32 bits, or 1 followed by a 64-bit
+// size, or 0 for "to the end of the file". Container boxes hold more
+// boxes; a few leaf boxes are decoded, and every other box keeps its
+// contents as bytes, so a file re-encodes exactly.
+
+struct Mp4 {
+    byte_order big,
+    boxes: [Box; rest],
+}
+
+struct Box {
+    size: u32,
+    type: bytes size 4,
+    largesize: u64 if size == 1,
+    let header = size == 1 ? 16 : 8,
+    let total = size == 0 ? input_size() - start() : size == 1 ? largesize : size,
+    body: Body(type) size total - header,
+}
+
+type Body(type: bytes) = match type {
+    b"moov" => Container,
+    b"trak" => Container,
+    b"mdia" => Container,
+    b"minf" => Container,
+    b"stbl" => Container,
+    b"dinf" => Container,
+    b"edts" => Container,
+    b"mvhd" => MovieHeader,
+    b"mdhd" => MediaHeader,
+    b"hdlr" => Handler,
+    b"stsz" => SampleSizes,
+    b"elst" => EditList,
+    _ => bytes,
+}
+
+struct Container {
+    boxes: [Box; rest],
+}
+
+// Times and durations are 64-bit in version 1 boxes, 32-bit otherwise.
+type Time(version: int) = match version { 1 => u64, _ => u32 }
+
+struct MovieHeader {
+    version: u8,
+    flags: u24,
+    creation_time: Time(version),
+    modification_time: Time(version),
+    timescale: u32,
+    duration: Time(version),
+    rest: bytes,
+}
+
+struct MediaHeader {
+    version: u8,
+    flags: u24,
+    creation_time: Time(version),
+    modification_time: Time(version),
+    timescale: u32,
+    duration: Time(version),
+    language: u16,
+    quality: u16,
+}
+
+struct Handler {
+    version: u8,
+    flags: u24,
+    pre_defined: u32,
+    handler_type: bytes size 4,
+    reserved: bytes size 12,
+    name: bytes,
+}
+
+struct SampleSizes {
+    version: u8,
+    flags: u24,
+    sample_size: u32,
+    sample_count: u32,
+    entry_sizes: [u32; sample_count] if sample_size == 0,
+}
+
+struct EditList {
+    version: u8,
+    flags: u24,
+    entry_count: u32,
+    entries: [Edit(version); entry_count],
+}
+
+struct Edit(version: int) {
+    segment_duration: Time(version),
+    media_time: match version { 1 => i64, _ => i32 },
+    rate_integer: i16,
+    rate_fraction: i16,
+}

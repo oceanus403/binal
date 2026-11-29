@@ -1,0 +1,71 @@
+// ELF: Executable and Linkable Format, 32- and 64-bit, either byte order.
+//
+// The header's class and data bytes decide the word size and byte order
+// of everything after them; program headers, section headers, section
+// contents, and section names are read at the positions the header and
+// section headers give.
+
+enum Class: u8 { elf32 = 1, elf64 = 2 }
+enum Data: u8 { little = 1, big = 2 }
+
+// An address or offset: 4 bytes in ELF32, 8 in ELF64.
+type Word(wide: bool) = match wide { true => u64, false => u32 }
+
+struct Elf {
+    magic: bytes size 4 where magic == b"\x7fELF",
+    class: Class,
+    data: Data,
+    ident_version: u8,
+    os_abi: u8,
+    abi_version: u8,
+    padding: bytes size 7,
+    byte_order data == Data.little ? little : big,
+    let wide = class == Class.elf64,
+    type: u16,
+    machine: u16,
+    version: u32,
+    entry: Word(wide),
+    phoff: Word(wide),
+    shoff: Word(wide),
+    flags: u32,
+    ehsize: u16,
+    phentsize: u16,
+    phnum: u16,
+    shentsize: u16,
+    shnum: u16,
+    shstrndx: u16 where shstrndx < shnum || shnum == 0,
+    segments: [ProgramHeader(wide); phnum] at phoff,
+    sections: [SectionHeader(wide); shnum] at shoff,
+    names: [Name(sections[shstrndx].offset + sections[index()].name); shnum] if shnum != 0,
+}
+
+struct ProgramHeader(wide: bool) {
+    type: u32,
+    flags64: u32 if wide,
+    offset: Word(wide),
+    vaddr: Word(wide),
+    paddr: Word(wide),
+    filesz: Word(wide),
+    memsz: Word(wide),
+    flags32: u32 if !wide,
+    align: Word(wide),
+}
+
+struct SectionHeader(wide: bool) {
+    name: u32,
+    type: u32,
+    flags: Word(wide),
+    addr: Word(wide),
+    offset: Word(wide),
+    size: Word(wide),
+    link: u32,
+    info: u32,
+    addralign: Word(wide),
+    entsize: Word(wide),
+    // SHT_NULL and SHT_NOBITS occupy no bytes in the file.
+    contents: bytes size size at offset if type != 0 && type != 8,
+}
+
+struct Name(pos: int) {
+    value: str terminated 0 at pos,
+}

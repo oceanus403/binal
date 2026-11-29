@@ -431,3 +431,44 @@ fn json_form_round_trips() {
     let from_json = Program::from_json(&json).unwrap();
     assert_eq!(from_json.schema(), &schema);
 }
+
+#[test]
+fn let_bindings_are_hidden_zero_byte_values() {
+    let p = program(
+        "struct S { byte_order big, class: u8, let wide = class == 2, a: u64 if wide, b: u32 if !wide }",
+    );
+    let e = p.entry("S").unwrap();
+    let v = e.decode(vec![1, 0, 0, 0, 5]).unwrap();
+    assert_eq!(v.get("b"), Some(&Value::Int(5)));
+    assert!(v.get("wide").is_none(), "a let binding is not part of the value");
+    assert_eq!(e.encode(&v).unwrap(), [1, 0, 0, 0, 5]);
+    let err = Program::from_source("struct S { a: u8, let n = a, x: u8 = sizeof(n) }").unwrap_err();
+    assert!(err.message.contains("`let` binding"), "{}", err.message);
+}
+
+#[test]
+fn encode_over_preserves_unmodelled_bytes() {
+    let p = program("struct S { byte_order big, n: u8, data: bytes size 2 at 4 }");
+    let original = [1u8, 0xaa, 0xbb, 0xcc, b'h', b'i', 0xdd];
+    let e = p.entry("S").unwrap();
+    let (mut v, _) = e.decode_prefix(original.to_vec()).unwrap();
+    let Value::Struct(sv) = &mut v else { panic!() };
+    sv.insert("n", 9);
+    let out = e.encode_over(&original, &v).unwrap();
+    assert_eq!(out, [9, 0xaa, 0xbb, 0xcc, b'h', b'i', 0xdd]);
+}
+
+#[test]
+fn sizes_and_offsets_of_every_kind_of_field() {
+    let p = program(
+        r#"struct S {
+            byte_order big,
+            v: uleb128, sv: u8 = sizeof(v),
+            t: str terminated 0, st: u8 = sizeof(t), ot: u8 = offsetof(t),
+            f: [u8; 2], sf: u8 = sizeof(f),
+        }"#,
+    );
+    let v = p.entry("S").unwrap().decode(vec![0xac, 0x02, 2, 0, 1, 3, 9, 9, 2]).unwrap();
+    assert_eq!(v.get("st"), Some(&Value::Int(1)), "an empty terminated string occupies its terminator");
+    assert_eq!(v.get("ot"), Some(&Value::Int(3)));
+}

@@ -165,6 +165,19 @@ impl<'p> Entry<'p> {
         Ok(encoder.w.into_bytes())
     }
 
+    /// Encode a value over existing bytes, such as the file it was
+    /// decoded from. Bytes the schema does not describe keep their
+    /// contents, so an edit preserves data the schema does not model.
+    /// Every byte the value does describe is written, and the result is
+    /// as long as the longer of `base` and the encoding.
+    pub fn encode_over(&self, base: &[u8], value: &Value) -> Result<Vec<u8>, Error> {
+        self.check_args(Phase::Encode)?;
+        let writer = io::Writer::over(base.to_vec(), self.limits.max_input_size);
+        let mut encoder = encode::Encoder::with_writer(self.program, self.limits, writer);
+        encoder.encode_root(self.id, self.args.clone(), value)?;
+        Ok(encoder.w.into_bytes())
+    }
+
     /// The encoded size in bytes, if every value of this type has the same size.
     pub fn fixed_size(&self) -> Option<u64> {
         let node = compile::Node::Type {

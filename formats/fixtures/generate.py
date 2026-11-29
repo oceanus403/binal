@@ -1,0 +1,241 @@
+"""Generate the format fixtures and their expected values.
+
+Each fixture is produced by an independent tool, and its expected
+values are extracted by an independent reader, so the schemas in
+``formats/`` are checked against implementations that share nothing
+with binal:
+
+    ELF     gcc (64-bit LE) / hand-built (32-bit BE)   -> readelf
+    ZIP     zipfile                                    -> zipfile
+    SQLite  sqlite3                                    -> sqlite3
+    TIFF    Pillow                                     -> Pillow
+    MP4     ffmpeg                                     -> ffprobe
+    PCAPNG  dpkt                                       -> dpkt
+
+Run from the repository root:
+
+    uv run --no-project --with dpkt --with pillow python formats/fixtures/generate.py
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import sqlite3
+import struct
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).parent
+
+
+def save(name: str, data: bytes, expected: object) -> None:
+    (HERE / name).write_bytes(data)
+    (HERE / f"{name}.json").write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n")
+    print(f"{name}: {len(data)} bytes")
+
+
+# -- ELF -----------------------------------------------------------------
+
+
+def readelf(path: Path) -> dict[str, object]:
+    """Header, sections and segments as readelf reports them."""
+    header = subprocess.run(["readelf", "-hW", str(path)], check=True, capture_output=True, text=True).stdout
+    fields = dict(re.findall(r"^\s+([^:]+):\s+(.*)$", header, re.M))
+    sections = subprocess.run(["readelf", "-SW", str(path)], check=True, capture_output=True, text=True).stdout
+    rows = []
+    for line in sections.splitlines():
+        m = re.match(r"\s+\[\s*(\d+)\]\s+(\S*)\s+(\S+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
+        if m:
+            index, name, kind, _addr, offset, size = m.groups()
+            if index == "0":  # the null section: readelf leaves the name blank
+                name = ""
+            rows.append({"name": name, "offset": int(offset, 16), "size": int(size, 16)})
+    segments = subprocess.run(["readelf", "-lW", str(path)], check=True, capture_output=True, text=True).stdout
+    phdrs = [
+        {"offset": int(m.group(2), 16), "filesz": int(m.group(3), 16)}
+        for m in re.finditer(r"^\s+([A-Z_]+|LOOS\+\w+|GNU_\w+)\s+0x([0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+0x([0-9a-f]+)", segments, re.M)
+    ]
+    return {
+        "class": fields["Class"],
+        "data": fields["Data"].split(",")[1].strip(),
+        "machine": fields["Machine"],
+        "entry": int(fields["Entry point address"], 16),
+        "shnum": int(fields["Number of section headers"]),
+        "phnum": int(fields["Number of program headers"]),
+        "shstrndx": int(fields["Section header string table index"]),
+        "sections": rows,
+        "segments": phdrs,
+    }
+
+
+def elf64() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "hello.c"
+        out = Path(tmp) / "hello"
+        src.write_text("int main(void) { return 0; }\n")
+        subprocess.run(["gcc", "-Os", "-s", "-o", str(out), str(src)], check=True)
+        save("elf64le.bin", out.read_bytes(), readelf(out))
+
+
+def elf32be() -> None:
+    """A minimal 32-bit big-endian ELF (PowerPC) with three sections
+    and one segment, built by hand from the ELF specification."""
+    text = bytes.fromhex("38600000 4e800020")  # li r3,0 ; blr
+    shstrtab = b"\0.text\0.shstrtab\0"
+    ehsize, phentsize, shentsize = 52, 32, 40
+    text_off = ehsize + phentsize
+    shstr_off = text_off + len(text)
+    shoff = (shstr_off + len(shstrtab) + 3) & ~3
+    header = b"\x7fELF" + bytes([1, 2, 1, 0]) + bytes(8)
+    header += struct.pack(">HHIIIIIHHHHHH", 2, 20, 1, 0x10000000 + text_off, ehsize, shoff, 0, ehsize, phentsize, 1, shentsize, 3, 2)
+    phdr = struct.pack(">IIIIIIII", 1, 0, 0x10000000, 0x10000000, shoff, shoff, 5, 0x10000)
+    sections = bytes(shentsize)
+    sections += struct.pack(">IIIIIIIIII", 1, 1, 6, 0x10000000 + text_off, text_off, len(text), 0, 0, 4, 0)
+    sections += struct.pack(">IIIIIIIIII", 7, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+    body = header + phdr + text + shstrtab
+    data = body + bytes(shoff - len(body)) + sections
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "elf32"
+        path.write_bytes(data)
+        save("elf32be.bin", data, readelf(path))
+
+
+# -- ZIP -----------------------------------------------------------------
+
+
+def zip_archive() -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(zipfile.ZipInfo("readme.txt", (2024, 1, 2, 3, 4, 6)), "hello zip\n" * 20, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr(zipfile.ZipInfo("data/raw.bin", (2024, 1, 2, 3, 4, 6)), bytes(range(256)), compress_type=zipfile.ZIP_STORED)
+        z.writestr(zipfile.ZipInfo("data/empty", (2024, 1, 2, 3, 4, 6)), b"", compress_type=zipfile.ZIP_STORED)
+        z.comment = b"binal fixture"
+    data = buf.getvalue()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        files = [
+            {
+                "name": i.filename,
+                "method": i.compress_type,
+                "crc": i.CRC,
+                "compressed_size": i.compress_size,
+                "size": i.file_size,
+                "offset": i.header_offset,
+            }
+            for i in z.infolist()
+        ]
+        comment = z.comment.decode()
+    save("archive.zip", data, {"files": files, "comment": comment})
+
+
+# -- SQLite --------------------------------------------------------------
+
+
+def sqlite_db() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "db.sqlite"
+        con = sqlite3.connect(path)
+        con.execute("PRAGMA page_size = 1024")
+        con.execute("CREATE TABLE item (id INTEGER PRIMARY KEY, name TEXT, score REAL, data BLOB, n INTEGER)")
+        con.executemany(
+            "INSERT INTO item VALUES (?, ?, ?, ?, ?)",
+            [(i, f"item-{i}", i / 4, bytes([i % 256]) * (i % 5), (i * 7919) - 1000 if i % 3 else None) for i in range(1, 301)],
+        )
+        con.commit()
+        con.execute("VACUUM")
+        con.close()
+        con = sqlite3.connect(path)
+        page_size = con.execute("PRAGMA page_size").fetchone()[0]
+        page_count = con.execute("PRAGMA page_count").fetchone()[0]
+        schema = con.execute("SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema").fetchall()
+        rows = con.execute("SELECT id, name, score, hex(data), n FROM item ORDER BY id").fetchall()
+        con.close()
+        save(
+            "database.sqlite",
+            path.read_bytes(),
+            {
+                "page_size": page_size,
+                "page_count": page_count,
+                "schema": [list(r) for r in schema],
+                "rows": [list(r) for r in rows],
+            },
+        )
+
+
+# -- TIFF ----------------------------------------------------------------
+
+
+def tiff_image() -> None:
+    from PIL import Image
+
+    img = Image.new("RGB", (5, 3))
+    img.putdata([(x * 40, y * 80, 200) for y in range(3) for x in range(5)])
+    buf = io.BytesIO()
+    img.save(buf, format="TIFF", description="binal fixture")
+    data = buf.getvalue()
+    back = Image.open(io.BytesIO(data))
+    tags = {str(tag): len(v) if isinstance(v, tuple) else 1 for tag, v in back.tag_v2.items()}
+    save("image.tiff", data, {"width": back.width, "height": back.height, "tag_counts": tags, "description": back.tag_v2[270]})
+
+
+# -- MP4 -----------------------------------------------------------------
+
+
+def mp4_video() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "clip.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=32x32:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-c:v", "mpeg4", "-c:a", "aac", "-shortest", "-fflags", "+bitexact",
+                "-map_metadata", "-1", str(out),
+            ],
+            check=True,
+        )
+        probe = json.loads(
+            subprocess.run(
+                ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(out)],
+                check=True, capture_output=True, text=True,
+            ).stdout
+        )
+        streams = [
+            {"codec_type": s["codec_type"], "time_base": s["time_base"], "duration_ts": s["duration_ts"], "nb_frames": int(s["nb_frames"])}
+            for s in probe["streams"]
+        ]
+        save("clip.mp4", out.read_bytes(), {"streams": streams, "duration": float(probe["format"]["duration"])})
+
+
+# -- PCAPNG --------------------------------------------------------------
+
+
+def pcapng_capture() -> None:
+    import dpkt
+
+    buf = io.BytesIO()
+    writer = dpkt.pcapng.Writer(buf, snaplen=96, linktype=dpkt.pcap.DLT_EN10MB)
+    packets = [bytes(range(i, i + 20 + i * 3)) for i in range(5)]
+    for i, packet in enumerate(packets):
+        writer.writepkt(packet, ts=1_700_000_000 + i * 0.25)
+    data = buf.getvalue()
+    reader = dpkt.pcapng.Reader(io.BytesIO(data))
+    expected = {
+        "linktype": reader.datalink(),
+        "snaplen": reader.snaplen,
+        "packets": [{"ts": ts, "data": pkt.hex()} for ts, pkt in reader],
+    }
+    save("capture.pcapng", data, expected)
+
+
+if __name__ == "__main__":
+    elf64()
+    elf32be()
+    zip_archive()
+    sqlite_db()
+    tiff_image()
+    mp4_video()
+    pcapng_capture()

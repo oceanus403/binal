@@ -1,0 +1,32 @@
+{
+  "class": "ELF32",
+  "data": "big endian",
+  "entry": 268435540,
+  "machine": "PowerPC",
+  "phnum": 1,
+  "sections": [
+    {
+      "name": "",
+      "offset": 0,
+      "size": 0
+    },
+    {
+      "name": ".text",
+      "offset": 84,
+      "size": 8
+    },
+    {
+      "name": ".shstrtab",
+      "offset": 92,
+      "size": 17
+    }
+  ],
+  "segments": [
+    {
+      "filesz": 112,
+      "offset": 0
+    }
+  ],
+  "shnum": 3,
+  "shstrndx": 2
+}

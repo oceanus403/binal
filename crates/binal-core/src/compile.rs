@@ -76,6 +76,8 @@ pub(crate) struct StructPlan {
 #[derive(Debug)]
 pub(crate) enum MemberPlan {
     Field(usize),
+    /// A `let` binding stored in a hidden slot.
+    Let(usize, CExpr),
     ByteOrder(CExpr),
     BitOrder(BitOrder),
 }
@@ -258,8 +260,8 @@ struct Compiler<'a> {
 #[derive(Clone)]
 struct Scope<'s> {
     params: &'s [Param],
-    /// The struct's fields with their kinds, when inside a struct.
-    fields: &'s [(String, Kind)],
+    /// The struct's slots (fields and `let` bindings) with their kinds.
+    fields: &'s [Slot],
     /// How many leading `fields` are visible (declared before the
     /// current one), or all of them.
     visible: usize,
@@ -268,6 +270,13 @@ struct Scope<'s> {
 }
 
 type Result<T> = std::result::Result<T, SchemaError>;
+
+/// A named slot of a struct: a field, or a `let` binding.
+struct Slot {
+    name: String,
+    kind: Kind,
+    is_let: bool,
+}
 
 impl Compiler<'_> {
     fn type_def(&mut self, def: &TypeDef) -> Result<Body> {
@@ -328,17 +337,44 @@ impl Compiler<'_> {
     }
 
     fn struct_plan(&mut self, params: &[Param], s: &Struct) -> Result<StructPlan> {
-        // Kinds of every field, for expressions that read later fields.
-        let mut kinds: Vec<(String, Kind)> = Vec::new();
-        for f in s.fields() {
-            if f.name != "_" && kinds.iter().any(|(n, _)| *n == f.name) {
-                return Err(SchemaError::at(f.span, format!("field `{}` is declared twice", f.name)));
+        // Kinds of every slot, for expressions that read later fields.
+        let mut kinds: Vec<Slot> = Vec::new();
+        for m in &s.members {
+            let (name, span) = match m {
+                Member::Field(f) => (&f.name, f.span),
+                Member::Let { name, .. } => (name, Span::default()),
+                _ => continue,
+            };
+            if name != "_" && kinds.iter().any(|k| k.name == *name) {
+                return Err(SchemaError::at(span, format!("`{name}` is declared twice")).or_span(span));
             }
-            if params.iter().any(|p| p.name == f.name) {
-                return Err(SchemaError::at(f.span, format!("field `{}` has the same name as a parameter", f.name)));
+            if params.iter().any(|p| p.name == *name) {
+                return Err(SchemaError::at(span, format!("`{name}` has the same name as a parameter")));
             }
-            let kind = self.type_kind(&f.ty, &mut Vec::new()).map_err(|e| e.or_span(f.span))?;
-            kinds.push((f.name.clone(), kind));
+            let slot = match m {
+                Member::Field(f) => Slot {
+                    name: f.name.clone(),
+                    kind: self.type_kind(&f.ty, &mut Vec::new()).map_err(|e| e.or_span(f.span))?,
+                    is_let: false,
+                },
+                Member::Let { name, value } => {
+                    let scope = Scope {
+                        params,
+                        fields: &kinds,
+                        visible: kinds.len(),
+                        it: None,
+                        index: false,
+                    };
+                    let kind = self.expr_kind(value, &scope).map_err(|e| e.prefixed(&format!("let `{name}`: ")))?;
+                    Slot {
+                        name: name.clone(),
+                        kind,
+                        is_let: true,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            kinds.push(slot);
         }
         let mut members = Vec::new();
         let mut fields = Vec::new();
@@ -354,12 +390,27 @@ impl Compiler<'_> {
             match m {
                 Member::ByteOrder(e) => members.push(MemberPlan::ByteOrder(self.expr_of(e, &before, &Kind::Order, "byte_order")?)),
                 Member::BitOrder(o) => members.push(MemberPlan::BitOrder(*o)),
+                Member::Let { name, value } => {
+                    let expr = self.expr(value, &before).map_err(|e| e.prefixed(&format!("let `{name}`: ")))?;
+                    members.push(MemberPlan::Let(fields.len(), expr));
+                    // The slot is hidden: never decoded, never in the output.
+                    fields.push(FieldPlan {
+                        name: name.as_str().into(),
+                        anonymous: true,
+                        node: Node::Bytes,
+                        condition: None,
+                        position: None,
+                        align: None,
+                        value: None,
+                        checks: Vec::new(),
+                    });
+                }
                 Member::Field(f) => {
                     let all = Scope {
                         visible: kinds.len(),
                         ..before.clone()
                     };
-                    let plan = self.field(f, &before, &all, &kinds[fields.len()].1).map_err(|e| e.or_span(f.span).prefixed(&format!("field `{}`: ", f.name)))?;
+                    let plan = self.field(f, &before, &all, &kinds[fields.len()].kind).map_err(|e| e.or_span(f.span).prefixed(&format!("field `{}`: ", f.name)))?;
                     has_deferred |= plan.value.is_some() || !plan.checks.is_empty();
                     members.push(MemberPlan::Field(fields.len()));
                     fields.push(plan);
@@ -637,9 +688,9 @@ impl Compiler<'_> {
         if let Some(i) = scope.params.iter().position(|p| p.name == name) {
             return Ok((CExpr::Param(i), param_kind(scope.params[i].kind)));
         }
-        let slot = scope.fields.iter().position(|(n, _)| n == name);
+        let slot = scope.fields.iter().position(|k| k.name == name);
         match slot {
-            Some(i) if i < scope.visible => Ok((CExpr::Field(i), scope.fields[i].1.clone())),
+            Some(i) if i < scope.visible => Ok((CExpr::Field(i), scope.fields[i].kind.clone())),
             Some(_) => Err(SchemaError::new(format!(
                 "field `{name}` is declared later; only earlier fields are known while this field is read"
             ))),
@@ -651,6 +702,9 @@ impl Compiler<'_> {
     fn field_slot(&self, e: &Expr, scope: &Scope, func: &str) -> Result<usize> {
         match e {
             Expr::Name(n) => match self.resolve(n, scope)? {
+                (CExpr::Field(slot), _) if scope.fields[slot].is_let => {
+                    Err(SchemaError::new(format!("`{n}` is a `let` binding, which has no bytes; `{func}` takes fields")))
+                }
                 (CExpr::Field(slot), _) => Ok(slot),
                 _ => Err(SchemaError::new(format!("`{func}` takes field names of this struct"))),
             },
@@ -1011,7 +1065,7 @@ impl Program {
                     for m in &plan.members {
                         match m {
                             MemberPlan::BitOrder(_) => return None,
-                            MemberPlan::ByteOrder(_) => {}
+                            MemberPlan::ByteOrder(_) | MemberPlan::Let(..) => {}
                             MemberPlan::Field(slot) => {
                                 let f = &plan.fields[*slot];
                                 if f.condition.is_some() || f.align.is_some() {
@@ -1050,6 +1104,9 @@ impl Program {
             (Node::Bytes, Value::Bytes(b)) => Some(b.len() as u64 * 8),
             (Node::Str(enc), Value::Str(s)) => crate::scalar::encode_text(s, *enc).ok().map(|b| b.len() as u64 * 8),
             (Node::Framed { inner, frame }, _) => match frame {
+                // The value must fill a sized region exactly, so the
+                // region is as large as the value.
+                CFrame::Size(_) => Some(self.value_bits(inner, value)?.div_ceil(8) * 8),
                 CFrame::Prefix(p) => Some(self.fixed_bits(p)? + self.value_bits(inner, value)?.div_ceil(8) * 8),
                 CFrame::Terminated { terminator, .. } => Some(self.value_bits(inner, value)?.div_ceil(8) * 8 + terminator.len() as u64 * 8),
                 _ => self.fixed_bits(node),

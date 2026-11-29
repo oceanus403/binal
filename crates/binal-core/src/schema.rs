@@ -99,6 +99,9 @@ pub enum Member {
     /// Bit order of the bit fields that follow. A change aligns the
     /// position to the next byte boundary.
     BitOrder(BitOrder),
+    /// A named value computed from earlier fields: zero bytes, not part
+    /// of the decoded value, and readable by later expressions.
+    Let { name: String, value: Expr },
 }
 
 /// A named, typed value in a struct.

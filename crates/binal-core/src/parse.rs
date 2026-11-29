@@ -360,7 +360,12 @@ impl Parser {
             };
             self.expect_punct("{")?;
             let variants = self.list("}", |p| {
-                let name = p.name("a variant name")?;
+                // Variants are always qualified (`Kind.little`), so even
+                // reserved words are unambiguous here.
+                let name = match p.bump() {
+                    Tok::Ident(s) => s,
+                    _ => return Err(SchemaError::at(p.tokens[p.pos - 1].span, "expected a variant name")),
+                };
                 p.expect_punct("=")?;
                 let negative = p.eat_punct("-");
                 match p.bump() {
@@ -431,6 +436,12 @@ impl Parser {
                 Tok::Ident(w) if w == "lsb" => Ok(Member::BitOrder(BitOrder::Lsb)),
                 _ => Err(SchemaError::at(self.tokens[self.pos - 1].span, "bit_order is `msb` or `lsb`")),
             };
+        }
+        if self.at_word("let") && !self.next_is_colon() {
+            self.pos += 1;
+            let name = self.name("a binding name")?;
+            self.expect_punct("=")?;
+            return Ok(Member::Let { name, value: self.expr()? });
         }
         let start = self.span().start;
         let name = self.name("a field name")?;
