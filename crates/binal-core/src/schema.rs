@@ -1,0 +1,538 @@
+//! The portable schema model.
+//!
+//! A [`Schema`] is the language-independent definition of a binary
+//! format: named types built from a small set of orthogonal parts.
+//! Every front end produces one -- the `.binal` text syntax
+//! ([`crate::parse`]), the JSON form (`serde`), and language bindings --
+//! and the compiler ([`crate::compile`]) turns it into the program the
+//! runtime executes. Nothing here is executable; it is plain data that
+//! serializes losslessly.
+//!
+//! The parts, and the one job each has:
+//!
+//! * [`Type`] says what a value is and how it is laid out: scalars,
+//!   `bytes`/`str`, arrays, structs (through [`TypeDef`]), `match`
+//!   unions, and [`Frame`]s, which bound any type to a byte region.
+//! * [`Field`] places a typed value in a struct: optionally present
+//!   (`if`), positioned (`at`), aligned (`align`), computed (`=`), and
+//!   checked (`where`).
+//! * [`Expr`] is the one expression language used for sizes, counts,
+//!   conditions, positions, computed values, and checks.
+
+use serde::{Deserialize, Serialize};
+
+/// A complete format definition: a list of named types.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Schema {
+    pub types: Vec<TypeDef>,
+}
+
+impl Schema {
+    /// The type named `name`, if the schema defines one.
+    pub fn get(&self, name: &str) -> Option<&TypeDef> {
+        self.types.iter().find(|t| t.name == name)
+    }
+}
+
+/// A named type, optionally taking parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TypeDef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<Param>,
+    pub body: TypeBody,
+    /// Source position, for diagnostics only.
+    #[serde(skip)]
+    pub span: Span,
+}
+
+/// What a named type is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeBody {
+    Struct(Struct),
+    Enum(Enum),
+    /// Another name for a type expression (`type Word(wide: bool) = ...`).
+    Alias(Type),
+}
+
+/// A type parameter: a value supplied by the type's user.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Param {
+    pub name: String,
+    pub kind: ValueKind,
+}
+
+/// The kinds of value a parameter can hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueKind {
+    Int,
+    Bool,
+    Bytes,
+    Str,
+}
+
+/// A sequence of members decoded in order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Struct {
+    pub members: Vec<Member>,
+}
+
+impl Struct {
+    pub fn fields(&self) -> impl Iterator<Item = &Field> {
+        self.members.iter().filter_map(|m| match m {
+            Member::Field(f) => Some(f),
+            _ => None,
+        })
+    }
+}
+
+/// One entry of a struct body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Member {
+    Field(Field),
+    /// Byte order of the fields that follow, and of the types they
+    /// contain, until changed. The expression may read earlier fields.
+    ByteOrder(Expr),
+    /// Bit order of the bit fields that follow. A change aligns the
+    /// position to the next byte boundary.
+    BitOrder(BitOrder),
+}
+
+/// A named, typed value in a struct.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Field {
+    /// `_` names an anonymous field: it is not part of the decoded
+    /// value and must be computed (`value`) for encoding.
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: Type,
+    /// Present only when this evaluates to true; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Expr>,
+    /// Absolute position in the address space. A positioned field does
+    /// not move the sequential cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Expr>,
+    /// Zero bytes inserted before the field to reach a multiple of this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<Expr>,
+    /// The field's value is computed: written on encode, verified on decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Expr>,
+    /// Boolean conditions the value must satisfy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Expr>,
+    #[serde(skip)]
+    pub span: Span,
+}
+
+impl Field {
+    pub fn new(name: impl Into<String>, ty: Type) -> Self {
+        Field {
+            name: name.into(),
+            ty,
+            condition: None,
+            position: None,
+            align: None,
+            value: None,
+            checks: Vec::new(),
+            span: Span::default(),
+        }
+    }
+
+    pub fn is_anonymous(&self) -> bool {
+        self.name == "_"
+    }
+}
+
+/// An integer-backed enumeration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Enum {
+    pub repr: IntType,
+    /// An open enum accepts values that name no variant; a closed one
+    /// rejects them.
+    #[serde(default)]
+    pub open: bool,
+    pub variants: Vec<Variant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Variant {
+    pub name: String,
+    pub value: i128,
+}
+
+/// A fixed-width integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntType {
+    /// Width in bits, 1 to 128. A width that is not a whole number of
+    /// bytes is a bit field.
+    pub bits: u32,
+    pub signed: bool,
+    /// Overrides the byte order in effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_order: Option<ByteOrder>,
+}
+
+/// How a value is laid out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Type {
+    Int(IntType),
+    /// A bit field whose width is computed.
+    Bits { width: Expr, signed: bool },
+    Float {
+        format: FloatFormat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_order: Option<ByteOrder>,
+    },
+    /// One byte, 0 or 1.
+    Bool,
+    /// One bit, as a boolean.
+    Flag,
+    VarInt(VarIntKind),
+    /// Raw bytes: the rest of the enclosing region unless framed.
+    Bytes,
+    /// Text: the rest of the enclosing region unless framed.
+    Str(Encoding),
+    Array {
+        element: Box<Type>,
+        count: Count,
+    },
+    /// A reference to a named type, with arguments for its parameters.
+    Named {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<Expr>,
+    },
+    /// The type is selected by a value.
+    Match { selector: Expr, arms: Vec<Arm> },
+    /// The inner type is decoded within a byte region.
+    Framed { inner: Box<Type>, frame: Frame },
+}
+
+impl Type {
+    pub fn named(name: impl Into<String>) -> Type {
+        Type::Named {
+            name: name.into(),
+            args: Vec::new(),
+        }
+    }
+
+    pub fn uint(bits: u32) -> Type {
+        Type::Int(IntType {
+            bits,
+            signed: false,
+            byte_order: None,
+        })
+    }
+
+    pub fn framed(self, frame: Frame) -> Type {
+        Type::Framed {
+            inner: Box::new(self),
+            frame,
+        }
+    }
+}
+
+/// One `pattern => type` arm of a [`Type::Match`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Arm {
+    /// `None` is the default arm (`_`).
+    pub pattern: Option<Expr>,
+    #[serde(rename = "type")]
+    pub ty: Type,
+}
+
+/// How a byte region is delimited.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Frame {
+    /// Exactly this many bytes; the inner value must fill them.
+    Size(Expr),
+    /// A length prefix of this integer type, then that many bytes.
+    Prefix(Box<Type>),
+    /// The bytes before the first occurrence of the terminator, which
+    /// is consumed. For text, the terminator is matched at code-unit
+    /// boundaries.
+    Terminated(Vec<u8>),
+    /// Exactly `size` bytes; trailing `pad` bytes are stripped on
+    /// decode and added on encode. Only for `bytes` and `str`.
+    Padded { size: Expr, pad: u8 },
+}
+
+/// How many elements an array holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Count {
+    /// Exactly this many.
+    Exact(Expr),
+    /// A count prefix of this integer type, then the elements.
+    Prefix(Box<Type>),
+    /// Elements until the enclosing region ends.
+    Rest,
+    /// Elements up to and including the first one for which this is
+    /// true; the expression reads the element as `it`.
+    Until(Expr),
+    /// Elements until one equal to this value, which is consumed but
+    /// is not part of the array (and is appended on encode).
+    Terminated(Expr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByteOrder {
+    Little,
+    Big,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitOrder {
+    /// Most significant bit first.
+    Msb,
+    /// Least significant bit first.
+    Lsb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatFormat {
+    Binary16,
+    Bfloat16,
+    Binary32,
+    Binary64,
+}
+
+impl FloatFormat {
+    pub fn bits(self) -> u32 {
+        match self {
+            FloatFormat::Binary16 | FloatFormat::Bfloat16 => 16,
+            FloatFormat::Binary32 => 32,
+            FloatFormat::Binary64 => 64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VarIntKind {
+    /// Unsigned LEB128: 7-bit groups, least significant first.
+    Uleb128,
+    /// Signed LEB128 (two's complement).
+    Sleb128,
+    /// 7-bit groups, most significant first (MIDI, ASN.1 tags).
+    Vlq,
+    /// Zigzag-mapped signed value in unsigned LEB128 (Protocol Buffers
+    /// `sint`), bounded to this many bits when set.
+    Zigzag { bits: Option<u32> },
+    /// SQLite's varint: big-endian 7-bit groups, at most 9 bytes, the
+    /// ninth contributing all 8 bits.
+    Sqlite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    Utf8,
+    Ascii,
+    Latin1,
+    Utf16le,
+    Utf16be,
+    Utf32le,
+    Utf32be,
+}
+
+impl Encoding {
+    /// Size in bytes of one code unit.
+    pub fn unit(self) -> usize {
+        match self {
+            Encoding::Utf8 | Encoding::Ascii | Encoding::Latin1 => 1,
+            Encoding::Utf16le | Encoding::Utf16be => 2,
+            Encoding::Utf32le | Encoding::Utf32be => 4,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "utf8",
+            Encoding::Ascii => "ascii",
+            Encoding::Latin1 => "latin1",
+            Encoding::Utf16le => "utf16le",
+            Encoding::Utf16be => "utf16be",
+            Encoding::Utf32le => "utf32le",
+            Encoding::Utf32be => "utf32be",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Encoding> {
+        Some(match name {
+            "utf8" => Encoding::Utf8,
+            "ascii" => Encoding::Ascii,
+            "latin1" => Encoding::Latin1,
+            "utf16le" => Encoding::Utf16le,
+            "utf16be" => Encoding::Utf16be,
+            "utf32le" => Encoding::Utf32le,
+            "utf32be" => Encoding::Utf32be,
+            _ => return None,
+        })
+    }
+}
+
+/// An expression: pure, typed, and evaluated against the fields
+/// decoded (or supplied) so far, the type's parameters, and builtins.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Expr {
+    Int(i128),
+    Bool(bool),
+    Bytes(Vec<u8>),
+    Str(String),
+    ByteOrder(ByteOrder),
+    /// A field, parameter, or (inside `until`) the element `it`.
+    Name(String),
+    /// `Enum.variant`.
+    Variant { ty: String, variant: String },
+    Member(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Unary(UnaryOp, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    /// `condition ? then : otherwise`
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    Call(Builtin, Vec<Expr>),
+}
+
+impl Expr {
+    pub fn name(name: impl Into<String>) -> Expr {
+        Expr::Name(name.into())
+    }
+
+    pub fn binary(op: BinaryOp, a: Expr, b: Expr) -> Expr {
+        Expr::Binary(op, Box::new(a), Box::new(b))
+    }
+
+    pub fn call(builtin: Builtin, args: Vec<Expr>) -> Expr {
+        Expr::Call(builtin, args)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+/// The builtin functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Builtin {
+    /// Element count of an array, or byte count of `bytes`.
+    Len,
+    /// Encoded size in bytes of a field.
+    Sizeof,
+    /// Absolute position of a field in the address space.
+    Offsetof,
+    /// The encoded bytes of one or more fields, concatenated.
+    Bytesof,
+    /// Absolute position where the current struct starts.
+    Start,
+    /// Index of the current element, inside an array element's arguments.
+    Index,
+    /// Total size of the address space being decoded.
+    InputSize,
+    /// Position of the last occurrence of a byte string in the
+    /// address space. Decode only.
+    Rfind,
+    /// `count` zero bytes.
+    Zeros,
+    /// zlib/DEFLATE decompression of raw DEFLATE data.
+    Inflate,
+    Crc8,
+    Crc16,
+    Crc16Modbus,
+    Crc32,
+    Crc32c,
+    Crc64,
+    Adler32,
+    Min,
+    Max,
+}
+
+impl Builtin {
+    pub const ALL: &'static [(&'static str, Builtin)] = &[
+        ("len", Builtin::Len),
+        ("sizeof", Builtin::Sizeof),
+        ("offsetof", Builtin::Offsetof),
+        ("bytesof", Builtin::Bytesof),
+        ("start", Builtin::Start),
+        ("index", Builtin::Index),
+        ("input_size", Builtin::InputSize),
+        ("rfind", Builtin::Rfind),
+        ("zeros", Builtin::Zeros),
+        ("inflate", Builtin::Inflate),
+        ("crc8", Builtin::Crc8),
+        ("crc16", Builtin::Crc16),
+        ("crc16_modbus", Builtin::Crc16Modbus),
+        ("crc32", Builtin::Crc32),
+        ("crc32c", Builtin::Crc32c),
+        ("crc64", Builtin::Crc64),
+        ("adler32", Builtin::Adler32),
+        ("min", Builtin::Min),
+        ("max", Builtin::Max),
+    ];
+
+    pub fn from_name(name: &str) -> Option<Builtin> {
+        Self::ALL.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(_, b)| *b == self).map(|(n, _)| *n).unwrap()
+    }
+}
+
+/// A byte range in schema source text.
+///
+/// A span is where a definition came from, not part of it: spans never
+/// make two schemas unequal, so a parsed schema equals the same schema
+/// built in code or read from JSON.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl PartialEq for Span {
+    fn eq(&self, _: &Span) -> bool {
+        true
+    }
+}
+
+impl Eq for Span {}

@@ -1,0 +1,289 @@
+//! Decoded values, and the values given to the encoder.
+
+use std::fmt;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use num_bigint::BigInt;
+
+/// A value of any schema type.
+///
+/// Integers are `Int` whenever they fit an `i128` and `BigInt`
+/// otherwise (an unsigned 128-bit value above `i128::MAX`, or a wide
+/// varint); the two never overlap, so equal integers compare equal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Int(i128),
+    BigInt(Arc<BigInt>),
+    Float(f64),
+    Bool(bool),
+    /// Bytes share the input buffer when decoded: no copy is made.
+    Bytes(Bytes),
+    Str(String),
+    Array(Vec<Value>),
+    Struct(StructValue),
+    Enum(EnumValue),
+    /// The value of a conditional field that is absent.
+    None,
+}
+
+impl Value {
+    /// An integer, normalized to `Int` when it fits.
+    pub fn from_bigint(v: BigInt) -> Value {
+        match i128::try_from(&v) {
+            Ok(small) => Value::Int(small),
+            Err(_) => Value::BigInt(Arc::new(v)),
+        }
+    }
+
+    pub fn bytes(data: impl Into<Bytes>) -> Value {
+        Value::Bytes(data.into())
+    }
+
+    /// The integer value of an `Int`, or of an `Enum`'s raw value.
+    pub fn as_int(&self) -> Option<i128> {
+        match self {
+            Value::Int(v) => Some(*v),
+            Value::Enum(e) => Some(e.value),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn as_struct(&self) -> Option<&StructValue> {
+        match self {
+            Value::Struct(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The field `name` of a struct value.
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.as_struct().and_then(|s| s.get(name))
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Value::None)
+    }
+
+    /// A short description of the value's kind, for error messages.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Value::Int(_) | Value::BigInt(_) => "an integer",
+            Value::Float(_) => "a float",
+            Value::Bool(_) => "a boolean",
+            Value::Bytes(_) => "bytes",
+            Value::Str(_) => "a string",
+            Value::Array(_) => "an array",
+            Value::Struct(_) => "a struct",
+            Value::Enum(_) => "an enum value",
+            Value::None => "an absent value",
+        }
+    }
+}
+
+impl From<i128> for Value {
+    fn from(v: i128) -> Value {
+        Value::Int(v)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Value {
+        Value::Int(v.into())
+    }
+}
+
+impl From<u64> for Value {
+    fn from(v: u64) -> Value {
+        Value::Int(v.into())
+    }
+}
+
+impl From<i32> for Value {
+    fn from(v: i32) -> Value {
+        Value::Int(v.into())
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Value {
+        Value::Bool(v)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Value {
+        Value::Float(v)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Value {
+        Value::Str(v.to_string())
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Value {
+        Value::Str(v)
+    }
+}
+
+impl From<Vec<Value>> for Value {
+    fn from(v: Vec<Value>) -> Value {
+        Value::Array(v)
+    }
+}
+
+impl From<StructValue> for Value {
+    fn from(v: StructValue) -> Value {
+        Value::Struct(v)
+    }
+}
+
+/// The fields of a struct, in declaration order.
+///
+/// Anonymous (`_`) fields are not included. Field names are shared
+/// with the compiled program, so decoding a struct allocates no names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StructValue {
+    fields: Vec<(Arc<str>, Value)>,
+}
+
+impl StructValue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        StructValue {
+            fields: Vec::with_capacity(n),
+        }
+    }
+
+    /// Add a field, builder style.
+    pub fn with(mut self, name: &str, value: impl Into<Value>) -> Self {
+        self.insert(name, value);
+        self
+    }
+
+    /// Set a field, replacing any value it had.
+    pub fn insert(&mut self, name: &str, value: impl Into<Value>) {
+        let value = value.into();
+        match self.fields.iter_mut().find(|(n, _)| &**n == name) {
+            Some(slot) => slot.1 = value,
+            None => self.fields.push((name.into(), value)),
+        }
+    }
+
+    pub(crate) fn push(&mut self, name: Arc<str>, value: Value) {
+        self.fields.push((name, value));
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.fields.iter().find(|(n, _)| &**n == name).map(|(_, v)| v)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.fields.iter().map(|(n, v)| (&**n, v))
+    }
+
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+}
+
+/// A value of an enum type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnumValue {
+    pub value: i128,
+    /// The variant name, or `None` for a value of an open enum that
+    /// names no variant.
+    pub variant: Option<Arc<str>>,
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Int(v) => write!(f, "{v}"),
+            Value::BigInt(v) => write!(f, "{v}"),
+            Value::Float(v) => write!(f, "{v:?}"),
+            Value::Bool(v) => write!(f, "{v}"),
+            Value::Bytes(b) => {
+                f.write_str("b\"")?;
+                for &byte in b.iter().take(32) {
+                    if byte.is_ascii_graphic() && byte != b'"' && byte != b'\\' {
+                        write!(f, "{}", byte as char)?;
+                    } else {
+                        write!(f, "\\x{byte:02x}")?;
+                    }
+                }
+                if b.len() > 32 {
+                    write!(f, "...({} bytes)", b.len())?;
+                }
+                f.write_str("\"")
+            }
+            Value::Str(s) => write!(f, "{s:?}"),
+            Value::Array(items) => {
+                f.write_str("[")?;
+                for (i, item) in items.iter().take(8).enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                if items.len() > 8 {
+                    write!(f, ", ...({} items)", items.len())?;
+                }
+                f.write_str("]")
+            }
+            Value::Struct(s) => {
+                f.write_str("{")?;
+                for (i, (name, value)) in s.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{name}: {value}")?;
+                }
+                f.write_str("}")
+            }
+            Value::Enum(e) => match &e.variant {
+                Some(name) => write!(f, "{name}"),
+                None => write!(f, "{}", e.value),
+            },
+            Value::None => f.write_str("none"),
+        }
+    }
+}

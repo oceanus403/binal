@@ -44,3 +44,6 @@ docs/.astro/
 
 # CodeGraph local index (never commit)
 .codegraph/
+
+# Rust
+target/
