@@ -5,10 +5,11 @@ name: Release
 # published by this workflow.
 #
 # Nothing reaches PyPI or GitHub Releases until the `verify` job has run
-# the full quality gate (lint, type check, tests), built the
-# distributions, verified their metadata and contents, and installed the
-# built wheel in an isolated environment. The `publish` job ships exactly
-# the artifacts the `verify` job produced and checked.
+# the full quality gate (lint, type check, tests), the `wheels` jobs have
+# built an abi3 wheel for each platform and smoke-tested it in an
+# isolated environment, and the `check` job has verified the metadata and
+# contents of every distribution. The `publish` job ships exactly the
+# artifacts the `check` job verified.
 on:
   push:
     tags:
@@ -22,6 +23,8 @@ jobs:
   verify:
     name: Verify release artifacts
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -30,6 +33,7 @@ jobs:
       - name: Sync dependencies
         run: uv sync --locked
       - name: Check tag matches package version
+        id: version
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           PACKAGE_VERSION="$(uv run python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
@@ -44,6 +48,7 @@ jobs:
             *) echo "Only 0.x.y releases are allowed, got $TAG_VERSION" >&2; exit 1 ;;
           esac
           echo "TAG_VERSION=$TAG_VERSION" >> "$GITHUB_ENV"
+          echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
       - name: Lint, type check, and test
         run: |
           uv run ruff format --check
@@ -53,17 +58,82 @@ jobs:
           uv run pyrefly check src/binal
           uv run ty check src/binal
           uv run pytest --cov=binal
-      - name: Build distributions
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+      - name: Build the source distribution
         run: |
           rm -rf dist
-          uv build
-      - name: Verify distributions
-        run: uv run python scripts/verify_dist.py "$TAG_VERSION"
-      - name: Install wheel in an isolated environment and smoke test
+          uv build --sdist
+      - name: Upload the source distribution
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: dist/binal-*.tar.gz
+          if-no-files-found: error
+
+  wheels:
+    name: Wheel (${{ matrix.name }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64, smoke: true }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64, smoke: true }
+          - { name: macos-arm64, os: macos-latest, target: aarch64, smoke: true }
+          # Cross-compiled on an arm64 runner, so not run there.
+          - { name: macos-x86_64, os: macos-latest, target: x86_64, smoke: false }
+          - { name: windows-x86_64, os: windows-latest, target: x64, smoke: true }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --locked --out dist
+      - uses: astral-sh/setup-uv@v7
+        if: matrix.smoke
+        with:
+          python-version: "3.13"
+      - name: Install the wheel in an isolated environment and smoke test
+        if: matrix.smoke
+        shell: bash
         run: |
-          uv venv /tmp/wheel-venv --python 3.13
-          uv pip install --python /tmp/wheel-venv/bin/python "dist/binal-$TAG_VERSION-py3-none-any.whl"
-          /tmp/wheel-venv/bin/python scripts/smoke_test_wheel.py "$TAG_VERSION"
+          uv venv "$RUNNER_TEMP/wheel-venv" --python 3.13
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY="$RUNNER_TEMP/wheel-venv/Scripts/python.exe"
+          else
+            PY="$RUNNER_TEMP/wheel-venv/bin/python"
+          fi
+          uv pip install --python "$PY" dist/binal-*.whl
+          "$PY" scripts/smoke_test_wheel.py "${{ needs.verify.outputs.version }}"
+      - name: Upload the wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-wheel-${{ matrix.name }}
+          path: dist/binal-*.whl
+          if-no-files-found: error
+
+  check:
+    name: Verify distributions
+    needs: [verify, wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+      - name: Collect distributions
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Verify distributions
+        run: uv run --no-project python scripts/verify_dist.py "${{ needs.verify.outputs.version }}"
       - name: Upload verified distributions
         uses: actions/upload-artifact@v7
         with:
@@ -76,7 +146,7 @@ jobs:
   publish:
     name: Publish to PyPI and create release
     runs-on: ubuntu-latest
-    needs: verify
+    needs: [verify, check]
     environment: pypi
     steps:
       - uses: actions/checkout@v7
@@ -88,7 +158,8 @@ jobs:
       - name: Check downloaded distributions
         run: |
           ls -la dist
-          test "$(find dist -maxdepth 1 -type f | wc -l)" = "2"
+          # One source distribution and one wheel per platform.
+          test "$(find dist -maxdepth 1 -type f | wc -l)" = "6"
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
       - name: Create GitHub Release
