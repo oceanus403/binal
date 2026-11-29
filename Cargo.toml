@@ -13,5 +13,14 @@ rust-version = "1.85"
 [workspace.dependencies]
 binal-core = { path = "crates/binal-core" }
 
+# Shipped builds: optimized across crates, without debug info.
 [profile.release]
-debug = 1
+lto = "thin"
+strip = "debuginfo"
+
+# For profilers: release code with symbols and line tables
+# (`cargo build --profile profiling`).
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
