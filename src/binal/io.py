@@ -193,7 +193,8 @@ class BinaryReader(Reader):
         if self._file is None or self._file_size is None:
             return super().window(start, n)
         n = max(0, min(n, self._file_size - start))
-        return os.pread(self._file.fileno(), n, start), start + n < self._file_size
+        data = _pread_all(self._file.fileno(), n, start)
+        return data, start + n < self._file_size
 
     def _check_open(self, path: str = "") -> None:
         if self._closed:

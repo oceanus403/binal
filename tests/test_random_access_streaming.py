@@ -566,6 +566,14 @@ def test_read_at_exact_size(tmp_path) -> None:
             assert got == record
 
 
+def test_read_model_from_a_file_reads_records_in_order(tmp_path) -> None:
+    records = [Packet(version=i, payload=b"data-%d" % i) for i in range(3)]
+    path = _make_file(tmp_path, records)
+    with BinaryReader.open(path) as reader:
+        assert [reader.read_model(Packet) for _ in records] == records
+        assert reader.at_eof()
+
+
 def test_read_at_size_none(tmp_path) -> None:
     records = [Packet(version=i, payload=b"data-%d" % i) for i in range(3)]
     path = _make_file(tmp_path, records)
