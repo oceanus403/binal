@@ -17,6 +17,9 @@ use crate::scalar;
 use crate::schema::{ByteOrder, VarIntKind};
 use crate::value::{StructValue, Value};
 
+pub(crate) const STACK_RED_ZONE: usize = 128 * 1024;
+pub(crate) const STACK_GROWTH: usize = 4 * 1024 * 1024;
+
 pub(crate) struct Decoder<'p> {
     prog: &'p Program,
     input: Bytes,
@@ -182,14 +185,16 @@ impl<'p> Decoder<'p> {
         }
         self.depth += 1;
         let prog = self.prog;
-        let result = match &prog.types[id].body {
+        // Nesting is bounded by `max_nesting_depth`, not by the native
+        // stack: grow it when a deeply nested input needs more.
+        let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || match &prog.types[id].body {
             Body::Struct(plan) => self.decode_struct(plan, args, r, order),
             Body::Alias(node) => {
                 let frame = Frame::new(0, args, r.byte_pos());
                 self.decode_node(node, r, &frame, None, order)
             }
             Body::Enum(_) => unreachable!("enums are decoded as Node::Enum"),
-        };
+        });
         self.depth -= 1;
         result
     }
@@ -256,7 +261,7 @@ impl<'p> Decoder<'p> {
                 }
                 reader.align();
                 let pad = (n - reader.byte_pos() % n) % n;
-                let range = reader.take(pad, self.input.len() as u64)?;
+                let range = reader.take(pad)?;
                 if self.input[range.clone()].iter().any(|&b| b != 0) {
                     return Err(invalid("alignment padding is not zero").at(range.start as u64));
                 }
@@ -302,16 +307,15 @@ impl<'p> Decoder<'p> {
     }
 
     fn decode_node(&mut self, node: &Node, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
-        let input_len = self.input.len() as u64;
         let at = r.byte_pos();
         Ok(match node {
             Node::Int(t) => {
                 if t.bits % 8 == 0 {
                     let o = if t.bits == 8 { ByteOrder::Big } else { order.get(t.byte_order)? };
-                    let range = r.take(t.bits as u64 / 8, input_len)?;
+                    let range = r.take(t.bits as u64 / 8)?;
                     scalar::int_from_bytes(&self.input[range], o, t.signed)
                 } else {
-                    let raw = r.read_bits(&self.input, t.bits, input_len)?;
+                    let raw = r.read_bits(&self.input, t.bits)?;
                     scalar::int_from_raw(raw, t.bits, t.signed)
                 }
             }
@@ -320,23 +324,23 @@ impl<'p> Decoder<'p> {
                 if !(1..=128).contains(&w) {
                     return Err(invalid(format!("the bit width {w} is not between 1 and 128")));
                 }
-                let raw = r.read_bits(&self.input, w as u32, input_len)?;
+                let raw = r.read_bits(&self.input, w as u32)?;
                 scalar::int_from_raw(raw, w as u32, *signed)
             }
             Node::Float { format, byte_order } => {
                 let o = order.get(*byte_order)?;
-                let range = r.take(format.bits() as u64 / 8, input_len)?;
+                let range = r.take(format.bits() as u64 / 8)?;
                 Value::Float(scalar::float_from_bytes(&self.input[range], *format, o))
             }
             Node::Bool => {
-                let range = r.take(1, input_len)?;
+                let range = r.take(1)?;
                 match self.input[range.start] {
                     0 => Value::Bool(false),
                     1 => Value::Bool(true),
                     b => return Err(invalid(format!("a bool byte is 0 or 1, not {b}")).at(at)),
                 }
             }
-            Node::Flag => Value::Bool(r.read_bits(&self.input, 1, input_len)? == 1),
+            Node::Flag => Value::Bool(r.read_bits(&self.input, 1)? == 1),
             Node::VarInt(kind) => {
                 r.align();
                 let start = (r.pos / 8) as usize;
@@ -348,7 +352,11 @@ impl<'p> Decoder<'p> {
                     }
                     None => {
                         let needed = if *kind == VarIntKind::Sqlite { 9 } else { window.len() as u64 + 1 };
-                        return Err(r.clone_short(needed, input_len));
+                        return Err(if r.framed {
+                            invalid("a varint runs past the end of its region").at(at)
+                        } else {
+                            r.short(needed)
+                        });
                     }
                 }
             }
@@ -396,12 +404,11 @@ impl<'p> Decoder<'p> {
             })
             .at(r.byte_pos()));
         }
-        let range = r.take(n, self.input.len() as u64)?;
+        let range = r.take(n)?;
         Ok(self.input.slice(range))
     }
 
     fn decode_framed(&mut self, inner: &Node, f: &CFrame, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
-        let input_len = self.input.len() as u64;
         let (size, skip) = match f {
             CFrame::Size(e) => (self.eval_u64(e, frame, index, "the size")?, 0),
             CFrame::Padded { size, .. } => (self.eval_u64(size, frame, index, "the size")?, 0),
@@ -419,7 +426,7 @@ impl<'p> Decoder<'p> {
                 match found {
                     Some(i) => (i as u64, terminator.len() as u64),
                     None => {
-                        return Err(if r.end >= input_len {
+                        return Err(if !r.framed {
                             err(ErrorKind::UnexpectedEnd {
                                 needed: terminator.len() as u64,
                                 available: 0,
@@ -444,16 +451,13 @@ impl<'p> Decoder<'p> {
         let region_start = r.pos / 8;
         let available = r.end - region_start.min(r.end);
         if size > available {
-            return Err(if r.end >= input_len {
+            return Err(if !r.framed {
                 err(ErrorKind::UnexpectedEnd { needed: size, available }).at(region_start)
             } else {
                 invalid(format!("a {size}-byte region does not fit the {available} bytes left in the enclosing region")).at(region_start)
             });
         }
-        let mut sub = Reader {
-            end: region_start + size,
-            ..*r
-        };
+        let mut sub = r.frame(size);
         let value = match (f, inner) {
             (CFrame::Padded { pad, .. }, Node::Bytes | Node::Str(_)) => {
                 let raw = self.rest(&mut sub)?;
@@ -550,17 +554,6 @@ impl<'p> Decoder<'p> {
             i += 1;
         }
         Ok(Value::Array(items))
-    }
-}
-
-impl Reader {
-    fn clone_short(&self, needed: u64, input_len: u64) -> Error {
-        let available = self.remaining();
-        if self.end >= input_len {
-            Error::new(Phase::Decode, ErrorKind::UnexpectedEnd { needed, available }).at(self.byte_pos())
-        } else {
-            Error::new(Phase::Decode, ErrorKind::Invalid("a varint runs past the end of its region".into())).at(self.byte_pos())
-        }
     }
 }
 

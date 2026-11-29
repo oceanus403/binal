@@ -24,6 +24,10 @@ pub(crate) struct Reader {
     /// The first bit read since this was last reset: where the value
     /// being read actually starts, after any alignment it performed.
     pub first: Option<u64>,
+    /// Whether `end` is a frame's end rather than the end of the input.
+    /// Reading past a frame is malformed data; reading past the input
+    /// means more input may be needed.
+    pub framed: bool,
 }
 
 impl Reader {
@@ -33,6 +37,7 @@ impl Reader {
             end,
             bit_order: BitOrder::Msb,
             first: None,
+            framed: false,
         }
     }
 
@@ -43,6 +48,17 @@ impl Reader {
             end,
             bit_order,
             first: None,
+            framed: false,
+        }
+    }
+
+    /// A cursor over the frame `[self, self + size)`.
+    pub fn frame(&self, size_bytes: u64) -> Self {
+        Reader {
+            end: self.byte_pos() + size_bytes,
+            first: None,
+            framed: true,
+            ..*self
         }
     }
 
@@ -71,9 +87,9 @@ impl Reader {
         self.pos >= self.end * 8
     }
 
-    fn short(&self, needed: u64, input_len: u64) -> Error {
+    pub fn short(&self, needed: u64) -> Error {
         let available = self.remaining();
-        let kind = if self.end >= input_len {
+        let kind = if !self.framed {
             ErrorKind::UnexpectedEnd { needed, available }
         } else {
             ErrorKind::Invalid(format!(
@@ -84,11 +100,11 @@ impl Reader {
     }
 
     /// Take `n` whole bytes; returns their byte range.
-    pub fn take(&mut self, n: u64, input_len: u64) -> Result<std::ops::Range<usize>, Error> {
+    pub fn take(&mut self, n: u64) -> Result<std::ops::Range<usize>, Error> {
         self.align();
         let start = self.pos / 8;
         if n > self.end.saturating_sub(start) {
-            return Err(self.short(n, input_len));
+            return Err(self.short(n));
         }
         if n > 0 {
             self.first.get_or_insert(self.pos);
@@ -97,11 +113,11 @@ impl Reader {
         Ok(start as usize..(start + n) as usize)
     }
 
-    pub fn read_bits(&mut self, data: &[u8], width: u32, input_len: u64) -> Result<u128, Error> {
+    pub fn read_bits(&mut self, data: &[u8], width: u32) -> Result<u128, Error> {
         debug_assert!(width <= 128);
         if self.pos + width as u64 > self.end * 8 {
             let needed = (self.pos + width as u64).div_ceil(8) - self.pos / 8;
-            let mut e = self.short(needed, input_len);
+            let mut e = self.short(needed);
             e.offset = Some(self.pos / 8);
             return Err(e);
         }
@@ -273,9 +289,9 @@ mod tests {
             assert_eq!(data.len(), 2);
             let mut r = Reader::new(data.len() as u64);
             r.bit_order = order;
-            assert_eq!(r.read_bits(&data, 3, 2).unwrap(), 0b101);
-            assert_eq!(r.read_bits(&data, 9, 2).unwrap(), 0x1ff);
-            assert_eq!(r.read_bits(&data, 1, 2).unwrap(), 1);
+            assert_eq!(r.read_bits(&data, 3).unwrap(), 0b101);
+            assert_eq!(r.read_bits(&data, 9).unwrap(), 0x1ff);
+            assert_eq!(r.read_bits(&data, 1).unwrap(), 1);
         }
     }
 

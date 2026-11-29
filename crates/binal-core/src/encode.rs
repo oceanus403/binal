@@ -25,7 +25,7 @@ use std::rc::Rc;
 use bytes::Bytes;
 
 use crate::compile::{Body, CCount, CExpr, CFrame, FieldPlan, MemberPlan, Node, Program, StructPlan, TypeId};
-use crate::decode::byte_order_value;
+use crate::decode::{STACK_GROWTH, STACK_RED_ZONE, byte_order_value};
 use crate::error::{Error, ErrorKind, Limits, Phase};
 use crate::eval::{EvalError, EvalResult, Facts, eval, to_u64, truth, values_equal};
 use crate::io::Writer;
@@ -219,7 +219,7 @@ impl<'p> Encoder<'p> {
         }
         self.depth += 1;
         let prog = self.prog;
-        let result = match &prog.types[id].body {
+        let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || match &prog.types[id].body {
             Body::Struct(plan) => self.encode_struct(plan, args, value, order),
             Body::Alias(node) => {
                 let frame = Rc::new(RefCell::new(EFrame {
@@ -233,7 +233,7 @@ impl<'p> Encoder<'p> {
                 self.encode_node(node, value, &frame, None, order)
             }
             Body::Enum(_) => unreachable!("enums are encoded as Node::Enum"),
-        };
+        });
         self.depth -= 1;
         result
     }
