@@ -1198,6 +1198,10 @@ impl Compiler<'_> {
         let slot = scope.fields.iter().position(|k| k.name == name);
         match slot {
             Some(i) if i < scope.visible => Ok((CExpr::Field(i), scope.fields[i].kind.clone())),
+            // The current field is the first one not visible.
+            Some(i) if i == scope.visible => Err(SchemaError::new(format!(
+                "how field `{name}` is read cannot depend on `{name}` itself"
+            ))),
             Some(_) => Err(SchemaError::new(format!(
                 "field `{name}` is declared later; only earlier fields are known while this field is read"
             ))),

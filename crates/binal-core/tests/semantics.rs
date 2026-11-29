@@ -973,3 +973,14 @@ fn nesting_beyond_the_limit_is_a_schema_error_not_a_crash() {
     let v = p.entry("S").unwrap().decode(vec![0]).unwrap();
     assert_eq!(v.get("b"), Some(&Value::bytes(Vec::new())));
 }
+
+#[test]
+fn a_field_cannot_be_read_by_way_of_itself() {
+    for src in [
+        "struct S { a: u8, b: u8 at a + offsetof(b) }",
+        "struct S { n: u8, b: bytes size len(b) }",
+    ] {
+        let err = Program::from_source(src).unwrap_err();
+        assert!(err.to_string().contains("cannot depend on `b` itself"), "{err}");
+    }
+}

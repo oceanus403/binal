@@ -394,7 +394,9 @@ class BinaryModel:
 
         Unlike :meth:`schema` (static), this reflects the instance's
         actual dynamic sizes, including nested models and lists of
-        models.
+        models. A ``Ref`` field is its stored address; the objects
+        references point to are allocated after the record and are not
+        fields, so they are not listed.
         """
         return build_layout(self)
 
