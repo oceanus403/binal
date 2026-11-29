@@ -116,10 +116,12 @@ impl EnumPlan {
             Some((name, _)) => Some(EnumValue {
                 value: raw,
                 variant: Some(name.clone()),
+                ty: None,
             }),
             None if self.open => Some(EnumValue {
                 value: raw,
                 variant: None,
+                ty: None,
             }),
             None => None,
         }
@@ -229,7 +231,7 @@ pub(crate) enum CExpr {
     Offsetof(usize),
     Bytesof(Vec<usize>),
     Call(Builtin, Vec<CExpr>),
-    Host(u32),
+    Host(u32, Vec<CExpr>),
 }
 
 /// The static kind of an expression's value.
@@ -979,6 +981,7 @@ impl Compiler<'_> {
                 Value::Enum(EnumValue {
                     value: v.value,
                     variant: Some(v.name.as_str().into()),
+                    ty: Some(ty.into()),
                 }),
                 Kind::Enum(id),
             ))),
@@ -997,6 +1000,7 @@ impl Compiler<'_> {
     fn constant(&self, e: &Expr, scope: &Scope) -> Result<Option<Value>> {
         Ok(match e {
             Expr::Int(v) => Some(Value::Int(*v)),
+            Expr::Float(v) => Some(Value::Float(*v)),
             Expr::Bool(b) => Some(Value::Bool(*b)),
             Expr::Bytes(b) => Some(Value::bytes(b.clone())),
             Expr::Str(s) => Some(Value::Str(s.clone())),
@@ -1017,6 +1021,7 @@ impl Compiler<'_> {
         use BinaryOp::*;
         Ok(match e {
             Expr::Int(_) => Kind::Int,
+            Expr::Float(_) => Kind::Float,
             Expr::Bool(_) => Kind::Bool,
             Expr::Bytes(_) => Kind::Bytes,
             Expr::Str(_) => Kind::Str,
@@ -1106,7 +1111,12 @@ impl Compiler<'_> {
                 }
             }
             Expr::Call(builtin, args) => self.call_kind(*builtin, args, scope)?,
-            Expr::Host(_) => Kind::Any,
+            Expr::Host { args, .. } => {
+                for a in args {
+                    self.expr_kind(a, scope)?;
+                }
+                Kind::Any
+            }
         })
     }
 
@@ -1214,8 +1224,8 @@ impl Compiler<'_> {
                 CExpr::Bytesof(args.iter().map(|a| self.field_slot(a, scope, "bytesof")).collect::<Result<_>>()?)
             }
             Expr::Call(b, args) => CExpr::Call(*b, args.iter().map(|a| self.expr(a, scope)).collect::<Result<_>>()?),
-            Expr::Host(id) => CExpr::Host(*id),
-            Expr::Int(_) | Expr::Bool(_) | Expr::Bytes(_) | Expr::Str(_) | Expr::Variant { .. } => unreachable!("constants are folded above"),
+            Expr::Host { function, args } => CExpr::Host(*function, args.iter().map(|a| self.expr(a, scope)).collect::<Result<_>>()?),
+            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Bytes(_) | Expr::Str(_) | Expr::Variant { .. } => unreachable!("constants are folded above"),
         })
     }
 }
@@ -1249,6 +1259,7 @@ fn param_kind(k: ValueKind) -> Kind {
         ValueKind::Bytes => Kind::Bytes,
         ValueKind::Str => Kind::Str,
         ValueKind::Space => Kind::Space,
+        ValueKind::Any => Kind::Any,
     }
 }
 

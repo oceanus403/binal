@@ -625,7 +625,10 @@ impl<'p> Decoder<'p> {
                 let raw = self.decode_node(&Node::Int(plan.repr), r, frame, index, order)?;
                 let raw = raw.as_int().expect("enum representations fit i128");
                 match plan.value(raw) {
-                    Some(e) => Value::Enum(e),
+                    Some(mut e) => {
+                        e.ty = Some(self.prog.types[*id].name.clone());
+                        Value::Enum(e)
+                    }
                     None => {
                         return Err(invalid(format!("{raw} is not a value of enum `{}`", self.prog.types[*id].name)).at(at));
                     }

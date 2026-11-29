@@ -512,7 +512,7 @@ fn host_functions_and_conversions() {
     struct Celsius(f64);
     struct Test;
     impl Host for Test {
-        fn evaluate(&self, _: u32, scope: &HostScope) -> Result<Value, String> {
+        fn evaluate(&self, _: u32, _: Vec<Value>, scope: &HostScope) -> Result<Value, String> {
             let n = scope.values.iter().find(|(k, _)| &**k == "n").unwrap().1.as_int().unwrap();
             Ok(Value::Int(n * 2))
         }
@@ -528,7 +528,7 @@ fn host_functions_and_conversions() {
     let mut schema = binal_core::parse("struct S { byte_order big, n: u8, data: bytes size n, t: u8 }").unwrap();
     let TypeBody::Struct(st) = &mut schema.types[0].body else { panic!() };
     let Member::Field(data) = &mut st.members[2] else { panic!() };
-    data.ty = Type::Bytes.framed(Frame::Size(Expr::Host(0)));
+    data.ty = Type::Bytes.framed(Frame::Size(Expr::Host { function: 0, args: vec![] }));
     let Member::Field(t) = &mut st.members[3] else { panic!() };
     t.ty = Type::Host { codec: 0, storage: Box::new(Type::Int(IntType { bits: 16, signed: true, byte_order: None })) };
     let p = binal_core::compile(&schema).unwrap();

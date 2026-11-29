@@ -76,6 +76,8 @@ pub enum ValueKind {
     Bool,
     Bytes,
     Str,
+    /// Any value, checked by whoever reads it (a host binding's context).
+    Any,
     /// An address space: a `space` field of the caller, or its own
     /// `space` parameter, which `ref(..., in name)` can point into.
     Space,
@@ -503,9 +505,10 @@ pub enum Expr {
     /// `condition ? then : otherwise`
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(Builtin, Vec<Expr>),
-    /// A function the host (a language binding) evaluates with the
-    /// fields read so far and the parameters. Not portable.
-    Host(u32),
+    /// A function the host (a language binding) evaluates with these
+    /// arguments, the fields read so far, and the parameters. Not portable.
+    Host { function: u32, args: Vec<Expr> },
+    Float(f64),
 }
 
 impl Expr {

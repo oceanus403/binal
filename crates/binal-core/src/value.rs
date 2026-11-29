@@ -285,12 +285,21 @@ impl StructValue {
 }
 
 /// A value of an enum type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct EnumValue {
     pub value: i128,
     /// The variant name, or `None` for a value of an open enum that
     /// names no variant.
     pub variant: Option<Arc<str>>,
+    /// The enum's name, when the value was decoded. Like a struct's type
+    /// name, it does not take part in equality.
+    pub ty: Option<Arc<str>>,
+}
+
+impl PartialEq for EnumValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.variant == other.variant
+    }
 }
 
 impl fmt::Display for Value {

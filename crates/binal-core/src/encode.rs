@@ -244,7 +244,10 @@ pub(crate) struct Encoder<'p> {
     next_level: usize,
     depth: u32,
     /// The path of the field being encoded, for deferred errors.
-    path: Vec<String>,
+    path: Vec<Arc<str>>,
+    /// When recording a layout: every field written, as (path, start
+    /// bit, end bit).
+    pub layout: Option<Vec<(String, u64, u64)>>,
     objects: Vec<EObject>,
     document: Option<DocumentObjects>,
     /// Document object id to allocated object.
@@ -378,6 +381,7 @@ impl<'p> Encoder<'p> {
             document_map: std::collections::HashMap::new(),
             field_space: None,
             host: None,
+            layout: None,
             measuring: std::cell::Cell::new(0),
             owner: Owner::Root,
             vpath: Vec::new(),
@@ -571,7 +575,7 @@ impl<'p> Encoder<'p> {
                 }
                 MemberPlan::Field(slot) => {
                     let field = &plan.fields[*slot];
-                    self.path.push(field.name.to_string());
+                    self.path.push(field.name.clone());
                     let result = self.encode_field(field, *slot, &frame, order);
                     self.path.pop();
                     result.map_err(|e| e.within(&field.name))?;
@@ -606,8 +610,8 @@ impl<'p> Encoder<'p> {
     }
 
     fn path_with(&self, last: &str) -> String {
-        let mut p = self.path.clone();
-        p.push(last.to_string());
+        let mut p: Vec<&str> = self.path.iter().map(|s| &**s).collect();
+        p.push(last);
         p.join(".")
     }
 
@@ -705,6 +709,7 @@ impl<'p> Encoder<'p> {
                         applied: false,
                     });
                     frame.borrow_mut().spans[slot] = Some((start, self.cur.w.pos));
+        self.record(start);
                     return Ok(());
                 }
                 Err(e) => return Err(from_eval(e)),
@@ -718,7 +723,27 @@ impl<'p> Encoder<'p> {
         self.cur.w.first = outer_first.or(self.cur.w.first);
         result?;
         frame.borrow_mut().spans[slot] = Some((start, self.cur.w.pos));
+        self.record(start);
         Ok(())
+    }
+
+    /// Record the field just written, when recording a layout. Only the
+    /// root space is recorded: positions in nested spaces are not
+    /// positions in the output.
+    fn record(&mut self, start: u64) {
+        if self.cur.id != 0 {
+            return;
+        }
+        if let Some(layout) = &mut self.layout {
+            let mut path = String::new();
+            for seg in &self.path {
+                if !path.is_empty() && !seg.starts_with('[') {
+                    path.push('.');
+                }
+                path.push_str(seg);
+            }
+            layout.push((path, start, self.cur.w.pos));
+        }
     }
 
     fn reserve(&mut self, bits: u64) -> Result<(), Error> {
@@ -753,7 +778,7 @@ impl<'p> Encoder<'p> {
             expr,
             actual,
             what,
-            path: self.path.join("."),
+            path: self.path.iter().map(|s| &**s).collect::<Vec<_>>().join("."),
         });
     }
 
@@ -1401,7 +1426,14 @@ impl<'p> Encoder<'p> {
         }
         for (i, item) in items.iter().enumerate() {
             self.vpath.push(Seg::Index(i as u64));
+            let recording = self.layout.is_some();
+            if recording {
+                self.path.push(Arc::from(format!("[{i}]")));
+            }
             let r = self.encode_node(element, item, frame, Some(i as u64), order);
+            if recording {
+                self.path.pop();
+            }
             self.vpath.pop();
             r.map_err(|e| e.within(&format!("[{i}]")))?;
         }
@@ -1519,6 +1551,7 @@ impl<'p> Encoder<'p> {
             let plan = frame.borrow().plan();
             let field = &plan.fields[slot];
             self.vpath.push(Seg::Field(slot as u32));
+            self.path.push(field.name.clone());
             // In a document, the field goes back where it was read if it
             // still fits there; otherwise it is appended.
             let previous = self.document.as_ref().and_then(|d| d.positions.get(&(self.owner, self.vpath.clone()))).copied();
@@ -1551,6 +1584,7 @@ impl<'p> Encoder<'p> {
                 }
             };
             (self.owner, self.vpath) = saved;
+            self.path.pop();
             written.map_err(|e| e.within(&field.name))?;
             // The position must agree with where the field landed,
             // once every computed value is known.

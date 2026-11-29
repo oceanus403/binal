@@ -39,6 +39,7 @@ pub fn parse(source: &str) -> Result<Schema, SchemaError> {
 enum Tok {
     Ident(String),
     Int(i128),
+    Float(f64),
     Str(String),
     Bytes(Vec<u8>),
     Punct(&'static str),
@@ -95,6 +96,20 @@ fn lex(src: &str) -> Result<Vec<Token>, SchemaError> {
         if c.is_ascii_digit() {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
+            }
+            // A float literal: digits, a point, digits (and an exponent).
+            if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) && !src[start..i].starts_with("0x") {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_' || bytes[i] == b'e' || bytes[i] == b'E'
+                    || ((bytes[i] == b'-' || bytes[i] == b'+') && matches!(bytes[i - 1], b'e' | b'E')))
+                {
+                    i += 1;
+                }
+                let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
+                let span = Span { start, end: i };
+                let v = text.parse::<f64>().map_err(|_| SchemaError::at(span, format!("invalid float literal `{text}`")))?;
+                out.push(Token { tok: Tok::Float(v), span });
+                continue;
             }
             let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
             let span = Span { start, end: i };
@@ -291,6 +306,7 @@ impl Parser {
         match self.peek() {
             Tok::Ident(s) => format!("`{s}`"),
             Tok::Int(v) => format!("`{v}`"),
+            Tok::Float(v) => format!("`{v}`"),
             Tok::Str(_) => "a string".into(),
             Tok::Bytes(_) => "a byte string".into(),
             Tok::Punct(p) => format!("`{p}`"),
@@ -410,6 +426,7 @@ impl Parser {
                 Tok::Ident(k) if k == "bytes" => ValueKind::Bytes,
                 Tok::Ident(k) if k == "str" => ValueKind::Str,
                 Tok::Ident(k) if k == "space" => ValueKind::Space,
+                Tok::Ident(k) if k == "any" => ValueKind::Any,
                 _ => {
                     return Err(SchemaError::at(
                         p.tokens[p.pos - 1].span,
@@ -795,6 +812,7 @@ impl Parser {
         let span = self.span();
         match self.bump() {
             Tok::Int(v) => Ok(Expr::Int(v)),
+            Tok::Float(v) => Ok(Expr::Float(v)),
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::Bytes(b) => Ok(Expr::Bytes(b)),
             Tok::Punct("(") => {

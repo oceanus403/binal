@@ -122,6 +122,7 @@ impl<'p> Entry<'p> {
                 ValueKind::Bool => matches!(arg, Value::Bool(_)),
                 ValueKind::Bytes => matches!(arg, Value::Bytes(_)),
                 ValueKind::Str => matches!(arg, Value::Str(_)),
+                ValueKind::Any => true,
                 // A space is part of the data it is decoded with.
                 ValueKind::Space => {
                     return Err(SchemaError::new(format!(
@@ -208,6 +209,25 @@ impl<'p> Entry<'p> {
         Ok(encoder.into_bytes())
     }
 
+    /// Encode a value and report where every field landed: each field
+    /// written to the output, as its path (`items[2].name`) and its start
+    /// and end in bits. The layout comes from the encoding itself, so it
+    /// always agrees with the bytes.
+    pub fn encode_with_layout(&self, value: &Value) -> Result<(Vec<u8>, Vec<FieldSpan>), Error> {
+        self.check_args(Phase::Encode)?;
+        let mut encoder = encode::Encoder::new(self.program, self.limits).with_host(self.host.clone());
+        encoder.layout = Some(Vec::new());
+        encoder.encode_root(self.id, self.args.clone(), value)?;
+        let spans = encoder
+            .layout
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, start_bit, end_bit)| FieldSpan { path, start_bit, end_bit })
+            .collect();
+        Ok((encoder.into_bytes(), spans))
+    }
+
     /// Encode a document after editing it.
     ///
     /// Identity is kept: references to one object stay shared, and
@@ -262,6 +282,14 @@ impl<'p> Entry<'p> {
         };
         self.program.fixed_bits(&node).map(|b| b.div_ceil(8))
     }
+}
+
+/// Where one field landed in an encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldSpan {
+    pub path: String,
+    pub start_bit: u64,
+    pub end_bit: u64,
 }
 
 /// A decoded input whose references keep their identity.

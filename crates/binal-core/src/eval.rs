@@ -42,8 +42,8 @@ fn invalid(message: impl Into<String>) -> EvalError {
 /// conversions between host objects and stored values. A schema that
 /// uses them runs only where the binding does.
 pub trait Host: Send + Sync {
-    /// Evaluate host function `function`.
-    fn evaluate(&self, function: u32, scope: &HostScope) -> Result<Value, String>;
+    /// Evaluate host function `function` with its arguments.
+    fn evaluate(&self, function: u32, args: Vec<Value>, scope: &HostScope) -> Result<Value, String>;
     /// Convert a stored value to a host value.
     fn decode(&self, codec: u32, stored: Value, scope: &HostScope) -> Result<Value, String>;
     /// Convert a host value to the value to store.
@@ -141,12 +141,13 @@ pub(crate) fn eval(e: &CExpr, f: &dyn Facts) -> EvalResult<Value> {
             }
         }
         CExpr::Call(builtin, args) => call(*builtin, args, f)?,
-        CExpr::Host(function) => {
+        CExpr::Host(function, args) => {
+            let args = args.iter().map(|a| eval(a, f)).collect::<EvalResult<Vec<_>>>()?;
             let Some((host, mut scope)) = f.host() else {
                 return Err(EvalError::Failed(ErrorKind::Unsupported("the schema uses host functions, and no host was given".into())));
             };
             scope.it = f.it().cloned();
-            host.evaluate(*function, &scope).map_err(invalid)?
+            host.evaluate(*function, args, &scope).map_err(invalid)?
         }
     })
 }

@@ -34,6 +34,7 @@ fn type_def(out: &mut String, def: &TypeDef) {
                     ValueKind::Bytes => "bytes",
                     ValueKind::Str => "str",
                     ValueKind::Space => "space",
+                    ValueKind::Any => "any",
                 };
                 format!("{}: {kind}", p.name)
             })
@@ -330,7 +331,11 @@ fn expr_at(e: &Expr, min: u8) -> String {
             (format!("{} {} {}", expr_at(a, l), symbol(*op), expr_at(b, l + 1)), l)
         }
         Expr::Cond(c, a, b) => (format!("{} ? {} : {}", expr_at(c, 1), expr(a), expr(b)), 0),
-        Expr::Host(id) => (format!("/* host function {id} */ true"), 11),
+        Expr::Host { function, args } => (
+            format!("/* host function {function} */ ({})", args.iter().map(expr).collect::<Vec<_>>().join(", ")),
+            11,
+        ),
+        Expr::Float(v) => (format!("{v:?}"), 11),
     };
     if own < min { format!("({text})") } else { text }
 }
