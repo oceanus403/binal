@@ -934,3 +934,42 @@ fn an_enum_given_by_name_is_its_variant_to_expressions() {
     let ping = s().with("kind", "ping");
     assert_eq!(m.encode(&ping.into()).unwrap(), [2]);
 }
+
+#[test]
+fn nesting_beyond_the_limit_is_a_schema_error_not_a_crash() {
+    let too_deep = [
+        format!(
+            "struct S {{ n: u8, b: bytes size {} }}",
+            vec!["n"; 20_000].join(" + ")
+        ),
+        format!(
+            "struct S {{ n: u8, b: bytes size {}n{} }}",
+            "(".repeat(100_000),
+            ")".repeat(100_000)
+        ),
+        format!(
+            "struct S {{ n: u8, b: bytes size {}n }}",
+            "-".repeat(100_000)
+        ),
+        format!(
+            "struct S {{ a: {}u8{} }}",
+            "[".repeat(100_000),
+            "; 1]".repeat(100_000)
+        ),
+    ];
+    for src in &too_deep {
+        let err = Program::from_source(src).unwrap_err();
+        assert!(
+            err.to_string().contains("nests more than 256 levels"),
+            "{err}"
+        );
+    }
+    // Ordinary nesting is unaffected.
+    let fine = format!(
+        "struct S {{ n: u8, b: bytes size {} }}",
+        vec!["n"; 100].join(" + ")
+    );
+    let p = program(&fine);
+    let v = p.entry("S").unwrap().decode(vec![0]).unwrap();
+    assert_eq!(v.get("b"), Some(&Value::bytes(Vec::new())));
+}

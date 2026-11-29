@@ -25,7 +25,11 @@ use crate::schema::*;
 /// Parse `.binal` source text into a [`Schema`].
 pub fn parse(source: &str) -> Result<Schema, SchemaError> {
     let tokens = lex(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let mut types = Vec::new();
     while !parser.at(&Tok::Eof) {
         types.push(parser.item()?);
@@ -269,9 +273,15 @@ fn lex_string(src: &str, open: usize) -> Result<(Vec<u8>, usize), SchemaError> {
 /// ordinary field names, as real formats need.
 const RESERVED: &[&str] = &["true", "false", "little", "big", "it"];
 
+/// How deeply expressions and types may nest. Deeper nesting is a
+/// schema error rather than a stack overflow in whatever walks it.
+pub const MAX_NESTING: usize = 256;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// How deeply the expression or type being parsed nests so far.
+    depth: usize,
 }
 
 impl Parser {
@@ -582,7 +592,31 @@ impl Parser {
     }
 
     /// A type with any frames that follow it.
+    /// Enter one more level of nesting, or fail past [`MAX_NESTING`].
+    fn nest<T>(
+        &mut self,
+        levels: usize,
+        f: impl FnOnce(&mut Self) -> Result<T, SchemaError>,
+    ) -> Result<T, SchemaError> {
+        if self.depth + levels > MAX_NESTING {
+            return Err(self.error(format!(
+                "this nests more than {MAX_NESTING} levels deep; split it with `let`"
+            )));
+        }
+        self.depth += levels;
+        // Each level is a dozen frames (one per precedence level): grow
+        // the stack as the decoder does, so the limit, not the
+        // platform's stack, is what bounds nesting.
+        let result = stacker::maybe_grow(64 * 1024, 1024 * 1024, || f(self));
+        self.depth -= levels;
+        result
+    }
+
     fn ty(&mut self) -> Result<Type, SchemaError> {
+        self.nest(1, Self::ty_framed)
+    }
+
+    fn ty_framed(&mut self) -> Result<Type, SchemaError> {
         let mut ty = self.ty_primary()?;
         loop {
             let frame = if self.eat_word("size") {
@@ -892,6 +926,10 @@ impl Parser {
     // -- Expressions ----------------------------------------------------------
 
     fn expr(&mut self) -> Result<Expr, SchemaError> {
+        self.nest(1, Self::conditional)
+    }
+
+    fn conditional(&mut self) -> Result<Expr, SchemaError> {
         let cond = self.binary(0)?;
         if self.eat_punct("?") {
             let then = self.expr()?;
@@ -908,12 +946,16 @@ impl Parser {
 
     fn binary(&mut self, min_level: u8) -> Result<Expr, SchemaError> {
         let mut lhs = self.unary()?;
+        // A left-associated chain is built in this loop, not by
+        // recursion, but each link is one more level of the tree.
+        let mut chain = 0;
         while let Some((op, level)) = self.peek_binop() {
             if level < min_level {
                 break;
             }
             self.pos += 1;
-            let rhs = self.binary(level + 1)?;
+            chain += 1;
+            let rhs = self.nest(chain, |p| p.binary(level + 1))?;
             // Comparisons do not chain: `a < b < c` is an error, not
             // `(a < b) < c`.
             if level == COMPARE
@@ -967,7 +1009,7 @@ impl Parser {
         } else {
             return self.postfix();
         };
-        Ok(Expr::Unary(op, Box::new(self.unary()?)))
+        Ok(Expr::Unary(op, Box::new(self.nest(1, Self::unary)?)))
     }
 
     fn postfix(&mut self) -> Result<Expr, SchemaError> {
