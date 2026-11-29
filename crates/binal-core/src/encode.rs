@@ -1424,7 +1424,7 @@ impl<'p> Encoder<'p> {
         }
         let args = self.eval_args(&node.args, frame, index)?;
         let object = self.object_for(node, value, args, dest, order, (base, unit))?;
-        if node.storage.bits % 8 == 0 {
+        if node.storage.bits.is_multiple_of(8) {
             self.cur.w.align();
         }
         let start_bit = self.cur.w.pos;
@@ -1636,7 +1636,7 @@ impl<'p> Encoder<'p> {
 
     fn write_int(&mut self, t: IntType, value: &Value, order: Order) -> Result<(), Error> {
         let raw = int_raw(t, value)?;
-        if t.bits % 8 == 0 {
+        if t.bits.is_multiple_of(8) {
             let o = if t.bits == 8 {
                 ByteOrder::Big
             } else {

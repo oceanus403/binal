@@ -309,7 +309,7 @@ pub(crate) fn varint_encode(v: &Value, kind: VarIntKind) -> Result<Vec<u8>, Stri
 
 pub(crate) fn decode_text(raw: &[u8], encoding: Encoding) -> Result<String, String> {
     let units = |n: usize| -> Result<(), String> {
-        if raw.len() % n == 0 {
+        if raw.len().is_multiple_of(n) {
             Ok(())
         } else {
             Err(format!(
@@ -330,7 +330,7 @@ pub(crate) fn decode_text(raw: &[u8], encoding: Encoding) -> Result<String, Stri
         Encoding::Latin1 => Ok(raw.iter().map(|&b| b as char).collect()),
         Encoding::Utf16le | Encoding::Utf16be => {
             units(2)?;
-            let words = raw.chunks_exact(2).map(|c| {
+            let words = raw.as_chunks::<2>().0.iter().map(|c| {
                 if encoding == Encoding::Utf16le {
                     u16::from_le_bytes([c[0], c[1]])
                 } else {
@@ -343,7 +343,9 @@ pub(crate) fn decode_text(raw: &[u8], encoding: Encoding) -> Result<String, Stri
         }
         Encoding::Utf32le | Encoding::Utf32be => {
             units(4)?;
-            raw.chunks_exact(4)
+            raw.as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| {
                     let arr = [c[0], c[1], c[2], c[3]];
                     let code = if encoding == Encoding::Utf32le {

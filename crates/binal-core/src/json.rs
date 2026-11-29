@@ -142,7 +142,7 @@ fn single<'a>(map: &'a Map<String, Json>, key: &str) -> Option<&'a Json> {
 
 fn parse_hex(hex: &str) -> Result<Vec<u8>, String> {
     let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if digits.len() % 2 != 0 {
+    if !digits.len().is_multiple_of(2) {
         return Err("`$hex` needs an even number of hex digits".into());
     }
     digits

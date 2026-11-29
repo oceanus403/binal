@@ -1610,7 +1610,7 @@ fn check_int(t: &IntType) -> Result<()> {
             t.bits
         )));
     }
-    if t.byte_order.is_some() && (t.bits % 8 != 0 || t.bits == 8) {
+    if t.byte_order.is_some() && (!t.bits.is_multiple_of(8) || t.bits == 8) {
         return Err(SchemaError::new(
             "a byte order applies only to whole-byte integers wider than 8 bits",
         ));
