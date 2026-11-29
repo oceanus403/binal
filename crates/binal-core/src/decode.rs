@@ -333,6 +333,9 @@ impl Order {
     }
 }
 
+/// Converts the bytes of one scalar array element to its value.
+type ScalarConvert<'a> = &'a dyn Fn(&[u8], ByteOrder) -> Value;
+
 impl<'p> Decoder<'p> {
     pub fn new(prog: &'p Program, input: Bytes, limits: Limits) -> Self {
         let root_input = input.clone();
@@ -1190,6 +1193,10 @@ impl<'p> Decoder<'p> {
     /// The value with every reference replaced by its object, read on
     /// demand. Shared objects are copied; a cycle is an error.
     pub fn expand(&mut self, value: Value) -> Result<Value, Error> {
+        // Without objects the value holds no references: nothing to do.
+        if self.objects.is_empty() {
+            return Ok(value);
+        }
         let mut budget = self.limits.max_collection_size;
         self.expand_inner(value, &mut Vec::new(), &mut budget)
     }
@@ -1367,6 +1374,59 @@ impl<'p> Decoder<'p> {
         Ok(value)
     }
 
+    /// An exact-count array of whole-byte integers or floats, read in
+    /// one pass: the same values and errors as element by element,
+    /// without per-element dispatch. `None` for any other element.
+    fn scalar_array(
+        &mut self,
+        element: &Node,
+        n: u64,
+        r: &mut Reader,
+        order: Order,
+    ) -> Result<Option<Vec<Value>>, Error> {
+        let (bytes, convert): (u32, ScalarConvert) = match element {
+            Node::Int(t) if t.bits % 8 == 0 && t.bits <= 64 => {
+                let signed = t.signed;
+                (t.bits / 8, &move |b: &[u8], o| {
+                    scalar::int_from_bytes(b, o, signed)
+                })
+            }
+            Node::Float { format, .. } => {
+                let format = *format;
+                (format.bits() / 8, &move |b: &[u8], o| {
+                    Value::Float(scalar::float_from_bytes(b, format, o))
+                })
+            }
+            _ => return Ok(None),
+        };
+        let explicit = match element {
+            Node::Int(t) => t.byte_order,
+            Node::Float { byte_order, .. } => *byte_order,
+            _ => None,
+        };
+        let o = if bytes == 1 {
+            ByteOrder::Big
+        } else {
+            order.get(explicit)?
+        };
+        r.align();
+        let width = bytes as u64;
+        let available = r.remaining();
+        // A short input fails at the first element that does not fit,
+        // as the element-by-element read does.
+        let whole = n.min(available / width);
+        let start = r.take(whole * width)?.start;
+        let input = &self.input[start..start + (whole * width) as usize];
+        let items: Vec<Value> = input
+            .chunks_exact(bytes as usize)
+            .map(|b| convert(b, o))
+            .collect();
+        if whole < n {
+            return Err(r.short(width).within(&format!("[{whole}]")));
+        }
+        Ok(Some(items))
+    }
+
     fn decode_array(
         &mut self,
         element: &Node,
@@ -1398,6 +1458,9 @@ impl<'p> Decoder<'p> {
         let mut items = Vec::new();
         if let Some(n) = exact {
             check_count(n)?;
+            if let Some(items) = self.scalar_array(element, n, r, order)? {
+                return Ok(Value::Array(items));
+            }
             // Never allocate for more elements than the input can hold.
             items.reserve(n.min(r.remaining() + 1) as usize);
             for i in 0..n {

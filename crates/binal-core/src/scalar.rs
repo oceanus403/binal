@@ -11,6 +11,31 @@ use crate::value::Value;
 
 /// A whole-byte integer from `bytes` in `order`.
 pub(crate) fn int_from_bytes(bytes: &[u8], order: ByteOrder, signed: bool) -> Value {
+    // The common widths, without assembling a 128-bit pattern.
+    macro_rules! word {
+        ($u:ty, $i:ty) => {{
+            let b = bytes.try_into().expect("width checked");
+            Value::Int(match (order, signed) {
+                (ByteOrder::Big, false) => <$u>::from_be_bytes(b) as i128,
+                (ByteOrder::Little, false) => <$u>::from_le_bytes(b) as i128,
+                (ByteOrder::Big, true) => <$i>::from_be_bytes(b) as i128,
+                (ByteOrder::Little, true) => <$i>::from_le_bytes(b) as i128,
+            })
+        }};
+    }
+    match bytes.len() {
+        1 => {
+            return Value::Int(if signed {
+                bytes[0] as i8 as i128
+            } else {
+                bytes[0] as i128
+            });
+        }
+        2 => return word!(u16, i16),
+        4 => return word!(u32, i32),
+        8 => return word!(u64, i64),
+        _ => {}
+    }
     let mut raw: u128 = 0;
     match order {
         ByteOrder::Big => {
