@@ -881,10 +881,7 @@ impl Parser {
 
     fn binary(&mut self, min_level: u8) -> Result<Expr, SchemaError> {
         let mut lhs = self.unary()?;
-        loop {
-            let Some((op, level)) = self.peek_binop() else {
-                break;
-            };
+        while let Some((op, level)) = self.peek_binop() {
             if level < min_level {
                 break;
             }

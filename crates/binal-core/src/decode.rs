@@ -37,6 +37,9 @@ use crate::value::{ObjectId, StructValue, Value};
 pub(crate) const STACK_RED_ZONE: usize = 128 * 1024;
 pub(crate) const STACK_GROWTH: usize = 4 * 1024 * 1024;
 
+/// An object's identity apart from its arguments: (space, type, address).
+type ObjectKey = (usize, TypeId, u64);
+
 pub(crate) struct Decoder<'p> {
     prog: &'p Program,
     /// The bytes of every address space; 0 is the input.
@@ -58,7 +61,7 @@ pub(crate) struct Decoder<'p> {
     /// bit, end bit): for errors a binding reports against the input.
     pub root_spans: Vec<(Arc<str>, u64, u64)>,
     /// Objects by (space, type, address), each with its arguments.
-    memo: HashMap<(usize, TypeId, u64), Vec<(Vec<Value>, usize)>>,
+    memo: HashMap<ObjectKey, Vec<(Vec<Value>, usize)>>,
     /// Where in the value being read the decoder is: which object (or
     /// the root) and the field/element path within it.
     owner: Owner,

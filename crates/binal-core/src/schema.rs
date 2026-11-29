@@ -99,6 +99,9 @@ impl Struct {
 }
 
 /// One entry of a struct body.
+// Fields dominate struct bodies, so boxing them would cost an allocation
+// per field to save space in the rare other members.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Member {

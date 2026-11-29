@@ -49,6 +49,9 @@ struct Bindings {
     enums: HashMap<usize, Arc<str>>,
 }
 
+/// Where a field was written: (path, start bit, end bit).
+type Span = (String, u64, u64);
+
 /// A compiled binary format.
 #[pyclass(frozen, module = "binal")]
 struct Format {
@@ -235,7 +238,7 @@ fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'p
             // A flag combination names no single variant but is a member.
             (Some(cls), None)
                 if cls.bind(py).cast::<PyType>().is_ok_and(|t| {
-                    t.is_subclass(&flag_type(py).expect("enum.Flag"))
+                    t.is_subclass(flag_type(py).expect("enum.Flag"))
                         .unwrap_or(false)
                 }) =>
             {
@@ -717,7 +720,7 @@ impl Format {
         value: &Bound<'py, PyAny>,
         args: &Bound<'py, PyTuple>,
         limits: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<(Bound<'py, PyBytes>, Vec<(String, u64, u64)>)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<Span>)> {
         let entry = self.entry(py, type_name, args, limits)?;
         let value = from_python(value, &self.bindings)?;
         let (bytes, spans) = py

@@ -196,6 +196,9 @@ impl From<StructValue> for Value {
     }
 }
 
+/// A struct's fields by name, in declaration order.
+pub(crate) type Fields = Vec<(Arc<str>, Value)>;
+
 /// The fields of a struct, in declaration order, and the name of its type.
 ///
 /// Anonymous (`_`) fields are not included. Field names are shared
@@ -205,7 +208,7 @@ impl From<StructValue> for Value {
 /// position, it does not take part in equality.
 #[derive(Clone, Debug, Default)]
 pub struct StructValue {
-    fields: Vec<(Arc<str>, Value)>,
+    fields: Fields,
     ty: Option<Arc<str>>,
 }
 
@@ -278,7 +281,8 @@ impl StructValue {
         self.fields.len()
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<(Arc<str>, Value)>, Option<Arc<str>>) {
+    /// The fields and the type name.
+    pub(crate) fn into_parts(self) -> (Fields, Option<Arc<str>>) {
         (self.fields, self.ty)
     }
 

@@ -200,10 +200,13 @@ impl Level<'_> {
     }
 }
 
+/// Where an object was read: (space, address, size).
+pub(crate) type ReadAt = (usize, u64, u64);
+
 /// What a decoded document contributes to its re-encoding.
 pub(crate) struct DocumentObjects {
-    /// By object id: the value, and where it was read (space, address, size).
-    pub objects: Vec<Option<(Value, (usize, u64, u64))>>,
+    /// By object id: the value, and where it was read.
+    pub objects: Vec<Option<(Value, ReadAt)>>,
     /// Spaces by identity, with their contents and stored bytes.
     pub spaces: std::collections::HashMap<SpaceKey, usize>,
     /// Where positioned fields were read, by value path.
