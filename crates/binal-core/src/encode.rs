@@ -399,6 +399,17 @@ impl Order {
     }
 }
 
+/// The bit pattern of an integer value of type `t`, or why it has none.
+fn int_raw(t: IntType, value: &Value) -> Result<u128, Error> {
+    scalar::int_to_raw(value, t.bits, t.signed).ok_or_else(|| {
+        constraint(format!(
+            "{value} does not fit a{} {}-bit integer",
+            if t.signed { " signed" } else { "n unsigned" },
+            t.bits
+        ))
+    })
+}
+
 impl<'p> Encoder<'p> {
     pub fn new(prog: &'p Program, limits: Limits) -> Self {
         Self::with_writer(prog, limits, Writer::new(limits.max_input_size))
@@ -1602,22 +1613,25 @@ impl<'p> Encoder<'p> {
     }
 
     fn write_int(&mut self, t: IntType, value: &Value, order: Order) -> Result<(), Error> {
-        let raw = scalar::int_to_raw(value, t.bits, t.signed).ok_or_else(|| {
-            constraint(format!(
-                "{value} does not fit a{} {}-bit integer",
-                if t.signed { " signed" } else { "n unsigned" },
-                t.bits
-            ))
-        })?;
+        let raw = int_raw(t, value)?;
         if t.bits % 8 == 0 {
             let o = if t.bits == 8 {
                 ByteOrder::Big
             } else {
                 order.get(t.byte_order)?
             };
-            self.cur
-                .w
-                .write_bytes(&scalar::int_to_bytes(raw, t.bits as usize / 8, o))
+            let nbytes = t.bits as usize / 8;
+            let bytes = if o == ByteOrder::Big {
+                raw.to_be_bytes()
+            } else {
+                raw.to_le_bytes()
+            };
+            let bytes = if o == ByteOrder::Big {
+                &bytes[16 - nbytes..]
+            } else {
+                &bytes[..nbytes]
+            };
+            self.cur.w.write_bytes(bytes)
         } else {
             self.cur.w.write_bits(raw, t.bits)
         }
@@ -1814,9 +1828,32 @@ impl<'p> Encoder<'p> {
             }
             CCount::Rest => {}
         }
+        let recording = self.layout.is_some();
+        // Whole-byte integers are written in one pass. A layout records
+        // every element, so it takes the general path.
+        if let Node::Int(t) = element
+            && t.bits % 8 == 0
+            && !recording
+        {
+            let o = if t.bits == 8 {
+                ByteOrder::Big
+            } else {
+                order.get(t.byte_order)?
+            };
+            let nbytes = t.bits as usize / 8;
+            let mut out = Vec::with_capacity(items.len() * nbytes);
+            for (i, item) in items.iter().enumerate() {
+                let raw = int_raw(*t, item).map_err(|e| e.within(&format!("[{i}]")))?;
+                scalar::push_int(&mut out, raw, nbytes, o);
+            }
+            self.cur.w.write_bytes(&out)?;
+            if let CCount::Terminated(sentinel) = count {
+                self.encode_node(element, sentinel, frame, Some(items.len() as u64), order)?;
+            }
+            return Ok(());
+        }
         for (i, item) in items.iter().enumerate() {
             self.vpath.push(Seg::Index(i as u64));
-            let recording = self.layout.is_some();
             if recording {
                 self.path.push(Arc::from(format!("[{i}]")));
             }

@@ -94,12 +94,17 @@ pub(crate) fn mask(bits: u32) -> u128 {
 }
 
 pub(crate) fn int_to_bytes(raw: u128, nbytes: usize, order: ByteOrder) -> Vec<u8> {
-    let be = raw.to_be_bytes();
-    let mut out = be[16 - nbytes..].to_vec();
-    if order == ByteOrder::Little {
-        out.reverse();
-    }
+    let mut out = Vec::with_capacity(nbytes);
+    push_int(&mut out, raw, nbytes, order);
     out
+}
+
+/// Append the low `nbytes` bytes of `raw` in `order`.
+pub(crate) fn push_int(out: &mut Vec<u8>, raw: u128, nbytes: usize, order: ByteOrder) {
+    match order {
+        ByteOrder::Big => out.extend_from_slice(&raw.to_be_bytes()[16 - nbytes..]),
+        ByteOrder::Little => out.extend_from_slice(&raw.to_le_bytes()[..nbytes]),
+    }
 }
 
 pub(crate) fn float_from_bytes(bytes: &[u8], format: FloatFormat, order: ByteOrder) -> f64 {
