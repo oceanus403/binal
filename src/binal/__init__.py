@@ -78,6 +78,14 @@ from .io import BinaryReader, BinaryWriter
 from .layout import FieldLayout, ModelLayout
 from .limits import Limits
 from .model import AsyncReader, AsyncWriter, BinaryModel, BitModel, WritableStream
+from .portable import (
+    HostPart,
+    HostPartKind,
+    NotPortableError,
+    PortableSchema,
+    export_schema,
+    host_parts,
+)
 from .schema import FieldInfo, Schema
 from .types import (
     SLEB128,
@@ -192,6 +200,8 @@ __all__ = [
     "Float80",
     "Float128",
     "Greedy",
+    "HostPart",
+    "HostPartKind",
     "IPv4",
     "IPv4Codec",
     "IPv6",
@@ -211,11 +221,13 @@ __all__ = [
     "MaxLength",
     "MinLength",
     "ModelLayout",
+    "NotPortableError",
     "NullTerminated",
     "Offset",
     "Padded",
     "Padding",
     "Pattern",
+    "PortableSchema",
     "Prefixed",
     "Q",
     "Range",
@@ -243,4 +255,6 @@ __all__ = [
     "ZigZag32",
     "ZigZag64",
     "__version__",
+    "export_schema",
+    "host_parts",
 ]

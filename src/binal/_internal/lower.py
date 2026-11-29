@@ -7,11 +7,13 @@ can evaluate -- callables, codecs, context resolution, float formats
 the runtime does not implement -- becomes a *host* function or
 conversion, evaluated by :class:`Host` during decoding and encoding.
 
-``lower(cls, portable=True)`` refuses host parts instead, and adds the
-field constraints as ``where`` checks: the result is a schema that runs
-in any language. The runtime form leaves constraints to the one Python
-validation pass (``validate_model``), which also checks what no schema
-can (``Custom``, ``Pattern``, ``__binal_validate__``).
+Every host part is recorded, with the field it is in and why, in
+:attr:`Lowered.host_parts`. ``lower(cls, portable=True)`` also adds the
+field constraints as ``where`` checks, and records the checks no schema
+can state (``Custom``, ``Pattern``, ``__binal_validate__``): a schema
+with no host parts then means in every language what the model means
+in Python. The runtime form leaves constraints to the one Python
+validation pass (``validate_model``).
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from typing import TYPE_CHECKING, Any, cast
 from .. import checksum as checksums
 from ..codecs import Codec
 from ..errors import BinalError, SchemaError
+from ..portable import HostPart, HostPartKind
 from ..types import ByteOrderName, Integer, VarInt
 from .btype import (
     BinaryType,
@@ -128,7 +131,11 @@ def _lit(value: object, lowering: _Lowering) -> Json:
         return {"bytes": list(value)}
     if isinstance(value, str):
         return {"str": value}
-    raise _NotPortable(f"the constant {value!r} has no schema literal")
+    # No schema literal: the constant is a host function's result.
+    fn = lowering.function(
+        lambda _a, _s: value, f"the constant {value!r} has no schema literal"
+    )
+    return {"host": {"function": fn, "args": []}}
 
 
 def _name(n: str) -> Json:
@@ -141,10 +148,6 @@ def _bin(op: str, a: Json, b: Json) -> Json:
 
 def _call(builtin: str, *args: Json) -> Json:
     return {"call": [builtin, list(args)]}
-
-
-class _NotPortable(Exception):
-    """A part with no portable meaning (raised only when lowering portably)."""
 
 
 # -- Host --------------------------------------------------------------------
@@ -231,6 +234,8 @@ class Lowered:
     context: tuple[str, ...]
     #: The root is a storage wrapper: the model is its `value` field.
     wrapped: bool
+    #: Every part only Python can run.
+    host_parts: tuple[HostPart, ...] = ()
 
     def to_json(self) -> str:
         return json.dumps(self.schema)
@@ -239,20 +244,18 @@ class Lowered:
 def lower(cls: type[BinaryModel], *, portable: bool = False) -> Lowered:
     """Lower ``cls`` and every model it contains."""
     lowering = _Lowering(portable)
-    try:
-        name = lowering.model(cls)
-        wrapped = config_of(cls).storage_bits is not None
-        if wrapped:
-            name = lowering.storage_root(cls, name)
-    except _NotPortable as exc:
-        raise SchemaError(f"{cls.__name__} has no portable schema: {exc}") from None
+    name = lowering.model(cls)
+    wrapped = config_of(cls).storage_bits is not None
+    if wrapped:
+        name = lowering.storage_root(cls, name)
     return Lowered(
-        schema={"types": lowering.types},
+        schema={"version": 1, "types": lowering.types},
         root=name,
         classes=lowering.classes,
         host=lowering.host,
         context=lowering.params_of(cls),
         wrapped=wrapped,
+        host_parts=tuple(lowering.notes),
     )
 
 
@@ -264,6 +267,17 @@ class _Lowering:
         self.used: set[str] = set()
         self.classes: dict[str, Any] = {}
         self.host = Host()
+        # Host parts, in the order they were lowered.
+        self.notes: list[HostPart] = []
+        # The model being lowered, for the paths of its host parts.
+        self._model = ""
+
+    def note(self, kind: HostPartKind, what: str) -> None:
+        """Record a part only Python can run. ``what`` names its field
+        first (``"name: why"``) when it is in one."""
+        field_name, sep, why = what.partition(": ")
+        path = f"{self._model}.{field_name}" if sep else self._model
+        self.notes.append(HostPart(path, kind, why if sep else what))
 
     # -- names ---------------------------------------------------------------
 
@@ -281,6 +295,7 @@ class _Lowering:
                 "space",
                 "ref",
                 "either",
+                "host",
                 "bytes",
                 "bool",
                 "flag",
@@ -297,8 +312,7 @@ class _Lowering:
     def function(
         self, fn: Callable[[list[Any], dict[str, Any]], Any], what: str
     ) -> int:
-        if self.portable:
-            raise _NotPortable(what)
+        self.note("function", what)
         self.host.functions.append(fn)
         return len(self.host.functions) - 1
 
@@ -307,9 +321,9 @@ class _Lowering:
         decode: Callable[[Any, dict[str, Any]], Any],
         encode: Callable[[Any, dict[str, Any]], Any],
         what: str,
+        kind: HostPartKind = "conversion",
     ) -> int:
-        if self.portable:
-            raise _NotPortable(what)
+        self.note(kind, what)
         self.host.codecs.append((decode, encode))
         return len(self.host.codecs) - 1
 
@@ -340,6 +354,9 @@ class _Lowering:
         ]
         offsets = {s.offset_target: s for s in self._offset_targets(specs)}
         outer_order, self._current_order = self._current_order, order
+        outer_model, self._model = self._model, cls.__qualname__
+        if self.portable and getattr(cls, "__binal_validate__", None) is not None:
+            self.note("check", "its __binal_validate__ hook has no schema form")
         try:
             for spec in specs:
                 link = offsets.get(spec.name)
@@ -361,6 +378,7 @@ class _Lowering:
                 members.append({"seek": _call("max", _name(mark), end)})
         finally:
             self._current_order = outer_order
+            self._model = outer_model
         params = [{"name": _CONTEXT + n, "kind": "any"} for n in self.params_of(cls)]
         self.types[index] = {
             "name": name,
@@ -506,7 +524,10 @@ class _Lowering:
             )
 
         codec = self.codec(
-            decode, lambda _v, _s: b"", "context fields are supplied by Python"
+            decode,
+            lambda _v, _s: b"",
+            f"{name}: its value is supplied by Python",
+            kind="context",
         )
         return {
             "host": {
@@ -652,8 +673,8 @@ class _Lowering:
                     )
                 )
             else:
-                raise _NotPortable(
-                    f"{spec.name}: the constraint {c!r} has no schema form"
+                self.note(
+                    "check", f"{spec.name}: the constraint {c!r} has no schema form"
                 )
         return out
 
@@ -665,7 +686,7 @@ class _Lowering:
                 return self.lower_type(inner, path)
             case IntType(bits=bits, signed=signed, byte_order=order):
                 if bits > 128:
-                    return self.wide_int(bits, signed, order)
+                    return self.wide_int(bits, signed, order, path)
                 return _int(bits, signed, order if bits % 8 == 0 and bits > 8 else None)
             case FloatType(format=fmt, byte_order=order):
                 if fmt in _NATIVE_FLOATS:
@@ -1016,7 +1037,9 @@ class _Lowering:
             }
         }
 
-    def wide_int(self, bits: int, signed: bool, order: ByteOrderName | None) -> Json:
+    def wide_int(
+        self, bits: int, signed: bool, order: ByteOrderName | None, path: str
+    ) -> Json:
         if bits % 8:
             raise SchemaError(
                 f"a {bits}-bit integer that is not whole bytes is not supported by the runtime"
@@ -1029,7 +1052,9 @@ class _Lowering:
         def encode(value: Any, _s: dict[str, Any]) -> bytes:
             return int(value).to_bytes(bits // 8, resolved, signed=signed)
 
-        codec = self.codec(decode, encode, f"a {bits}-bit integer")
+        codec = self.codec(
+            decode, encode, f"{path}: a {bits}-bit integer, wider than the schema's 128"
+        )
         return {
             "host": {
                 "codec": codec,

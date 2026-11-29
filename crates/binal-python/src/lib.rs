@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use binal_core::{
-    Entry, Error, ErrorKind, Host, HostScope, HostValue, Limits, Phase, Program, SchemaError,
-    StructValue, Value,
+    Entry, Error, ErrorKind, Host, HostKind, HostScope, HostValue, Limits, Phase, Program,
+    SchemaError, StructValue, Value,
 };
 use num_bigint::BigInt;
 use pyo3::exceptions::PyTypeError;
@@ -777,6 +777,24 @@ impl Format {
             .detach(|| entry.encode_over(&base, &value))
             .map_err(|e| self.fail(py, &e))?;
         Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// The schema's host functions and conversions, as
+    /// `(type, field, kind, number)` with kind `"function"` or
+    /// `"conversion"`. Empty for a portable schema.
+    fn host_parts(&self) -> Vec<(String, String, &'static str, u32)> {
+        self.program
+            .schema()
+            .host_parts()
+            .into_iter()
+            .map(|p| {
+                let (kind, n) = match p.kind {
+                    HostKind::Function(n) => ("function", n),
+                    HostKind::Conversion(n) => ("conversion", n),
+                };
+                (p.type_name, p.field, kind, n)
+            })
+            .collect()
     }
 
     /// The encoded size in bytes if every value of `type_name` has the same size.

@@ -89,6 +89,8 @@ EXPECTED_ALL = [
     "Float80",
     "Float128",
     "Greedy",
+    "HostPart",
+    "HostPartKind",
     "IPv4",
     "IPv4Codec",
     "IPv6",
@@ -108,11 +110,13 @@ EXPECTED_ALL = [
     "MaxLength",
     "MinLength",
     "ModelLayout",
+    "NotPortableError",
     "NullTerminated",
     "Offset",
     "Padded",
     "Padding",
     "Pattern",
+    "PortableSchema",
     "Prefixed",
     "Q",
     "Range",
@@ -140,6 +144,8 @@ EXPECTED_ALL = [
     "ZigZag32",
     "ZigZag64",
     "__version__",
+    "export_schema",
+    "host_parts",
 ]
 
 #: Public submodules whose ``__all__`` is the source of truth for
@@ -156,6 +162,7 @@ PUBLIC_MODULES = [
     "layout",
     "limits",
     "model",
+    "portable",
     "schema",
     "types",
 ]
