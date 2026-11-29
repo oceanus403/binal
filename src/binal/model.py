@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import AsyncIterator, Buffer, Iterator, Mapping
+from collections.abc import AsyncIterator, Buffer, Iterable, Iterator, Mapping
 from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import (
@@ -23,7 +23,14 @@ from ._internal.context import check_context
 from ._internal.expr import EvalScope
 from ._internal.layout import build_layout
 from ._internal.limits_check import check_input_size, check_output_size
-from ._internal.runtime import decode_bytes, decode_into, encode_bytes, encode_into
+from ._internal.runtime import (
+    decode_bytes,
+    decode_into,
+    decode_many_bytes,
+    encode_bytes,
+    encode_into,
+    encode_many_bytes,
+)
 from ._internal.sizes import compute_field_layout, compute_fixed_size, derived_length
 from ._internal.spec import (
     PARAM_TYPES,
@@ -318,6 +325,47 @@ class BinaryModel:
                 reason="Unexpected trailing data",
             )
         return instance
+
+    @classmethod
+    def decode_many(cls, data: Buffer, *, context: Context = None) -> list[Self]:
+        """Decode records stored back to back that together span all of
+        ``data``, in one call.
+
+        Each record is decoded and validated as :meth:`decode` does one,
+        with the same ``context``. A failure's path names the record
+        (``Point[3].x``), and its offset counts from the start of
+        ``data``.
+        """
+        if not isinstance(data, bytes):
+            data = memoryview(data).cast("B")
+        check_input_size(len(data), config_of(cls).limits, path=cls.__name__)
+        try:
+            return decode_many_bytes(cls, data, context=check_context(cls, context))
+        except RecursionError as exc:
+            raise DecodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=cls.__name__,
+                reason="Maximum nesting depth exceeded",
+            ) from exc
+
+    @classmethod
+    def encode_many(cls, records: Iterable[Self]) -> bytes:
+        """Encode ``records`` one after another, in one call.
+
+        Each record is validated and encoded as :meth:`encode` does one;
+        a failure's path names the record (``Point[3].x``).
+        """
+        try:
+            data, ends = encode_many_bytes(cls, records)
+        except RecursionError as exc:
+            raise EncodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=cls.__name__,
+            ) from exc
+        limits = config_of(cls).limits
+        for i, (start, end) in enumerate(zip([0, *ends], ends, strict=False)):
+            check_output_size(end - start, limits, path=f"{cls.__name__}[{i}]")
+        return data
 
     @classmethod
     def open(cls, data: Buffer, *, context: Context = None) -> Document:

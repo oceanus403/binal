@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an independent reader and re-encoded to the original bytes.
 - `octal(bytes)` in schema expressions: the number written in ASCII
   octal digits, as tar headers store sizes.
+- `Model.decode_many(data)` and `Model.encode_many(records)` decode and
+  encode records stored back to back in one call, each validated as
+  `decode()` and `encode()` validate one; `Format.decode_many` and
+  `Format.encode_many` do the same for a schema's types. A failure's
+  path names the record (`Point[3].x`).
 
 ### Changed
 

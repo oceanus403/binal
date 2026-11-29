@@ -701,6 +701,26 @@ impl Format {
     fn fail(&self, py: Python<'_>, e: &Error) -> PyErr {
         fail_with(py, self.host.as_ref(), e)
     }
+
+    /// The error for record `record` of a sequence, which starts at
+    /// `start`: it says which record failed, and its offset counts from
+    /// the start of the input rather than of the record.
+    fn record_error(&self, py: Python<'_>, e: &Error, record: usize, start: usize) -> PyErr {
+        let err = self.fail(py, e);
+        let exc = err.value(py);
+        let offset = exc
+            .getattr("offset")
+            .ok()
+            .and_then(|o| o.extract::<usize>().ok());
+        // An exception a host function raised may refuse attributes; it
+        // is raised as it is.
+        let _ = exc.setattr("record", record);
+        let _ = exc.setattr("record_start", start);
+        if let Some(offset) = offset {
+            let _ = exc.setattr("offset", start + offset);
+        }
+        err
+    }
 }
 
 #[pymethods]
@@ -824,6 +844,87 @@ impl Format {
             .detach(|| entry.decode_prefix(data))
             .map_err(|e| self.fail(py, &e))?;
         Ok((to_python(py, &value, &self.bindings)?, consumed))
+    }
+
+    /// Decode records of `type_name` stored back to back, from `offset`
+    /// to the end of `data`, in one call. Returns the records, where
+    /// each one starts, and where decoding stopped: before the end only
+    /// when a record extends over no bytes, which would never progress.
+    /// A failure is raised with `record` (the record's index) and
+    /// `record_start` set, and its offset counted from the start of
+    /// `data`.
+    #[pyo3(signature = (type_name, data, *args, limits = None, offset = 0))]
+    fn decode_many<'py>(
+        &self,
+        py: Python<'py>,
+        type_name: &str,
+        data: &Bound<'py, PyAny>,
+        args: &Bound<'py, PyTuple>,
+        limits: Option<&Bound<'py, PyAny>>,
+        offset: usize,
+    ) -> PyResult<(Bound<'py, PyList>, Vec<usize>, usize)> {
+        let entry = self.entry(py, type_name, args, limits)?;
+        let data = input(data, offset)?;
+        let (values, starts, end, failure) = py.detach(|| {
+            let (mut values, mut starts, mut pos) = (Vec::new(), Vec::new(), 0);
+            while pos < data.len() {
+                match entry.decode_prefix(data.slice(pos..)) {
+                    Ok((_, 0)) => break,
+                    Ok((value, consumed)) => {
+                        values.push(value);
+                        starts.push(offset + pos);
+                        pos += consumed as usize;
+                    }
+                    Err(e) => return (values, starts, pos, Some(e)),
+                }
+            }
+            (values, starts, pos, None)
+        });
+        if let Some(e) = failure {
+            return Err(self.record_error(py, &e, values.len(), offset + end));
+        }
+        let records = values
+            .iter()
+            .map(|v| to_python(py, v, &self.bindings))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok((PyList::new(py, records)?, starts, offset + end))
+    }
+
+    /// Encode each of `values` as `type_name`, one after another, in one
+    /// call. Returns the bytes and where each record ends. A failure is
+    /// raised with `record` and `record_start` set, as `decode_many`
+    /// raises it.
+    #[pyo3(signature = (type_name, values, *args, limits = None))]
+    fn encode_many<'py>(
+        &self,
+        py: Python<'py>,
+        type_name: &str,
+        values: &Bound<'py, PyAny>,
+        args: &Bound<'py, PyTuple>,
+        limits: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
+        let entry = self.entry(py, type_name, args, limits)?;
+        let values = values
+            .try_iter()?
+            .map(|v| from_python(&v?, &self.bindings))
+            .collect::<PyResult<Vec<_>>>()?;
+        let result = py.detach(|| {
+            let (mut out, mut ends) = (Vec::new(), Vec::new());
+            for (i, value) in values.iter().enumerate() {
+                match entry.encode(value) {
+                    Ok(bytes) => {
+                        out.extend_from_slice(&bytes);
+                        ends.push(out.len());
+                    }
+                    Err(e) => return Err((i, out.len(), e)),
+                }
+            }
+            Ok((out, ends))
+        });
+        match result {
+            Ok((out, ends)) => Ok((PyBytes::new(py, &out), ends)),
+            Err((i, start, e)) => Err(self.record_error(py, &e, i, start)),
+        }
     }
 
     /// Like `decode_prefix`, also returning where each field of the root

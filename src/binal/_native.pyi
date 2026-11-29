@@ -1,6 +1,6 @@
 """Type stub for the Rust runtime extension (crates/binal-python)."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, final
 
 from .limits import Limits
@@ -37,6 +37,21 @@ class Format:
         limits: Limits | None = None,
         offset: int = 0,
     ) -> tuple[Any, int]: ...
+    def decode_many(
+        self,
+        type_name: str,
+        data: bytes | bytearray | memoryview,
+        *args: object,
+        limits: Limits | None = None,
+        offset: int = 0,
+    ) -> tuple[list[Any], list[int], int]: ...
+    def encode_many(
+        self,
+        type_name: str,
+        values: Iterable[object],
+        *args: object,
+        limits: Limits | None = None,
+    ) -> tuple[bytes, list[int]]: ...
     def decode_prefix_spans(
         self,
         type_name: str,

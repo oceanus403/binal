@@ -16,7 +16,7 @@ read past the record.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -173,6 +173,78 @@ def decode_bytes[ModelT: "BinaryModel"](
         _prefix_path(exc, cls.__name__)
         raise
     return _validated(rt, cls, value, data, args, 0, "", context), consumed
+
+
+def decode_many_bytes[ModelT: "BinaryModel"](
+    cls: type[ModelT],
+    data: bytes | memoryview,
+    *,
+    context: Mapping[str, Any] | None = None,
+) -> list[ModelT]:
+    """Decode ``cls`` records stored back to back over all of ``data``, in
+    one runtime call; each is validated as :func:`decode_bytes`
+    validates one."""
+    from .stream import ensure_progress
+
+    rt = runtime(cls)
+    args = rt.args(context)
+    try:
+        values, starts, end = rt.format.decode_many(
+            rt.root, data, *args, limits=rt.limits
+        )
+    except BinalError as exc:
+        raise _record_error(exc, cls.__name__) from None
+    if end < len(data):
+        ensure_progress(0, f"{cls.__name__}[{len(values)}]")
+    view = memoryview(data)
+    return [
+        _validated(
+            rt, cls, value, view[start:], args, start, f"{cls.__name__}[{i}]", context
+        )
+        for i, (value, start) in enumerate(zip(values, starts, strict=True))
+    ]
+
+
+def encode_many_bytes(
+    cls: type[BinaryModel], records: Iterable[BinaryModel]
+) -> tuple[bytes, list[int]]:
+    """Encode ``cls`` records one after another, in one runtime call when
+    they take no context; returns the bytes and where each record ends.
+    Each record is validated as :func:`encode_bytes` validates one."""
+    rt = runtime(cls)
+    items = list(records)
+    for i, record in enumerate(items):
+        if type(record) is not cls:
+            raise TypeError(
+                f"{cls.__name__}.encode_many takes {cls.__name__} instances; "
+                f"record {i} is {type(record).__name__}"
+            )
+        validate_model(record, path=f"{cls.__name__}[{i}]", phase="encode", offset=0)
+    if rt.context_fields:
+        # Each record supplies its own context: one call per record.
+        parts: list[bytes] = []
+        for i, record in enumerate(items):
+            try:
+                parts.append(encode_bytes(record)[0])
+            except (DecodeError, EncodeError, ValidationError) as exc:
+                name = cls.__name__
+                exc.path = f"{name}[{i}]{exc.path.removeprefix(name)}"
+                raise
+        ends = [sum(len(p) for p in parts[: i + 1]) for i in range(len(parts))]
+        return b"".join(parts), ends
+    values = [{"value": r} for r in items] if rt.lowered.wrapped else items
+    try:
+        return rt.format.encode_many(rt.root, values, *rt.args({}), limits=rt.limits)
+    except BinalError as exc:
+        raise _record_error(exc, cls.__name__) from None
+
+
+def _record_error(exc: BinalError, name: str) -> BinalError:
+    """A runtime error from one record of a sequence, its path naming the
+    record (``Point[3].x``). Its offset already counts from the start of
+    the sequence."""
+    record = getattr(exc, "record", None)
+    return _prefix_path(exc, name if record is None else f"{name}[{record}]")
 
 
 def _validated[ModelT: "BinaryModel"](

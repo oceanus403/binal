@@ -10,11 +10,6 @@ correctness first, then completeness, then performance.
 - **SQLite invariants.** Model the page count, freelist, and
   fragmentation counters so edited databases remain valid to SQLite.
 
-## Runtime and performance
-
-- **Batch APIs.** Decode and encode sequences of records in a single
-  call.
-
 ## Interoperability
 
 - **Bindings for additional languages**, built on the portable schema

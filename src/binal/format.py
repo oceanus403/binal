@@ -18,12 +18,13 @@ only the model it was lowered from supplies them.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import _native
 from ._native import Document, Reference
-from .errors import SchemaError
+from .errors import BinalError, DecodeError, EncodeError, SchemaError
 
 if TYPE_CHECKING:
     from .limits import Limits
@@ -95,6 +96,47 @@ class Format:
         it and how many bytes it extends over."""
         return self._native.decode_prefix(type_name, data, *args, limits=limits)
 
+    def decode_many(
+        self,
+        type_name: str,
+        data: bytes | bytearray | memoryview,
+        *args: object,
+        limits: Limits | None = None,
+    ) -> list[Any]:
+        """Decode ``type_name`` values stored back to back that together
+        span all of ``data``, in one call. A failure's path starts with
+        the record's index (``[3].x``), and its offset counts from the
+        start of ``data``."""
+        try:
+            values, _, end = self._native.decode_many(
+                type_name, data, *args, limits=limits
+            )
+        except BinalError as exc:
+            raise _in_record(exc) from None
+        if end < len(data):
+            raise DecodeError(
+                f"a {type_name} extends over no bytes, so the sequence never ends",
+                path=f"[{len(values)}]",
+                offset=end,
+                reason="No progress",
+            )
+        return values
+
+    def encode_many(
+        self,
+        type_name: str,
+        values: Iterable[object],
+        *args: object,
+        limits: Limits | None = None,
+    ) -> bytes:
+        """Encode each of ``values`` as ``type_name``, one after another,
+        in one call. A failure's path starts with the record's index."""
+        try:
+            data, _ = self._native.encode_many(type_name, values, *args, limits=limits)
+        except BinalError as exc:
+            raise _in_record(exc) from None
+        return data
+
     def encode(
         self,
         type_name: str,
@@ -130,3 +172,11 @@ class Format:
 
     def __repr__(self) -> str:
         return f"Format(types={list(self.types)!r})"
+
+
+def _in_record(exc: BinalError) -> BinalError:
+    """The error with its path under the index of the record that failed."""
+    record = getattr(exc, "record", None)
+    if record is not None and isinstance(exc, DecodeError | EncodeError):
+        exc.path = f"[{record}].{exc.path}" if exc.path else f"[{record}]"
+    return exc
