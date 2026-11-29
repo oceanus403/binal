@@ -204,7 +204,7 @@ impl<'p> Entry<'p> {
     pub fn decode_prefix(&self, data: impl Into<Bytes>) -> Result<(Value, u64), Error> {
         let mut doc = self.open(data)?;
         let root = std::mem::replace(&mut doc.root, Value::None);
-        let value = doc.decoder.expand(root)?;
+        let value = doc.decoder.take_expanded(root)?;
         doc.decoder.resolve_all()?;
         Ok((value, doc.decoder.extent()))
     }
@@ -217,7 +217,7 @@ impl<'p> Entry<'p> {
     ) -> Result<(Value, u64, Vec<FieldSpan>), Error> {
         let mut doc = self.open(data)?;
         let root = std::mem::replace(&mut doc.root, Value::None);
-        let value = doc.decoder.expand(root)?;
+        let value = doc.decoder.take_expanded(root)?;
         doc.decoder.resolve_all()?;
         let spans = doc
             .decoder

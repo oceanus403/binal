@@ -274,17 +274,16 @@ impl StructValue {
             .map(|(_, v)| v)
     }
 
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        self.fields.iter_mut().map(|(_, v)| v)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.fields.iter().map(|(n, v)| (&**n, v))
     }
 
     pub fn len(&self) -> usize {
         self.fields.len()
-    }
-
-    /// The fields and the type name.
-    pub(crate) fn into_parts(self) -> (Fields, Option<Arc<str>>) {
-        (self.fields, self.ty)
     }
 
     pub fn is_empty(&self) -> bool {

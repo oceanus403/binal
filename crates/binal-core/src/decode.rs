@@ -336,6 +336,11 @@ impl Order {
 /// Converts the bytes of one scalar array element to its value.
 type ScalarConvert<'a> = &'a dyn Fn(&[u8], ByteOrder) -> Value;
 
+/// Whether a value is or may contain a reference.
+fn may_hold_refs(v: &Value) -> bool {
+    matches!(v, Value::Ref(_) | Value::Array(_) | Value::Struct(_))
+}
+
 impl<'p> Decoder<'p> {
     pub fn new(prog: &'p Program, input: Bytes, limits: Limits) -> Self {
         let root_input = input.clone();
@@ -1192,24 +1197,31 @@ impl<'p> Decoder<'p> {
 
     /// The value with every reference replaced by its object, read on
     /// demand. Shared objects are copied; a cycle is an error.
-    pub fn expand(&mut self, value: Value) -> Result<Value, Error> {
+    ///
+    /// Objects are moved out of the decoder, not copied: afterwards it
+    /// no longer holds their values, so this is for a decode that keeps
+    /// only the expanded value.
+    pub fn take_expanded(&mut self, mut value: Value) -> Result<Value, Error> {
         // Without objects the value holds no references: nothing to do.
         if self.objects.is_empty() {
             return Ok(value);
         }
         let mut budget = self.limits.max_collection_size;
-        self.expand_inner(value, &mut Vec::new(), &mut budget)
+        let mut expanded = HashMap::new();
+        self.expand_in_place(&mut value, &mut Vec::new(), &mut budget, &mut expanded)?;
+        Ok(value)
     }
 
-    fn expand_inner(
+    fn expand_in_place(
         &mut self,
-        value: Value,
+        value: &mut Value,
         stack: &mut Vec<usize>,
         budget: &mut u64,
-    ) -> Result<Value, Error> {
-        Ok(match value {
+        expanded: &mut HashMap<usize, Value>,
+    ) -> Result<(), Error> {
+        match value {
             Value::Ref(ObjectId(id)) => {
-                let id = self.resolve(id)?;
+                let id = self.resolve(*id)?;
                 if stack.contains(&id) {
                     let o = self.object(id).expect("resolved");
                     return Err(invalid(format!(
@@ -1227,31 +1239,40 @@ impl<'p> Decoder<'p> {
                     }));
                 }
                 *budget -= 1;
+                // A shared object is expanded once; later references copy
+                // the result.
+                if let Some(done) = expanded.get(&id) {
+                    *value = done.clone();
+                    return Ok(());
+                }
+                let Slot::Done(object) = &mut self.objects[id] else {
+                    unreachable!("resolved")
+                };
+                let mut inner = std::mem::replace(&mut object.value, Value::None);
                 stack.push(id);
-                let inner = self.object(id).expect("resolved").value.clone();
-                let expanded = self.expand_inner(inner, stack, budget);
+                let result = self.expand_in_place(&mut inner, stack, budget, expanded);
                 stack.pop();
-                expanded?
+                result?;
+                expanded.insert(id, inner.clone());
+                *value = inner;
             }
-            Value::Array(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|v| self.expand_inner(v.clone(), stack, budget))
-                    .collect::<Result<_, _>>()?,
-            ),
+            Value::Array(items) => {
+                // Only elements that can hold references are visited, so
+                // an array of scalars is neither copied nor walked.
+                if items.iter().any(may_hold_refs) {
+                    for item in Arc::make_mut(items).iter_mut() {
+                        self.expand_in_place(item, stack, budget, expanded)?;
+                    }
+                }
+            }
             Value::Struct(s) => {
-                let mut out = StructValue::with_capacity(s.len());
-                let (fields, ty) = s.into_parts();
-                if let Some(ty) = ty {
-                    out.set_type(ty);
+                for item in s.values_mut() {
+                    self.expand_in_place(item, stack, budget, expanded)?;
                 }
-                for (name, v) in fields {
-                    out.push(name, self.expand_inner(v, stack, budget)?);
-                }
-                Value::Struct(out)
             }
-            other => other,
-        })
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The rest of the region, as bytes sharing the input.
