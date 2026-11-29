@@ -5,8 +5,10 @@
 // are b-trees of pages: interior pages point to child pages, leaf pages
 // hold rows as records. Decode a table by its root page with `Table`.
 //
-// Covered: table b-trees with payloads that fit in their page. Index
-// b-trees and overflow pages are rejected by checks, not misread.
+// Covered: table b-trees, including payloads larger than a page, whose
+// tail continues in a chain of overflow pages: the record is gathered
+// from the bytes in the page and the chain. Index b-trees are rejected
+// by a check, not misread.
 
 struct Database {
     byte_order big,
@@ -66,7 +68,7 @@ struct Page(first: bool, page_size: int, usable: int) {
 
 type Cell(type: int, page_size: int, usable: int) = match type {
     5 => InteriorCell(page_size, usable),
-    13 => LeafCell(usable),
+    13 => LeafCell(page_size, usable),
 }
 
 struct InteriorCell(page_size: int, usable: int) {
@@ -74,11 +76,26 @@ struct InteriorCell(page_size: int, usable: int) {
     key: sqlite_varint,
 }
 
-struct LeafCell(usable: int) {
-    // Larger payloads spill to overflow pages, which are not covered.
-    payload_size: sqlite_varint where payload_size <= usable - 35,
+struct LeafCell(page_size: int, usable: int) {
+    payload_size: sqlite_varint = sizeof(record),
     rowid: sqlite_varint,
-    record: Record size payload_size,
+    // How much of the payload the page holds (file format, section 1.6);
+    // the rest continues in overflow pages.
+    let max_local = usable - 35,
+    let min_local = (usable - 12) * 32 / 255 - 23,
+    let spill = min_local + (payload_size - min_local) % (usable - 4),
+    let local = payload_size <= max_local ? payload_size : spill <= max_local ? spill : min_local,
+    local_payload: bytes size local,
+    overflow: ref(u32, base -page_size, unit page_size) Overflow(payload_size - local, page_size, usable) if payload_size > local,
+    record: space Record gather(local_payload, follow(overflow, content, next, usable - 4)),
+}
+
+// An overflow page: the number of the next one (0 ends the chain) and
+// as much of the remaining payload as fits.
+struct Overflow(remaining: int, page_size: int, usable: int) {
+    byte_order big,
+    next: ref(u32, base -page_size, unit page_size, null 0) Overflow(remaining - (usable - 4), page_size, usable),
+    content: bytes size min(remaining, usable - 4),
 }
 
 struct Record {

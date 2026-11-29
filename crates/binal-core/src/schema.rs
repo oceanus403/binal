@@ -230,6 +230,11 @@ pub enum Type {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codec: Option<Codec>,
         inner: Box<Type>,
+        /// When given, the space is **gathered**: its bytes are these
+        /// pieces, stored elsewhere, concatenated. It occupies no bytes
+        /// where it is declared.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gather: Vec<Piece>,
     },
     /// A reference: an integer address of an object stored elsewhere.
     Ref(Box<RefType>),
@@ -274,6 +279,19 @@ pub struct RefType {
     /// not the same object.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub intern: bool,
+}
+
+/// One piece of a gathered space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Piece {
+    /// The bytes of an earlier `bytes` field.
+    Field(String),
+    /// A chain of objects: the reference `field` points to the first,
+    /// each contributes its `content` bytes, and its `next` reference
+    /// points to the following one (null ends the chain). Encoding fills
+    /// the chain in pieces of `chunk` bytes.
+    Follow { field: String, content: String, next: String, chunk: Expr },
 }
 
 /// A reversible transformation of a space's bytes.

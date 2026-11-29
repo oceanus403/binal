@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::compile::{Body, CArg, CCount, CExpr, CFrame, FieldPlan, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
+use crate::compile::{Body, CArg, CCount, CExpr, CFrame, CPiece, FieldPlan, GatherNode, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
 use crate::error::{Error, ErrorKind, Limits, Phase};
 use crate::eval::{EvalError, EvalResult, Facts, eval, to_u64, truth, values_equal};
 use crate::io::Reader;
@@ -162,6 +162,8 @@ pub(crate) struct Frame {
     start: u64,
     /// The address space the struct is read from.
     space: usize,
+    /// The size of each gathered space read: what `sizeof` gives for it.
+    gathered: Vec<(usize, u64)>,
 }
 
 impl Frame {
@@ -174,6 +176,7 @@ impl Frame {
             space_cells: space_slots.iter().map(|&s| (s, Rc::new(Cell::new(None)))).collect(),
             start,
             space,
+            gathered: Vec::new(),
         }
     }
 
@@ -211,6 +214,9 @@ impl Facts for Scope<'_> {
         self.frame.start
     }
     fn sizeof(&self, slot: usize) -> EvalResult<u64> {
+        if let Some((_, size)) = self.frame.gathered.iter().find(|(s, _)| *s == slot) {
+            return Ok(*size);
+        }
         let (s, e) = self.span(slot)?;
         Ok(e.div_ceil(8) - s / 8)
     }
@@ -420,6 +426,13 @@ impl<'p> Decoder<'p> {
                 return Ok(());
             }
         }
+        if let Node::Gather(g) = &field.node {
+            let (value, size) = self.decode_gather(g, frame, r, order)?;
+            frame.values[slot] = value;
+            frame.spans[slot] = Some((r.pos, r.pos));
+            frame.gathered.push((slot, size));
+            return Ok(());
+        }
         let mut cursor = match &field.position {
             Some(pos) => {
                 let at = self.eval_u64(pos, frame, None, "the position")?;
@@ -563,6 +576,7 @@ impl<'p> Decoder<'p> {
             }
             Node::Space { codec, inner } => self.decode_space(*codec, inner, r, frame, index, order)?,
             Node::Ref(node) => self.decode_ref(node, r, frame, index, order)?,
+            Node::Gather(_) => unreachable!("a gathered space is a field's whole type, read by its field"),
             Node::Enum { id } => {
                 let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
                 let raw = self.decode_node(&Node::Int(plan.repr), r, frame, index, order)?;
@@ -613,6 +627,68 @@ impl<'p> Decoder<'p> {
         self.extents[id] = self.extents[id].max(sub.byte_pos());
         self.last_space = Some(id);
         Ok(value)
+    }
+
+    /// Assemble a gathered space from its pieces and read its value.
+    /// Chained pieces are read one object at a time, so a chain of any
+    /// length does not recurse.
+    fn decode_gather(&mut self, g: &GatherNode, frame: &Frame, r: &Reader, order: Order) -> Result<(Value, u64), Error> {
+        let mut data = Vec::new();
+        let limit = self.limits.max_input_size;
+        let mut push = |bytes: &[u8]| -> Result<(), Error> {
+            if (data.len() + bytes.len()) as u64 > limit {
+                return Err(err(ErrorKind::Limit { limit: "max_input_size", max: limit, actual: (data.len() + bytes.len()) as u64 }));
+            }
+            data.extend_from_slice(bytes);
+            Ok(())
+        };
+        for piece in &g.pieces {
+            match piece {
+                CPiece::Field(slot) => match &frame.values[*slot] {
+                    Value::Bytes(b) => push(b)?,
+                    Value::None => {}
+                    other => return Err(invalid(format!("a piece is bytes, not {}", other.kind()))),
+                },
+                CPiece::Follow { slot, content, next, .. } => {
+                    let mut link = frame.values[*slot].clone();
+                    let mut seen = std::collections::HashSet::new();
+                    while let Value::Ref(ObjectId(id)) = link {
+                        let id = self.resolve(id)?;
+                        if !seen.insert(id) || seen.len() as u64 > self.limits.max_collection_size {
+                            return Err(invalid("the chain of pieces loops back on itself"));
+                        }
+                        let object = &self.object(id).expect("resolved").value;
+                        match object.get(content) {
+                            Some(Value::Bytes(b)) => push(b)?,
+                            _ => return Err(invalid(format!("a chained piece has no `{content}` bytes"))),
+                        }
+                        link = object.get(next).cloned().unwrap_or(Value::None);
+                    }
+                }
+            }
+        }
+        let size = data.len() as u64;
+        let at = r.byte_pos();
+        let data = match g.codec {
+            None => Bytes::from(data),
+            Some(codec) => Bytes::from(crate::codec::decode(codec, &data, self.limits.max_input_size).map_err(|m| invalid(m).at(at))?),
+        };
+        let args = self.eval_args(&g.args, frame, None)?;
+        let id = self.spaces.len();
+        self.spaces.push(data.clone());
+        self.stored.push(data.clone());
+        self.space_keys.push((self.owner, self.path.clone()));
+        self.extents.push(0);
+        let outer = (std::mem::replace(&mut self.input, data), self.space);
+        self.space = id;
+        let mut sub = Reader::new(self.input.len() as u64);
+        sub.bit_order = r.bit_order;
+        let result = self.decode_type(g.target, args, &mut sub, order);
+        self.space = outer.1;
+        self.input = outer.0;
+        let value = result?;
+        self.extents[id] = self.extents[id].max(sub.byte_pos());
+        Ok((value, size))
     }
 
     /// Read a reference: its object is recorded, to be read later.
@@ -731,6 +807,12 @@ impl<'p> Decoder<'p> {
             Slot::Done(o) => Some((i, o)),
             _ => None,
         })
+    }
+
+    pub fn set_object_value(&mut self, id: usize, value: Value) {
+        if let Slot::Done(o) = &mut self.objects[id] {
+            o.value = value;
+        }
     }
 
     pub fn object(&self, id: usize) -> Option<&Object> {

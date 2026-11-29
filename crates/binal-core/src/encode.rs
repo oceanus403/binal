@@ -38,14 +38,14 @@ use std::rc::Rc;
 
 use bytes::Bytes;
 
-use crate::compile::{Body, CArg, CCount, CExpr, CFrame, FieldPlan, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
+use crate::compile::{Body, CArg, CCount, CExpr, CFrame, CPiece, FieldPlan, GatherNode, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
 use crate::decode::{Owner, STACK_GROWTH, STACK_RED_ZONE, Seg, SpaceKey, byte_order_value};
 use crate::error::{Error, ErrorKind, Limits, Phase};
 use crate::eval::{EvalError, EvalResult, Facts, eval, to_u64, truth, values_equal};
 use crate::io::Writer;
 use crate::scalar;
 use crate::schema::{BitOrder, ByteOrder, IntType};
-use crate::value::{ObjectId, Value};
+use crate::value::{ObjectId, StructValue, Value};
 
 fn err(kind: ErrorKind) -> Error {
     Error::new(Phase::Encode, kind)
@@ -81,6 +81,9 @@ struct EFrame<'p> {
     start: u64,
     /// The level (address space) the struct is written in.
     level: usize,
+    /// For each gathered space: its stored bytes, and how many of them
+    /// the pieces written so far took.
+    gathers: Vec<(usize, Vec<u8>, usize)>,
     /// `None` for the frame of a type alias, which has no fields.
     plan: Option<&'p StructPlan>,
 }
@@ -284,6 +287,9 @@ impl Facts for Scope<'_, '_> {
         self.frame.start
     }
     fn sizeof(&self, slot: usize) -> EvalResult<u64> {
+        if let Some((_, data, _)) = self.frame.gathers.iter().find(|(s, ..)| *s == slot) {
+            return Ok(data.len() as u64);
+        }
         if let Some((s, e)) = self.frame.spans[slot] {
             return Ok(e.div_ceil(8) - s / 8);
         }
@@ -468,6 +474,7 @@ impl<'p> Encoder<'p> {
                     space_cells: Vec::new(),
                     start: self.cur.w.byte_pos(),
                     level: self.cur.id,
+                    gathers: Vec::new(),
                     plan: None,
                 }));
                 self.encode_node(node, value, &frame, None, order)
@@ -509,8 +516,21 @@ impl<'p> Encoder<'p> {
             space_cells: plan.space_slots.iter().map(|&s| (s, Rc::new(RefCell::new(SpaceState::NotYet)))).collect(),
             start: self.cur.w.byte_pos(),
             level: self.cur.id,
+            gathers: Vec::new(),
             plan: Some(plan),
         }));
+        // A gathered space is encoded first: its bytes are what its
+        // pieces, which come before it, will hold.
+        for (slot, f) in plan.fields.iter().enumerate() {
+            if let Node::Gather(g) = &f.node {
+                let value = frame.borrow().values[slot].clone();
+                if value.is_none() {
+                    continue;
+                }
+                let data = self.gather_bytes(g, &value, &frame, inherited).map_err(|e| e.within(&f.name))?;
+                frame.borrow_mut().gathers.push((slot, data, 0));
+            }
+        }
         let entry_bit_order = self.cur.w.bit_order;
         let mut order = inherited;
         for member in &plan.members {
@@ -584,6 +604,13 @@ impl<'p> Encoder<'p> {
             }
             frame.borrow_mut().known[slot] = true;
             return Ok(());
+        }
+        if let Node::Gather(_) = &field.node {
+            return self.finish_gather(slot, frame);
+        }
+        let piece_of = frame.borrow().plan.and_then(|p| p.piece_of[slot]);
+        if let Some(gslot) = piece_of {
+            self.fill_piece(gslot, slot, frame)?;
         }
         if field.value.is_none() && !frame.borrow().given[slot] && !is_pool(&field.node) {
             return Err(wrong("a value is required"));
@@ -758,6 +785,7 @@ impl<'p> Encoder<'p> {
                 self.encode_space(*codec, inner, value, frame, index, order, cell)
             }
             Node::Ref(node) => self.encode_ref(node, value, frame, index, order),
+            Node::Gather(_) => unreachable!("a gathered space is a field's whole type, written by its field"),
             Node::Enum { id } => {
                 let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
                 let raw = match value {
@@ -837,6 +865,122 @@ impl<'p> Encoder<'p> {
             (Some(codec), _) => crate::codec::encode(codec, &bytes),
         };
         self.write_limited(&stored)
+    }
+
+    /// The stored bytes of a gathered space's value: encoded as its own
+    /// address space, then through its codec.
+    fn gather_bytes(&mut self, g: &'p GatherNode, value: &Value, frame: &FrameRef<'p>, order: Order) -> Result<Vec<u8>, Error> {
+        let args = self.eval_args(&g.args, frame, None)?;
+        let mut scratch = Encoder::new(self.prog, self.limits);
+        scratch.cur.w.bit_order = self.cur.w.bit_order;
+        scratch.encode_type(g.target, args, value, order)?;
+        scratch.finish_level()?;
+        let bytes = scratch.into_bytes();
+        Ok(match g.codec {
+            None => bytes,
+            Some(codec) => crate::codec::encode(codec, &bytes),
+        })
+    }
+
+    /// Give a piece of a gathered space its share of the space's bytes.
+    fn fill_piece(&mut self, gslot: usize, slot: usize, frame: &FrameRef<'p>) -> Result<(), Error> {
+        let plan = frame.borrow().plan();
+        let Node::Gather(g) = &plan.fields[gslot].node else { unreachable!() };
+        let piece = g.pieces.iter().find(|p| matches!(p, CPiece::Field(s) | CPiece::Follow { slot: s, .. } if *s == slot)).expect("planned");
+        let Some(gi) = frame.borrow().gathers.iter().position(|(s, ..)| *s == gslot) else {
+            return Err(wrong(format!("the gathered space `{}` this piece holds has no value", plan.fields[gslot].name)));
+        };
+        let value = match piece {
+            CPiece::Field(_) => {
+                // A sized piece holds as much as its size says; an
+                // unsized one holds the rest.
+                let take = match &plan.fields[slot].node {
+                    Node::Framed { frame: CFrame::Size(e), .. } => Some(to_u64(&self.eval_now(e, frame, None)?, "the piece size").map_err(from_eval)? as usize),
+                    Node::Bytes => None,
+                    _ => return Err(err(ErrorKind::Unsupported("a piece of a gathered space is `bytes` or `bytes size n`".into()))),
+                };
+                let mut f = frame.borrow_mut();
+                let (_, data, used) = &mut f.gathers[gi];
+                let remaining = data.len() - *used;
+                let n = take.unwrap_or(remaining);
+                if n > remaining {
+                    return Err(wrong(format!("the piece holds {n} bytes, but only {remaining} of the gathered space remain")));
+                }
+                let chunk = data[*used..*used + n].to_vec();
+                *used += n;
+                Value::bytes(chunk)
+            }
+            CPiece::Follow { content, next, chunk, .. } => {
+                let size = to_u64(&self.eval_now(chunk, frame, None)?, "the chunk size").map_err(from_eval)? as usize;
+                if size == 0 {
+                    return Err(wrong("the chunk size is zero"));
+                }
+                let rest = {
+                    let mut f = frame.borrow_mut();
+                    let (_, data, used) = &mut f.gathers[gi];
+                    let rest = data[*used..].to_vec();
+                    *used = data.len();
+                    rest
+                };
+                let given = frame.borrow().values[slot].clone();
+                // An unchanged chain keeps its objects, and so its pages.
+                if self.chain_holds(&given, content, next, &rest) {
+                    given
+                } else {
+                    let mut link = Value::None;
+                    for piece in rest.chunks(size).rev() {
+                        link = StructValue::new().with(content, Value::bytes(piece.to_vec())).with(next, link).into();
+                    }
+                    link
+                }
+            }
+        };
+        let mut f = frame.borrow_mut();
+        f.values[slot] = value;
+        f.given[slot] = true;
+        f.known[slot] = true;
+        Ok(())
+    }
+
+    /// Whether a document's chain already holds exactly `data`.
+    fn chain_holds(&self, link: &Value, content: &str, next: &str, data: &[u8]) -> bool {
+        let Some(doc) = &self.document else {
+            return false;
+        };
+        let mut link = link.clone();
+        let mut offset = 0;
+        let mut steps = 0;
+        while let Value::Ref(ObjectId(id)) = link {
+            let id = doc.canonical.get(id).copied().unwrap_or(id);
+            let Some(Some((value, _))) = doc.objects.get(id) else {
+                return false;
+            };
+            let Some(Value::Bytes(piece)) = value.get(content) else {
+                return false;
+            };
+            if !data[offset..].starts_with(piece) || steps > doc.objects.len() {
+                return false;
+            }
+            offset += piece.len();
+            steps += 1;
+            link = value.get(next).cloned().unwrap_or(Value::None);
+        }
+        link.is_none() && offset == data.len()
+    }
+
+    /// A gathered space's own position holds nothing; its pieces must
+    /// have taken all of its bytes.
+    fn finish_gather(&mut self, slot: usize, frame: &FrameRef<'p>) -> Result<(), Error> {
+        let mut f = frame.borrow_mut();
+        if let Some((_, data, used)) = f.gathers.iter().find(|(s, ..)| *s == slot)
+            && *used != data.len()
+        {
+            return Err(wrong(format!("the pieces hold {used} of the gathered space's {} bytes", data.len())));
+        }
+        let at = self.cur.w.pos;
+        f.spans[slot] = Some((at, at));
+        f.known[slot] = true;
+        Ok(())
     }
 
     /// Reserve a reference's storage and allocate its object.
@@ -1512,7 +1656,7 @@ fn is_pool(node: &Node) -> bool {
 
 fn contains_space(node: &Node) -> bool {
     match node {
-        Node::Space { .. } => true,
+        Node::Space { .. } | Node::Gather(_) => true,
         Node::Framed { inner, .. } => contains_space(inner),
         _ => false,
     }

@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use binal_core::{Program, Value};
+use binal_core::{ObjectId, Program, Value};
 use serde_json::Value as Json;
 
 fn root() -> PathBuf {
@@ -332,4 +332,79 @@ fn sqlite() {
     let database = p.entry("Database").unwrap();
     let mut doc = database.open(data.clone()).unwrap();
     assert_eq!(database.encode_document(&mut doc).unwrap(), data);
+}
+
+#[test]
+fn sqlite_overflow_pages() {
+    let p = schema("sqlite");
+    let (data, exp) = fixture("overflow.sqlite");
+    let db = p.entry("Database").unwrap().decode_prefix(data.clone()).unwrap_or_else(|e| panic!("{e}")).0;
+    let mut schema_cells = Vec::new();
+    leaf_cells(at(&db, "schema"), &mut schema_cells);
+    let root = row(schema_cells[0]).1[3].as_i64().unwrap() as i128;
+    let table = p
+        .entry("Table")
+        .unwrap()
+        .with_args(vec![Value::Int(root), Value::Int(512), Value::Int(512)])
+        .unwrap();
+    let tree = table.decode_prefix(data.clone()).unwrap_or_else(|e| panic!("{e}")).0;
+    let mut cells = Vec::new();
+    leaf_cells(at(&tree, "root_page"), &mut cells);
+    let expected = exp["rows"].as_array().unwrap();
+    assert_eq!(cells.len(), expected.len());
+    for (cell, e) in cells.iter().zip(expected) {
+        let (rowid, mut values) = row(cell);
+        values[0] = Json::from(rowid as i64);
+        assert_eq!(&Json::from(values), e, "row {rowid}");
+    }
+    assert!(cells.iter().filter(|c| !at(c, "overflow").is_none()).count() >= 6, "most rows overflow");
+    // Unchanged, the document re-encodes to the same file: every chain
+    // keeps its pages.
+    let mut doc = table.open(data.clone()).unwrap();
+    assert_eq!(table.encode_document(&mut doc).unwrap(), data);
+}
+
+/// Growing a row rebuilds its overflow chain: the edited document
+/// decodes to the new row and leaves the others intact. (The result is
+/// not yet a database SQLite accepts: SQLite's own allocator invariants
+/// -- the page count, the free-page list, per-page fragmentation -- are
+/// not modelled, so new pages are appended and old ones are not freed.)
+#[test]
+fn sqlite_overflow_chains_are_rebuilt_when_a_row_grows() {
+    let p = schema("sqlite");
+    let (data, _) = fixture("overflow.sqlite");
+    // The table's root page, from the schema.
+    let table = p.entry("Table").unwrap().with_args(vec![Value::Int(2), Value::Int(512), Value::Int(512)]).unwrap();
+    let mut doc = table.open(data.clone()).unwrap();
+    doc.resolve_all().unwrap();
+    // Find the leaf cell of row 3 and give it a longer body.
+    let long = "grown ".repeat(700);
+    let mut edited = None;
+    let ids: Vec<ObjectId> = doc.objects().map(|(id, _)| id).collect();
+    for id in ids {
+        let o = doc.object(id).unwrap();
+        if o.value.get("rowid") == Some(&Value::Int(3)) {
+            let mut cell = o.value.clone();
+            let Value::Struct(c) = &mut cell else { panic!() };
+            let Some(Value::Struct(mut record)) = c.get("record").cloned() else { panic!() };
+            let Some(Value::Array(mut values)) = record.get("values").cloned() else { panic!() };
+            values[1] = Value::Str(long.clone());
+            record.insert("values", Value::Array(values));
+            let Some(Value::Array(mut types)) = record.get("serial_types").cloned() else { panic!() };
+            types[1] = Value::Int(long.len() as i128 * 2 + 13);
+            record.insert("serial_types", Value::Array(types));
+            c.insert("record", Value::Struct(record));
+            edited = Some((id, cell));
+            break;
+        }
+    }
+    let (id, cell) = edited.expect("row 3 is a leaf cell");
+    doc.set_object(id, cell).unwrap();
+    let out = table.encode_document(&mut doc).unwrap();
+    let tree = table.decode_prefix(out).unwrap_or_else(|e| panic!("{e}")).0;
+    let mut cells = Vec::new();
+    leaf_cells(at(&tree, "root_page"), &mut cells);
+    let body = |rowid: i128| -> Json { row(cells.iter().find(|c| int(c, "rowid") == rowid).unwrap()).1[1].clone() };
+    assert_eq!(body(3), Json::from(long));
+    assert!(body(4).as_str().unwrap().starts_with("<4>"));
 }

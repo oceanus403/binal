@@ -404,3 +404,61 @@ fn spaces_are_matched_by_identity_not_position() {
     let mut doc = e.open(data.clone()).unwrap();
     assert_eq!(e.encode_document(&mut doc).unwrap(), data);
 }
+
+// -- Gathered spaces ---------------------------------------------------
+
+const CHAINED: &str = "
+    struct Piece { byte_order big, next: ref(u8, null 0) Piece, content: bytes prefix u8 }
+    struct Payload { byte_order big, count: u8 = len(items), items: [u16; count] }
+    struct File {
+        byte_order big,
+        total: u8 = sizeof(payload),
+        head: bytes size min(total, 3),
+        chain: ref(u8) Piece if total > 3,
+        payload: space Payload gather(head, follow(chain, content, next, 2)),
+    }
+";
+
+#[test]
+fn a_space_gathered_from_a_field_and_a_chain() {
+    let p = program(CHAINED);
+    let e = p.entry("File").unwrap();
+    let file: Value = s().with("payload", s().with("items", ints(&[0x0102, 0x0304, 0x0506]))).into();
+    let bytes = e.encode(&file).unwrap();
+    // 7 payload bytes: 3 in `head`, then pieces of 2, 2, 0... chained.
+    assert_eq!(bytes[0], 7);
+    assert_eq!(&bytes[1..4], &[3, 0x01, 0x02]);
+    let back = e.decode(bytes.clone()).unwrap();
+    assert_eq!(back.get("payload").unwrap().get("items"), Some(&ints(&[0x0102, 0x0304, 0x0506])));
+    // As a document it re-encodes exactly, chain included.
+    let mut doc = e.open(bytes.clone()).unwrap();
+    assert_eq!(e.encode_document(&mut doc).unwrap(), bytes);
+    // A small payload fits in `head`: no chain at all.
+    let small: Value = s().with("payload", s().with("items", ints(&[7]))).into();
+    let bytes = e.encode(&small).unwrap();
+    assert_eq!(bytes, [3, 1, 0, 7]);
+    assert_eq!(e.decode(bytes).unwrap().get("payload").unwrap().get("items"), Some(&ints(&[7])));
+}
+
+#[test]
+fn a_looping_chain_is_rejected() {
+    let p = program(CHAINED);
+    // head = 3 bytes, chain at 5 pointing to itself.
+    let data = vec![9, 3, 0, 0, 5, 5, 2, 0, 0];
+    let err = p.entry("File").unwrap().decode(data).unwrap_err();
+    assert!(err.to_string().contains("loops"), "{err}");
+}
+
+#[test]
+fn gathered_spaces_are_checked_at_compile_time() {
+    let cases = [
+        ("struct P { next: ref(u8, null 0) P, content: bytes } struct S { a: [space P gather(x); 1] }", "whole type"),
+        ("struct P { a: u8 } struct S { x: u8, g: space P gather(x) }", "must be `bytes`"),
+        ("struct P { a: u8 } struct S { g: space P gather(x), x: bytes }", "earlier field"),
+        ("struct P(n: int) { a: u8 } struct S { x: bytes size 1, g: space P(x) gather(x) }", "parameters and constants"),
+    ];
+    for (src, needle) in cases {
+        let err = Program::from_source(src).unwrap_err();
+        assert!(err.message.contains(needle), "{src}: {}", err.message);
+    }
+}

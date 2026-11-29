@@ -72,6 +72,8 @@ pub(crate) struct StructPlan {
     /// Slots of fields that are address spaces, which references and
     /// space arguments can name.
     pub space_slots: Vec<usize>,
+    /// For each slot that is a piece of a gathered space: that space's slot.
+    pub piece_of: Vec<Option<usize>>,
     /// Fields with a computed value or checks, verified after decoding.
     pub has_deferred: bool,
 }
@@ -140,6 +142,24 @@ pub(crate) enum Node {
     Framed { inner: Box<Node>, frame: CFrame },
     Space { codec: Option<Codec>, inner: Box<Node> },
     Ref(Box<RefNode>),
+    /// A gathered space: a field's whole type, occupying no bytes.
+    Gather(Box<GatherNode>),
+}
+
+#[derive(Debug)]
+pub(crate) struct GatherNode {
+    pub codec: Option<Codec>,
+    pub target: TypeId,
+    /// Arguments read only parameters and constants: the target is
+    /// encoded before the struct's first piece is written.
+    pub args: Vec<CArg>,
+    pub pieces: Vec<CPiece>,
+}
+
+#[derive(Debug)]
+pub(crate) enum CPiece {
+    Field(usize),
+    Follow { slot: usize, content: Arc<str>, next: Arc<str>, chunk: CExpr },
 }
 
 #[derive(Debug)]
@@ -315,6 +335,8 @@ struct Slot {
     kind: Kind,
     is_let: bool,
     is_space: bool,
+    /// The type a reference field points to.
+    ref_target: Option<String>,
 }
 
 impl Compiler<'_> {
@@ -396,6 +418,10 @@ impl Compiler<'_> {
                     kind: self.type_kind(&f.ty, &mut Vec::new()).map_err(|e| e.or_span(f.span))?,
                     is_let: false,
                     is_space: is_space_type(&f.ty),
+                    ref_target: match &f.ty {
+                        Type::Ref(r) => Some(r.target.clone()),
+                        _ => None,
+                    },
                 },
                 Member::Let { name, value } => {
                     let scope = Scope {
@@ -411,6 +437,7 @@ impl Compiler<'_> {
                         kind,
                         is_let: true,
                         is_space: false,
+                        ref_target: None,
                     }
                 }
                 _ => unreachable!(),
@@ -459,10 +486,28 @@ impl Compiler<'_> {
             }
         }
         let space_slots = kinds.iter().enumerate().filter(|(_, k)| k.is_space).map(|(i, _)| i).collect();
+        let mut piece_of: Vec<Option<usize>> = vec![None; fields.len()];
+        for (slot, f) in fields.iter().enumerate() {
+            if let Node::Gather(g) = &f.node {
+                for p in &g.pieces {
+                    let piece = match p {
+                        CPiece::Field(s) | CPiece::Follow { slot: s, .. } => *s,
+                    };
+                    if let Some(other) = piece_of[piece] {
+                        return Err(SchemaError::new(format!(
+                            "field `{}` is a piece of both `{}` and `{}`",
+                            fields[piece].name, fields[other].name, f.name
+                        )));
+                    }
+                    piece_of[piece] = Some(slot);
+                }
+            }
+        }
         Ok(StructPlan {
             members,
             fields,
             space_slots,
+            piece_of,
             has_deferred,
         })
     }
@@ -472,7 +517,15 @@ impl Compiler<'_> {
         if anonymous && f.value.is_none() {
             return Err(SchemaError::new("an anonymous field `_` needs a computed value (`= ...`) so it can be encoded"));
         }
-        let node = self.node(&f.ty, before)?;
+        let node = match &f.ty {
+            Type::Space { codec, inner, gather } if !gather.is_empty() => {
+                if f.position.is_some() || f.align.is_some() || f.value.is_some() {
+                    return Err(SchemaError::new("a gathered space occupies no bytes, so it takes no `at`, `align`, or `=`"));
+                }
+                Node::Gather(Box::new(self.gather(*codec, inner, gather, before)?))
+            }
+            ty => self.node(ty, before)?,
+        };
         let condition = f.condition.as_ref().map(|e| self.expr_of(e, before, &Kind::Bool, "the condition")).transpose()?;
         let position = f.position.as_ref().map(|e| self.expr_of(e, before, &Kind::Int, "the position")).transpose()?;
         let align = f.align.as_ref().map(|e| self.expr_of(e, before, &Kind::Int, "the alignment")).transpose()?;
@@ -492,6 +545,73 @@ impl Compiler<'_> {
             value,
             checks,
         })
+    }
+
+    fn gather(&mut self, codec: Option<Codec>, inner: &Type, pieces: &[Piece], before: &Scope) -> Result<GatherNode> {
+        let Type::Named { name, args } = inner else {
+            return Err(SchemaError::new("a gathered space holds a named type"));
+        };
+        let target = self.lookup(name)?;
+        let def = &self.schema.types[target];
+        if args.len() != def.params.len() {
+            return Err(SchemaError::new(format!("type `{name}` takes {} argument(s), {} given", def.params.len(), args.len())));
+        }
+        let params_only = Scope {
+            visible: 0,
+            ..before.clone()
+        };
+        let args = self
+            .args(args, &def.params.clone(), &params_only)
+            .map_err(|e| e.prefixed("the arguments of a gathered space read only parameters and constants: "))?;
+        let field_slot = |name: &str| -> Result<usize> {
+            match self.resolve(name, before)? {
+                (CExpr::Field(slot), _) if !before.fields[slot].is_let => Ok(slot),
+                _ => Err(SchemaError::new(format!("a piece is an earlier field of the struct, and `{name}` is not"))),
+            }
+        };
+        let mut out = Vec::new();
+        for p in pieces {
+            out.push(match p {
+                Piece::Field(name) => {
+                    let slot = field_slot(name)?;
+                    if before.fields[slot].kind != Kind::Bytes {
+                        return Err(SchemaError::new(format!("piece `{name}` must be `bytes`")));
+                    }
+                    CPiece::Field(slot)
+                }
+                Piece::Follow { field, content, next, chunk } => {
+                    let slot = field_slot(field)?;
+                    let target = match &before.fields[slot].ref_target {
+                        Some(t) => self.lookup(t)?,
+                        None => return Err(SchemaError::new(format!("piece `{field}` must be a reference"))),
+                    };
+                    let TypeBody::Struct(st) = &self.schema.types[target].body else {
+                        return Err(SchemaError::new(format!("`{field}` must refer to a struct with `{content}` and `{next}` fields")));
+                    };
+                    let member = |n: &str| st.fields().find(|f| f.name == n);
+                    match member(content).map(|f| self.type_kind(&f.ty, &mut Vec::new())) {
+                        Some(Ok(Kind::Bytes)) => {}
+                        _ => return Err(SchemaError::new(format!("`{}` needs a `bytes` field `{content}`", self.schema.types[target].name))),
+                    }
+                    match member(next).map(|f| &f.ty) {
+                        Some(Type::Ref(r)) if r.target == self.schema.types[target].name => {}
+                        _ => {
+                            return Err(SchemaError::new(format!(
+                                "`{}` needs a field `{next}` that refers to the next `{}`",
+                                self.schema.types[target].name, self.schema.types[target].name
+                            )));
+                        }
+                    }
+                    CPiece::Follow {
+                        slot,
+                        content: content.as_str().into(),
+                        next: next.as_str().into(),
+                        chunk: self.expr_of(chunk, before, &Kind::Int, "the chunk size")?,
+                    }
+                }
+            });
+        }
+        Ok(GatherNode { codec, target, args, pieces: out })
     }
 
     fn lookup(&self, name: &str) -> Result<TypeId> {
@@ -607,7 +727,10 @@ impl Compiler<'_> {
                 }
                 Node::Match { selector, arms: compiled }
             }
-            Type::Space { codec, inner } => Node::Space {
+            Type::Space { gather, .. } if !gather.is_empty() => {
+                return Err(SchemaError::new("a gathered space must be a field's whole type"));
+            }
+            Type::Space { codec, inner, .. } => Node::Space {
                 codec: *codec,
                 inner: Box::new(self.node(inner, scope)?),
             },
@@ -1104,7 +1227,9 @@ fn param_kind(k: ValueKind) -> Kind {
 /// Whether a field's type is an address space, possibly framed.
 fn is_space_type(ty: &Type) -> bool {
     match ty {
-        Type::Space { .. } => true,
+        // A gathered space is assembled from pieces; nothing is
+        // allocated into it.
+        Type::Space { gather, .. } => gather.is_empty(),
         Type::Framed { inner, .. } => is_space_type(inner),
         _ => false,
     }

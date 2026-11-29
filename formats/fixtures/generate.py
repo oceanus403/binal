@@ -165,6 +165,30 @@ def sqlite_db() -> None:
         )
 
 
+def sqlite_overflow_db() -> None:
+    """Rows larger than a page: their payloads continue in chains of
+    overflow pages."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "db.sqlite"
+        con = sqlite3.connect(path)
+        con.execute("PRAGMA page_size = 512")
+        con.execute("CREATE TABLE doc (id INTEGER PRIMARY KEY, body TEXT)")
+        con.executemany("INSERT INTO doc VALUES (?, ?)", [(i, f"<{i}>" + "lorem ipsum " * (i * 40)) for i in range(1, 9)])
+        con.commit()
+        con.execute("VACUUM")
+        con.close()
+        con = sqlite3.connect(path)
+        rows = con.execute("SELECT id, body FROM doc ORDER BY id").fetchall()
+        schema = con.execute("SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema").fetchall()
+        page_count = con.execute("PRAGMA page_count").fetchone()[0]
+        con.close()
+        save(
+            "overflow.sqlite",
+            path.read_bytes(),
+            {"page_size": 512, "page_count": page_count, "schema": [list(r) for r in schema], "rows": [list(r) for r in rows]},
+        )
+
+
 # -- TIFF ----------------------------------------------------------------
 
 
@@ -236,6 +260,7 @@ if __name__ == "__main__":
     elf32be()
     zip_archive()
     sqlite_db()
+    sqlite_overflow_db()
     tiff_image()
     mp4_video()
     pcapng_capture()

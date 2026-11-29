@@ -160,13 +160,21 @@ pub fn ty(t: &Type) -> String {
                 .collect();
             format!("match {} {{ {} }}", expr(selector), arms.join(", "))
         }
-        Type::Space { codec, inner } => {
+        Type::Space { codec, inner, gather } => {
             let codec = match codec {
                 None => "",
                 Some(Codec::Deflate) => "(deflate)",
                 Some(Codec::Zlib) => "(zlib)",
             };
-            format!("space{codec} {}", ty(inner))
+            let pieces: Vec<String> = gather
+                .iter()
+                .map(|p| match p {
+                    Piece::Field(f) => f.clone(),
+                    Piece::Follow { field, content, next, chunk } => format!("follow({field}, {content}, {next}, {})", expr(chunk)),
+                })
+                .collect();
+            let gather = if pieces.is_empty() { String::new() } else { format!(" gather({})", pieces.join(", ")) };
+            format!("space{codec} {}{gather}", ty(inner))
         }
         Type::Ref(r) => {
             let mut opts = vec![ty(&Type::Int(r.storage))];
@@ -345,6 +353,7 @@ mod tests {
                 let double = len * 2,
                 x: u8 = len > 3 ? 1 : 2,
                 pool: space(zlib) bytes size 4,
+                g: space(zlib) Kind gather(pad, follow(p, a, b, len * 2)),
                 p: ref(u32, base start(), unit 4, null 0, in pool, align 2, intern) Word(true),
             }
         "#;

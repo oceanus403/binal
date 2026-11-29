@@ -594,10 +594,31 @@ impl Parser {
                     None
                 };
                 // Frames after the inner type bound the space itself.
-                Ok(Type::Space {
-                    codec,
-                    inner: Box::new(self.ty_primary()?),
-                })
+                let inner = Box::new(self.ty_primary()?);
+                let mut gather = Vec::new();
+                if self.eat_word("gather") {
+                    self.expect_punct("(")?;
+                    gather = self.list(")", |p| {
+                        if p.at_word("follow") && matches!(p.tokens.get(p.pos + 1), Some(Token { tok: Tok::Punct("("), .. })) {
+                            p.pos += 2;
+                            let field = p.name("a reference field")?;
+                            p.expect_punct(",")?;
+                            let content = p.name("the content field")?;
+                            p.expect_punct(",")?;
+                            let next = p.name("the next field")?;
+                            p.expect_punct(",")?;
+                            let chunk = p.expr()?;
+                            p.expect_punct(")")?;
+                            Ok(Piece::Follow { field, content, next, chunk })
+                        } else {
+                            Ok(Piece::Field(p.name("a field")?))
+                        }
+                    })?;
+                    if gather.is_empty() {
+                        return Err(self.error("`gather` needs at least one piece"));
+                    }
+                }
+                Ok(Type::Space { codec, inner, gather })
             }
             "ref" => {
                 self.expect_punct("(")?;

@@ -270,6 +270,14 @@ impl Document<'_> {
         Ok(self.decoder.object(canonical).expect("resolved"))
     }
 
+    /// Replace an object's value, to encode an edited document. Every
+    /// reference to the object sees the new value.
+    pub fn set_object(&mut self, id: ObjectId, value: Value) -> Result<(), Error> {
+        let canonical = self.object_id(id)?;
+        self.decoder.set_object_value(canonical, value);
+        Ok(())
+    }
+
     /// Whether two references name the same object (reading both).
     pub fn same(&mut self, a: ObjectId, b: ObjectId) -> Result<bool, Error> {
         Ok(self.object_id(a)? == self.object_id(b)?)
