@@ -140,6 +140,7 @@ from .btype import (
     IntType,
     ListType,
     ModelType,
+    RefType,
     StrType,
     UnionType,
     VarIntType,
@@ -218,7 +219,7 @@ def _btype_has_model(btype: BinaryType) -> bool:
     if isinstance(btype, ConstrainedType):
         return _btype_has_model(btype.inner)
     match unwrap(btype):
-        case ModelType():
+        case ModelType() | RefType():
             return True
         case UnionType():
             return True
@@ -390,6 +391,15 @@ def _check_type_inner(
                     "",
                     path=path,
                     expected=f"a {cls.__name__}",
+                    received=value,
+                    offset=offset,
+                )
+        case RefType(target=ModelType(cls=cls), optional=optional):
+            if not (isinstance(value, cls) or (optional and value is None)):
+                raise ValidationError(
+                    "",
+                    path=path,
+                    expected=f"a {cls.__name__}" + (" or None" if optional else ""),
                     received=value,
                     offset=offset,
                 )
@@ -748,6 +758,8 @@ def _compile_check(btype: BinaryType) -> Check | None:
             return _list_check(btype)
         case ModelType(cls=cls):
             return lambda value: isinstance(value, cls)
+        case RefType(target=ModelType(cls=cls), optional=optional):
+            return lambda value: isinstance(value, cls) or (optional and value is None)
         case EnumType(enum_cls=enum_cls, on_unknown=on_unknown):
             lo, hi = int_range(btype.underlying)
             keep = on_unknown == "keep"
@@ -792,7 +804,7 @@ def _decoder_guarantees(btype: BinaryType) -> bool:
     match btype:
         case IntType() | BoolType() | BitType() | BytesType() | StrType():
             return True
-        case EnumType() | ModelType():
+        case EnumType() | ModelType() | RefType():
             return True
         case ListType(element=element):
             return _decoder_guarantees(element)
@@ -872,7 +884,8 @@ def _plan_of(cls: type[BinaryModel]) -> _ModelPlan:
                     check,
                     None if decoded else check,
                     _btype_has_model(spec.btype),
-                    isinstance(unwrapped, ContextType) and unwrapped.allows_none,
+                    (isinstance(unwrapped, ContextType) and unwrapped.allows_none)
+                    or (isinstance(unwrapped, RefType) and unwrapped.optional),
                 )
             )
         has_derived = any(
@@ -937,8 +950,10 @@ def _nested_models(
     while isinstance(btype, ConstrainedType):
         btype = btype.inner
     match btype:
-        case ModelType():
-            if trust_marked and getattr(value, "_binal_validated", False):
+        case ModelType() | RefType():
+            if value is None or (
+                trust_marked and getattr(value, "_binal_validated", False)
+            ):
                 return []
             return [(value, indices)]
         case ListType(element=element):
@@ -1205,6 +1220,9 @@ def validate_model(
     stack: list[_Frame] = [
         _make_frame(instance, path, phase, ctx, origin=offset, field_map=field_offsets)
     ]
+    # Each model instance is validated once: references can share an
+    # object, and a model built in Python can refer back to itself.
+    visited = {id(instance)}
     while stack:
         frame = stack[-1]
         fields = frame.plan.fields
@@ -1220,6 +1238,10 @@ def validate_model(
             if not nested:
                 continue
             field_path = frame.field_path(fp.spec)
+            nested = [(n, i) for n, i in nested if id(n) not in visited]
+            visited.update(id(n) for n, _ in nested)
+            if not nested:
+                continue
             for nested_instance, indices in reversed(nested):
                 stack.append(
                     _make_frame(

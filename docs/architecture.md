@@ -303,9 +303,9 @@ evaluated by walking a tree, are where further gains are.
 
 These are stated plainly so the documentation matches the code.
 
-- **Python documents.** The binding expands references; `open`,
-  documents, and their identity are not exposed to Python yet, and
-  neither are references or spaces as Python model markers.
+- **Gathered spaces in Python models.** `Ref` and `Space` are model
+  markers; scattered storage (`gather`) and `either` are reachable only
+  from `.binal` schemas through `binal.Format`.
 - **Formats the runtime lacks:** 8-bit, x87, and binary128 floats,
   BID/DPD decimals, and text encodings beyond UTF-8/16/32, ASCII, and
   Latin-1. Python models still use them, as host conversions.

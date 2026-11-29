@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Buffer, Iterator, Mapping
 from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     BinaryIO,
     ClassVar,
@@ -45,6 +46,9 @@ from .layout import ModelLayout
 from .limits import Limits
 from .schema import FieldInfo, Schema
 from .types import BitOrderName, ByteOrderName, Integer
+
+if TYPE_CHECKING:
+    from .format import Document
 
 type Context = Mapping[str, object] | None
 
@@ -279,6 +283,32 @@ class BinaryModel:
                 reason="Unexpected trailing data",
             )
         return instance
+
+    @classmethod
+    def open(cls, data: Buffer, *, context: Context = None) -> Document:
+        """Open ``data`` as a :class:`~binal.Document` of this model.
+
+        Unlike :meth:`decode`, references (``Ref`` fields) stay
+        :class:`~binal.Reference` handles: objects are read when first
+        asked for (``doc[ref]``), shared objects stay shared, cycles are
+        kept, and ``doc.encode()`` re-encodes losslessly over ``data``.
+        The document's values are instances of the model classes, built
+        without validation; encoding checks them.
+        """
+        from ._internal.runtime import runtime
+
+        rt = runtime(cls)
+        if rt.lowered.wrapped:
+            raise SchemaError(
+                f"{cls.__name__} has a storage word; open the model that contains it"
+            )
+        config = config_of(cls)
+        return rt.format.open(
+            rt.root,
+            memoryview(data).cast("B"),
+            *rt.args(check_context(cls, context)),
+            limits=config.limits,
+        )
 
     @classmethod
     def decode_partial(

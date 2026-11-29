@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..codecs import Codec
-from ..fields import TaggedUnion
+from ..fields import Space, TaggedUnion
 from ..types import ByteOrderName, FloatFormat, Integer, VarIntKind
 from .floats import FLOAT_BITS
 from .spec import config_of, is_compiling, specs_of
@@ -252,6 +252,24 @@ class ModelType:
     cls: type[BinaryModel]
     frame: Frame | None = None
     byte_order: ByteOrderName | None = None
+    #: Read from its own address space (``Space`` marker).
+    space: Space | None = None
+
+
+@dataclass(frozen=True)
+class RefType:
+    """A reference: ``storage`` holds the address of a ``target`` object
+    at ``base + address * unit``; ``null`` means no object, when the
+    field is ``optional``."""
+
+    target: ModelType
+    storage: IntType
+    base: Any = 0
+    unit: Any = 1
+    null: int | None = None
+    align: int | None = None
+    intern: bool = False
+    optional: bool = False
 
 
 @dataclass(frozen=True)
@@ -327,6 +345,7 @@ BinaryType = (
     | StrType
     | ListType
     | ModelType
+    | RefType
     | EnumType
     | CodecType
     | UnionType
@@ -367,6 +386,8 @@ def kind_name(btype: BinaryType) -> str:
             return "list"
         case ModelType():
             return "model"
+        case RefType():
+            return "ref"
         case EnumType():
             return "enum"
         case CodecType():
@@ -462,6 +483,12 @@ def fixed_bits(btype: BinaryType) -> int | None:
             return n * elem_bits
         case ListType():
             return None
+        case ModelType(space=Space(), frame=None):
+            # A space without a frame is the rest of the input.
+            return None
+        case RefType():
+            # The objects it refers to extend the record.
+            return None
         case ModelType(cls=cls, frame=frame):
             if isinstance(frame, FixedFrame):
                 return frame.length * 8 if isinstance(frame.length, int) else None
@@ -532,6 +559,8 @@ def size_references(btype: BinaryType) -> frozenset[str]:
             return _frame_refs(frame)
         case ModelType(frame=frame):
             return _frame_refs(frame)
+        case RefType(base=base, unit=unit):
+            return frozenset(e for e in (base, unit) if isinstance(e, str))
         case BitType(width=width):
             return frozenset({width}) if isinstance(width, str) else frozenset()
         case ListType(element=element, count=CountRef(field=field)):
@@ -575,6 +604,10 @@ def callable_dependencies(btype: BinaryType) -> tuple[str, ...]:
                 _frame(frame)
             case ModelType(frame=frame):
                 _frame(frame)
+            case RefType(base=base, unit=unit):
+                for expr in (base, unit):
+                    if callable(expr):
+                        _add(expr)
             case BitType(width=width):
                 if callable(width):
                     _add(width)
@@ -614,6 +647,8 @@ def is_unbounded_greedy(
             return True
         case ListType(element=element):
             return is_unbounded_greedy(element, nested_specs, _seen)
+        case ModelType(space=Space(), frame=None):
+            return True
         case ModelType(cls=cls, frame=None):
             if cls in _seen:
                 return False

@@ -123,10 +123,12 @@ EXPECTED_ALL = [
     "Q",
     "Range",
     "Rational",
+    "Ref",
     "Reference",
     "Schema",
     "SchemaError",
     "Sized",
+    "Space",
     "TaggedUnion",
     "Terminated",
     "Time",
@@ -176,6 +178,7 @@ PUBLIC_MODULES = [
 #: arguments (byte and bit order, float format, varint kind, time
 #: unit, UUID layout) live in their modules.
 MODULE_ONLY = {
+    "SpaceCodec",
     "BitOrderName",
     "ByteOrderName",
     "FloatFormat",

@@ -433,6 +433,72 @@ class TaggedUnion:
         object.__setattr__(self, "variants", MappingProxyType(dict(self.variants)))
 
 
+@dataclass(frozen=True, slots=True)
+class Ref:
+    """The field stores an address; its value is the object stored there.
+
+    ``Annotated[Node, Ref(UInt32)]`` reads a ``UInt32`` and decodes a
+    ``Node`` at that address. The object is read after the structure
+    that refers to it, so objects can be anywhere, and on encode they
+    are allocated after everything else and the address is filled in.
+
+    - ``base``, ``unit``: the object is at ``base + address * unit``
+      (a literal, an earlier field's name, or a callable). ``unit`` is
+      a page or block size for page-numbered formats.
+    - ``null``: an address that means "no object"; the field is then
+      ``Node | None``.
+    - ``align``: objects are allocated at multiples of it.
+    - ``intern``: equal objects are stored once (string tables). By
+      default two equal values are two objects: identity is not
+      equality.
+
+    The target must be a model. Decoding replaces each reference by its
+    object (copying shared ones); ``Model.open`` keeps references, their
+    sharing, and cycles. A Python object graph with a cycle has no plain
+    encoding; edit a document instead. Inside a callable (a ``When``
+    predicate, a ``Sized`` length) a reference field of a document being
+    read or written is an opaque placeholder: callables cannot follow it.
+    """
+
+    storage: Any
+    base: IntExpr = 0
+    unit: IntExpr = 1
+    null: int | None = None
+    align: int | None = None
+    intern: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.unit, int) and self.unit < 1:
+            raise SchemaError(f"Ref unit must be at least 1, got {self.unit}")
+        if self.align is not None and self.align < 1:
+            raise SchemaError(f"Ref align must be at least 1, got {self.align}")
+
+
+type SpaceCodec = Literal["deflate", "zlib"]
+
+
+@dataclass(frozen=True, slots=True)
+class Space:
+    """A nested model read from its own address space.
+
+    The field's bytes -- bounded by ``Sized``/``Prefixed``, or the rest
+    of the input -- are passed through ``codec`` when one is given
+    (``"zlib"``, ``"deflate"``), and the model is read from the result:
+    its positions, offsets, and references are relative to the space.
+    On encode the model is written into a fresh space, compressed, and
+    its size computed. An unchanged compressed space in a document keeps
+    its original bytes.
+    """
+
+    codec: SpaceCodec | None = None
+
+    def __post_init__(self) -> None:
+        if self.codec not in (None, "deflate", "zlib"):
+            raise SchemaError(
+                f"Space codec must be 'deflate', 'zlib', or None, got {self.codec!r}"
+            )
+
+
 __all__ = [
     "Align",
     "Array",
@@ -450,7 +516,10 @@ __all__ = [
     "Padded",
     "Padding",
     "Prefixed",
+    "Ref",
     "Sized",
+    "Space",
+    "SpaceCodec",
     "TaggedUnion",
     "Terminated",
     "When",

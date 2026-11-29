@@ -214,7 +214,24 @@ fn data_error(py: Python<'_>, e: &Error) -> PyErr {
 }
 
 fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'py, PyAny>> {
-    to_python_in(py, v, b, None)
+    to_python_in(py, v, b, Refs::Refused)
+}
+
+/// A value as Python for a host function or conversion: a reference
+/// there is an opaque placeholder, as the host cannot follow it.
+fn to_host_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'py, PyAny>> {
+    to_python_in(py, v, b, Refs::Opaque)
+}
+
+/// What a reference becomes in Python.
+#[derive(Clone, Copy)]
+enum Refs<'a> {
+    /// An error: plain decoding expands every reference.
+    Refused,
+    /// A [`Reference`] handle into this document.
+    Handles(&'a Py<Document>),
+    /// An [`UnreadReference`] placeholder.
+    Opaque,
 }
 
 /// A value as Python: within a document, references become
@@ -223,7 +240,7 @@ fn to_python_in<'py>(
     py: Python<'py>,
     v: &Value,
     b: &Bindings,
-    doc: Option<&Py<Document>>,
+    refs: Refs<'_>,
 ) -> PyResult<Bound<'py, PyAny>> {
     Ok(match v {
         Value::Int(i) => int_to_python(py, *i)?,
@@ -237,7 +254,7 @@ fn to_python_in<'py>(
             py,
             items
                 .iter()
-                .map(|item| to_python_in(py, item, b, doc))
+                .map(|item| to_python_in(py, item, b, refs))
                 .collect::<PyResult<Vec<_>>>()?,
         )?
         .into_any(),
@@ -247,14 +264,14 @@ fn to_python_in<'py>(
                 let obj = object_new(py)?.call1((cls,))?;
                 let dict = obj.getattr("__dict__")?.cast_into::<PyDict>()?;
                 for (name, value) in s.iter() {
-                    dict.set_item(name, to_python_in(py, value, b, doc)?)?;
+                    dict.set_item(name, to_python_in(py, value, b, refs)?)?;
                 }
                 obj
             }
             None => {
                 let dict = PyDict::new(py);
                 for (name, value) in s.iter() {
-                    dict.set_item(name, to_python_in(py, value, b, doc)?)?;
+                    dict.set_item(name, to_python_in(py, value, b, refs)?)?;
                 }
                 dict.into_any()
             }
@@ -280,8 +297,8 @@ fn to_python_in<'py>(
         },
         // `decode` replaces references by their objects; a document
         // keeps them, as handles.
-        Value::Ref(id) => match doc {
-            Some(doc) => Bound::new(
+        Value::Ref(id) => match refs {
+            Refs::Handles(doc) => Bound::new(
                 py,
                 Reference {
                     doc: doc.clone_ref(py),
@@ -289,7 +306,8 @@ fn to_python_in<'py>(
                 },
             )?
             .into_any(),
-            None => {
+            Refs::Opaque => Bound::new(py, UnreadReference { id: id.0 })?.into_any(),
+            Refs::Refused => {
                 return Err(PyTypeError::new_err(format!(
                     "unexpected reference @{} outside a document",
                     id.0
@@ -333,6 +351,49 @@ fn int_from_python(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
 
 fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
     from_python_in(obj, b, None)
+}
+
+thread_local! {
+    /// The containers being converted, innermost last.
+    static CONVERTING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A container being converted to a value, for the time it is.
+struct Visit(usize);
+
+impl Visit {
+    fn enter(obj: &Bound<'_, PyAny>) -> PyResult<Visit> {
+        let id = obj.as_ptr() as usize;
+        CONVERTING.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.contains(&id) {
+                let message = format!(
+                    "a {} contains itself, so it has no value to encode; \
+                     open a document to keep cyclic references",
+                    obj.get_type()
+                        .name()
+                        .map(|n| n.to_string())
+                        .unwrap_or_default()
+                );
+                let error = errors_module(obj.py())?
+                    .getattr("EncodeError")?
+                    .call1((message,))?;
+                return Err(PyErr::from_value(error));
+            }
+            c.push(id);
+            Ok(Visit(id))
+        })
+    }
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        CONVERTING.with(|c| {
+            let mut c = c.borrow_mut();
+            debug_assert_eq!(c.last(), Some(&self.0));
+            c.pop();
+        });
+    }
 }
 
 /// A Python value as a value; within a document, a [`Reference`] to one
@@ -393,6 +454,15 @@ fn from_python_in(
         let data: Vec<u8> = py.get_type::<PyBytes>().call1((obj,))?.extract()?;
         return Ok(Value::bytes(data));
     }
+    // A container that contains itself has no value: only a document's
+    // references can describe a cycle.
+    let _visit = match obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyDict>()
+        || b.models.contains_key(&(obj.get_type().as_ptr() as usize))
+    {
+        true => Some(Visit::enter(obj)?),
+        false => None,
+    };
     if let Ok(list) = obj.cast::<PyList>() {
         return Ok(Value::Array(
             list.iter()
@@ -481,10 +551,10 @@ impl PyHost {
     fn scope<'py>(&self, py: Python<'py>, scope: &HostScope) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         for (name, value) in &scope.values {
-            dict.set_item(&**name, to_python(py, value, &self.bindings)?)?;
+            dict.set_item(&**name, to_host_python(py, value, &self.bindings)?)?;
         }
         if let Some(it) = &scope.it {
-            dict.set_item("it", to_python(py, it, &self.bindings)?)?;
+            dict.set_item("it", to_host_python(py, it, &self.bindings)?)?;
         }
         Ok(dict)
     }
@@ -505,7 +575,7 @@ impl Host for PyHost {
             let args = PyList::new(
                 py,
                 args.iter()
-                    .map(|a| to_python(py, a, &self.bindings))
+                    .map(|a| to_host_python(py, a, &self.bindings))
                     .collect::<PyResult<Vec<_>>>()?,
             )?;
             PyTuple::new(
@@ -526,7 +596,7 @@ impl Host for PyHost {
                 py,
                 [
                     codec.into_pyobject(py)?.into_any(),
-                    to_python(py, &stored, &self.bindings)?,
+                    to_host_python(py, &stored, &self.bindings)?,
                     self.scope(py, scope)?.into_any(),
                 ],
             )
@@ -539,7 +609,7 @@ impl Host for PyHost {
                 py,
                 [
                     codec.into_pyobject(py)?.into_any(),
-                    to_python(py, value, &self.bindings)?,
+                    to_host_python(py, value, &self.bindings)?,
                     self.scope(py, scope)?.into_any(),
                 ],
             )
@@ -895,6 +965,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Format>()?;
     m.add_class::<Document>()?;
     m.add_class::<Reference>()?;
+    m.add_class::<UnreadReference>()?;
     Ok(())
 }
 
@@ -971,7 +1042,7 @@ impl Document {
         let this = slf.borrow();
         let doc: Py<Document> = slf.clone().unbind();
         this.cell
-            .with_dependent(|_, d| to_python_in(py, d.root(), &this.bindings, Some(&doc)))
+            .with_dependent(|_, d| to_python_in(py, d.root(), &this.bindings, Refs::Handles(&doc)))
     }
 
     /// Replace the root value. A `Reference` keeps pointing to its
@@ -1001,7 +1072,7 @@ impl Document {
             .with_dependent_mut(|_, d| d.object(id).map(|o| o.value.clone()));
         let value = value.map_err(|e| this.fail(py, &e))?;
         drop(this);
-        to_python_in(py, &value, &bindings, Some(&doc))
+        to_python_in(py, &value, &bindings, Refs::Handles(&doc))
     }
 
     /// Replace the value of the object `reference` names: every
@@ -1068,7 +1139,7 @@ impl Document {
                             doc: doc.clone_ref(py),
                             id: id.0,
                         },
-                        to_python_in(py, &o.value, &this.bindings, Some(&doc))?,
+                        to_python_in(py, &o.value, &this.bindings, Refs::Handles(&doc))?,
                     ))
                 })
                 .collect()
@@ -1141,5 +1212,19 @@ impl Reference {
 
     fn __repr__(&self) -> String {
         format!("Reference(@{})", self.id)
+    }
+}
+
+/// A reference seen by a Python callable or codec while a document is
+/// read or written: the callable cannot follow it, so it is opaque.
+#[pyclass(frozen, module = "binal")]
+struct UnreadReference {
+    id: usize,
+}
+
+#[pymethods]
+impl UnreadReference {
+    fn __repr__(&self) -> String {
+        format!("<reference @{}: not readable from a callable>", self.id)
     }
 }

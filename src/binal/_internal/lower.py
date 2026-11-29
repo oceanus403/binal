@@ -54,6 +54,7 @@ from .btype import (
     ListType,
     ModelType,
     PrefixedFrame,
+    RefType,
     StrType,
     TerminatedFrame,
     UnionType,
@@ -556,8 +557,10 @@ class _Lowering:
             fn = self.function(text_length, f"LengthOf({target.name}) of text")
             return {"host": {"function": fn, "args": [_name(target.name)]}}
         if isinstance(btype, CodecType) or (
-            isinstance(btype, ModelType) and btype.frame is None
+            isinstance(btype, ModelType)
+            and (btype.frame is None or btype.space is not None)
         ):
+            # A space's length is its stored bytes, compressed or not.
             # A byte-bounded list or a nested model: the bytes it encodes to.
             return _call("sizeof", _name(target.name))
 
@@ -740,14 +743,21 @@ class _Lowering:
                         "count": self.count(count, path),
                     }
                 }
-            case ModelType(cls=cls, frame=frame, byte_order=order):
+            case ModelType(cls=cls, frame=frame, byte_order=order, space=space):
                 name = self.model(cls, order)
-                inner = (
+                model: Json = (
                     self.storage_space(cls, name, order)
                     if config_of(cls).storage_bits is not None
                     else self.named(cls, name)
                 )
-                return self.framed(inner, frame, path)
+                if space is not None:
+                    body: dict[str, Json] = {"inner": model}
+                    if space.codec is not None:
+                        body["codec"] = space.codec
+                    model = {"space": body}
+                return self.framed(model, frame, path)
+            case RefType() as ref:
+                return self.reference(ref, path)
             case CodecType(codec=codec, storage=storage):
                 return self.host_codec(codec, storage, path)
             case UnionType(tagged_union=tagged, members=members):
@@ -755,6 +765,37 @@ class _Lowering:
             case ContextType():
                 raise SchemaError(f"{path}: a context type outside a context field")
         raise SchemaError(f"{path}: cannot lower {btype!r}")
+
+    def reference(self, ref: RefType, path: str) -> Json:
+        """``ref(storage, base, unit, null, align, intern) Target``."""
+        cls = ref.target.cls
+        if config_of(cls).storage_bits is not None:
+            raise SchemaError(
+                f"{path}: a Ref target must be a model without a storage word"
+            )
+        name = self.model(cls, ref.target.byte_order)
+        target = self.named(cls, name)["named"]
+        body: dict[str, Json] = {
+            "storage": _int(
+                ref.storage.bits,
+                ref.storage.signed,
+                ref.storage.byte_order if ref.storage.bits > 8 else None,
+            )["int"],
+            "target": target["name"],
+        }
+        if target["args"]:
+            body["args"] = target["args"]
+        if ref.base != 0:
+            body["base"] = self.int_expr(ref.base, f"{path}: the base")
+        if ref.unit != 1:
+            body["unit"] = self.int_expr(ref.unit, f"{path}: the unit")
+        if ref.null is not None:
+            body["null"] = ref.null
+        if ref.align is not None:
+            body["align"] = ref.align
+        if ref.intern:
+            body["intern"] = True
+        return {"ref": body}
 
     def framed(
         self, inner: Json, frame: Frame | None, path: str, unit: int = 1

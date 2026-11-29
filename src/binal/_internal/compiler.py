@@ -49,7 +49,9 @@ from ..fields import (
     Padded,
     Padding,
     Prefixed,
+    Ref,
     Sized,
+    Space,
     TaggedUnion,
     Terminated,
     When,
@@ -77,6 +79,7 @@ from .btype import (
     ListType,
     ModelType,
     PrefixedFrame,
+    RefType,
     StrType,
     TerminatedFrame,
     UnionType,
@@ -168,6 +171,8 @@ class _Markers:
     tagged_union: TaggedUnion | None = None
     context: Context | None = None
     codec: Codec[Any, Any] | None = None
+    ref: Ref | None = None
+    space: Space | None = None
     raw: tuple[Any, ...] = ()
     constraints: list[Range | MaxLength | MinLength | Pattern | Custom] = (
         dataclass_field(
@@ -219,6 +224,10 @@ def _collect_markers(metadata: tuple[Any, ...]) -> _Markers:
             markers.context = meta
         elif isinstance(meta, Codec):
             markers.codec = meta
+        elif isinstance(meta, Ref):
+            markers.ref = meta
+        elif isinstance(meta, Space):
+            markers.space = meta
         elif isinstance(meta, type) and issubclass(meta, Codec):
             raise SchemaError(
                 f"Codec {meta.__name__} must be used as an instance: {meta.__name__}()"
@@ -695,6 +704,16 @@ def compile_binary_type(
             )
         return _finish(CodecType(codec, storage), markers, name, wrap_constraints)
 
+    if markers.ref is not None:
+        return _finish(_ref_type(base, markers, name), markers, name, wrap_constraints)
+    if markers.space is not None:
+        from ..model import BinaryModel
+
+        if not (isinstance(base, type) and issubclass(base, BinaryModel)):
+            raise SchemaError(
+                f"Field '{name}': Space applies to a nested BinaryModel, not {base!r}"
+            )
+
     # Unions are handled by _compile_one (TaggedUnion/Optional); an
     # element or a storage cannot be a union.
     origin = get_origin(base)
@@ -745,7 +764,7 @@ def compile_binary_type(
                         f"Field '{name}': NullTerminated only applies to bytes and str fields"
                     )
                 return _finish(
-                    ModelType(base, frame, markers.byte_order),
+                    ModelType(base, frame, markers.byte_order, markers.space),
                     markers,
                     name,
                     wrap_constraints,
@@ -990,6 +1009,69 @@ def _generated_model(
             "limits": config.limits,
         },
         lambda ns: ns.update(namespace),
+    )
+
+
+def _ref_type(base: Any, markers: _Markers, name: str) -> RefType:
+    """``Annotated[Model | None, Ref(...)]``: an address and its object."""
+    from ..model import BinaryModel
+
+    ref = markers.ref
+    assert ref is not None
+    optional = False
+    target = base
+    origin = get_origin(base)
+    if origin is TypesUnionType or origin is typing.Union:
+        args = get_args(base)
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) != 1 or len(args) != 2:
+            raise SchemaError(
+                f"Field '{name}': a Ref points to one model type, or that type | None"
+            )
+        if ref.null is None and markers.when is None:
+            raise SchemaError(
+                f"Field '{name}': a Ref that may be None needs the address that "
+                "means none, e.g. Ref(UInt32, null=0), or a When guard"
+            )
+        # None is the null address; behind a When, also the absent field.
+        optional, target = ref.null is not None, non_none[0]
+    elif ref.null is not None:
+        raise SchemaError(
+            f"Field '{name}': Ref(null=...) needs the field to be "
+            f"{getattr(base, '__name__', base)} | None"
+        )
+    if not (isinstance(target, type) and issubclass(target, BinaryModel)):
+        raise SchemaError(
+            f"Field '{name}': a Ref points to a BinaryModel, not {target!r}; "
+            "wrap other values in a model"
+        )
+    for label, marker in (
+        ("Sized", markers.sized),
+        ("Prefixed", markers.prefixed),
+        ("Padded", markers.padded),
+        ("Space", markers.space),
+        ("Array", markers.array),
+    ):
+        if marker is not None:
+            raise SchemaError(
+                f"Field '{name}': {label} does not apply to a Ref field; "
+                "put it on a field of the target model"
+            )
+    storage = prefix_spec(ref.storage)
+    if not isinstance(storage, Integer) or storage.bits % 8 or storage.bits > 64:
+        raise SchemaError(
+            f"Field '{name}': a Ref is stored as a whole-byte integer of at most "
+            "64 bits, e.g. Ref(UInt32)"
+        )
+    return RefType(
+        target=ModelType(target, None, markers.byte_order),
+        storage=IntType(storage.bits, storage.signed, storage.byte_order),
+        base=ref.base,
+        unit=ref.unit,
+        null=ref.null,
+        align=ref.align,
+        intern=ref.intern,
+        optional=optional,
     )
 
 
@@ -1670,8 +1752,8 @@ def _compile_one(
             name, btype, ann, base, metadata, default, has_default, markers
         )
 
-    # Union / Optional.
-    if origin is TypesUnionType or origin is typing.Union:
+    # Union / Optional. A nullable Ref is neither: its None is an address.
+    if (origin is TypesUnionType or origin is typing.Union) and markers.ref is None:
         if markers.const is not None:
             raise SchemaError(
                 f"Field '{name}': Const is not supported for type {base!r}"

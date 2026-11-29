@@ -1,0 +1,91 @@
+---
+title: References and Spaces
+description: Objects stored elsewhere, and data with its own addresses
+---
+
+## References
+
+A `Ref` field stores an address; its value is the object stored there.
+
+```python
+from __future__ import annotations
+
+from typing import Annotated
+
+from binal import BinaryModel, Ref, UInt8
+
+
+class Node(BinaryModel):
+    value: UInt8
+    next: Annotated[Node | None, Ref(UInt8, null=0)]
+
+
+class List(BinaryModel):
+    head: Annotated[Node | None, Ref(UInt8, null=0)]
+
+
+data = List(head=Node(value=5, next=Node(value=6, next=None))).encode()
+# b"\x01\x05\x03\x06\x00": each node is allocated after the record,
+# and its address is filled in.
+List.decode(data)
+```
+
+| Argument | Meaning |
+|---|---|
+| `storage` | The integer that holds the address, e.g. `UInt32`. |
+| `base`, `unit` | The object is at `base + address × unit`: a literal, an earlier field's name, or a callable. `unit` is a page or block size. |
+| `null` | The address that means "no object"; the field is then `Model \| None`. |
+| `align` | Objects are allocated at multiples of it. |
+| `intern` | Equal objects are stored once. |
+
+A `Ref` field may also be guarded by `When`, for an object that is only
+there sometimes.
+
+### Identity, sharing, and cycles
+
+Identity is not equality. Two equal values are two objects, written
+twice, unless the reference says `intern=True`. `decode` gives plain
+values: shared objects are copied, and a cycle is an error.
+`Model.open` keeps the references:
+
+```python
+doc = List.open(bytes([1, 10, 3, 20, 1]))   # 1 -> 3 -> 1: a cycle
+head = doc.root.head                         # a Reference
+node = doc[head]                             # a Node, read when first asked for
+doc[doc[node.next].next] is not None         # the cycle is kept
+doc[node.next].next == head                  # True: the same object
+doc.encode()                                 # lossless
+```
+
+See [Formats and Documents](/docs/advanced/documents) for editing.
+A Python object graph that contains itself has no plain encoding:
+encoding one is an `EncodeError` that says so.
+
+## Address spaces
+
+`Space` reads a nested model from its own address space: the field's
+bytes, decompressed when a codec is given. Addresses and references in
+the model are relative to the space.
+
+```python
+from dataclasses import field
+
+from binal import Array, CountOf, LengthOf, Prefixed, Sized, Space, UInt16
+
+
+class Item(BinaryModel, byte_order="big"):
+    name: Annotated[str, Prefixed(UInt8)]
+
+
+class Inner(BinaryModel, byte_order="big"):
+    count: Annotated[UInt8, CountOf("items")] = field(init=False)
+    items: Annotated[list[Annotated[Item, Ref(UInt8)]], Array("count")]
+
+
+class Archive(BinaryModel, byte_order="big"):
+    size: Annotated[UInt16, LengthOf("body")] = field(init=False)
+    body: Annotated[Inner, Space("zlib"), Sized("size")]
+```
+
+`LengthOf` a space is its stored (compressed) length. In a document,
+an unchanged compressed space keeps its original bytes.
