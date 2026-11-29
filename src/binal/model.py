@@ -19,8 +19,8 @@ from ._internal.btype import IntType, kind_name, unwrap
 from ._internal.buffer import Reader, Writer
 from ._internal.compiler import compile_fields, resolve_type_hints, split_annotated
 from ._internal.context import check_context
-from ._internal.decoder import decode_into
-from ._internal.encoder import encode_into
+from ._internal.runtime import decode_into
+from ._internal.runtime import encode_into
 from ._internal.expr import EvalScope
 from ._internal.layout import build_layout
 from ._internal.limits_check import check_input_size, check_output_size

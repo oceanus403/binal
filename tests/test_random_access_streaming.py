@@ -39,7 +39,7 @@ from binal import (
     UInt32,
     When,
 )
-from binal._internal.decoder import decode_into
+from binal._internal.runtime import decode_into
 from binal.errors import DecodeError, ValidationError
 from binal.types import ULEB128, Integer
 
@@ -85,26 +85,26 @@ class SmallBuffer(BinaryModel, limits=Limits(max_buffered_input=8)):
 def test_limit_max_model_size_decode_partial() -> None:
     data = _big_payload()
     assert len(data) > 8
-    with pytest.raises(DecodeError, match="Model too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_model_size"):
         SmallModel.decode_partial(data)
 
 
 def test_limit_max_model_size_read() -> None:
     data = _big_payload()
-    with pytest.raises(DecodeError, match="Model too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_model_size"):
         SmallModel.read(io.BytesIO(data))
 
 
 def test_limit_max_model_size_iter_read() -> None:
     data = _big_payload()
-    with pytest.raises(DecodeError, match="Model too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_model_size"):
         list(SmallModel.iter_read(io.BytesIO(data)))
 
 
 def test_limit_max_model_size_feed() -> None:
     data = _big_payload()
     parser = SmallModel.incremental_parser()
-    with pytest.raises(DecodeError, match="Model too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_model_size"):
         parser.feed(data)
 
 
@@ -114,12 +114,12 @@ def test_limit_max_model_size_feed_incomplete_prefix() -> None:
     # max_buffered_input: feed the prefix plus enough payload
     # bytes to pass the limit, without completing the record.
     parser = SmallModel.incremental_parser()
-    with pytest.raises(DecodeError, match="Model too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_model_size"):
         parser.feed(b"\x00\x64" + b"x" * 10)
 
 
 def test_limit_max_model_size_encode() -> None:
-    with pytest.raises(EncodeError, match="exceeds limit"):
+    with pytest.raises(EncodeError, match="exceeds the limit max_model_size"):
         SmallModel(payload=b"0123456789").encode()
 
 
@@ -127,30 +127,30 @@ def test_limit_max_field_length_prefixed_claim() -> None:
     # The claim alone fails fast: only the 4-byte prefix is fed,
     # no payload bytes at all, and feed() still raises.
     parser = SmallField.incremental_parser()
-    with pytest.raises(DecodeError, match="Field too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_field_length"):
         parser.feed(b"\x00\x00\x00\x64")
-    with pytest.raises(DecodeError, match="Field too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_field_length"):
         SmallField.decode(b"\x00\x00\x00\x64" + b"x" * 100)
 
 
 def test_limit_max_collection_size_count_prefix() -> None:
-    with pytest.raises(DecodeError, match="Collection too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_collection_size"):
         SmallCollection.decode(b"\x05\x01\x02\x03\x04\x05")
     parser = SmallCollection.incremental_parser()
-    with pytest.raises(DecodeError, match="Collection too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_collection_size"):
         parser.feed(b"\x05\x01\x02\x03\x04\x05")
 
 
 def test_limit_max_buffered_input_feed() -> None:
     parser = SmallBuffer.incremental_parser()
-    with pytest.raises(DecodeError, match="Buffered input too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_buffered_input"):
         parser.feed(b"\x00\x64" + b"x" * 10)
 
 
 def test_limit_max_model_size_read_at() -> None:
     data = Packet(version=1, payload=b"0123456789").encode()
     reader = BinaryReader(data)
-    with pytest.raises(DecodeError, match="Model too large"):
+    with pytest.raises(DecodeError, match="exceeds the limit max_model_size"):
         reader.read_at(SmallModel, 0, size=len(data))
 
 
@@ -188,7 +188,7 @@ def test_overlong_varint_is_malformed() -> None:
     with pytest.raises(DecodeError) as excinfo:
         parser.feed(b"\x80" * 2000)
     assert not excinfo.value.is_incomplete
-    assert excinfo.value.reason == "Varint too long"
+    assert "longer than" in str(excinfo.value)
 
 
 class MagicRec(BinaryModel):
@@ -201,7 +201,9 @@ def test_corrupted_magic_raises_on_the_feed_that_contains_it() -> None:
     with pytest.raises(DecodeError) as excinfo:
         parser.feed(b"XINA\x01")
     assert not excinfo.value.is_incomplete
-    assert excinfo.value.reason == "Constant field mismatch"
+    assert excinfo.value.reason == "Value mismatch"
+    assert excinfo.value.expected == 'b"BINA"'
+    assert excinfo.value.received == 'b"XINA"'
 
 
 def test_corrupted_magic_one_byte_at_a_time() -> None:
@@ -767,9 +769,9 @@ def test_offset_decode_failure_restores_reader_position() -> None:
     with pytest.raises(DecodeError) as excinfo:
         decode_into(Pkt, reader, "big", "Pkt")
     assert excinfo.value.is_incomplete
-    # The reader is back where it was before the seek (after the
-    # version and offset fields), not wherever the failure left it.
-    assert reader.offset() == 3
+    # A failed decode leaves the reader where the record started: no
+    # partially read record moves it.
+    assert reader.offset() == 0
 
 
 def test_indexed_file_example_module(tmp_path) -> None:

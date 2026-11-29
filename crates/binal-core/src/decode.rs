@@ -49,6 +49,9 @@ pub(crate) struct Decoder<'p> {
     /// The space a `space` node just opened, for its field to record.
     last_space: Option<usize>,
     objects: Vec<Slot>,
+    /// Where each field of the root struct was read, as (name, start
+    /// bit, end bit): for errors a binding reports against the input.
+    pub root_spans: Vec<(Arc<str>, u64, u64)>,
     /// Objects by (space, type, address), each with its arguments.
     memo: HashMap<(usize, TypeId, u64), Vec<(Vec<Value>, usize)>>,
     /// Where in the value being read the decoder is: which object (or
@@ -144,10 +147,12 @@ fn invalid(message: impl Into<String>) -> Error {
     err(ErrorKind::Invalid(message.into()))
 }
 
+const UNRESOLVED: &str = "an expression reads a field that is not read yet";
+
 fn from_eval(e: EvalError) -> Error {
     match e {
         EvalError::Failed(kind) => err(kind),
-        EvalError::Unresolved => invalid("an expression could not be evaluated"),
+        EvalError::Unresolved => err(ErrorKind::Unsupported(UNRESOLVED.into())),
     }
 }
 
@@ -163,6 +168,8 @@ pub(crate) struct Frame {
     start: u64,
     /// The address space the struct is read from.
     space: usize,
+    /// The cursor's byte position before the member being read.
+    cursor: u64,
     /// The size of each gathered space read: what `sizeof` gives for it.
     gathered: Vec<(usize, u64)>,
     /// Slot and parameter names, and how many slots have been reached,
@@ -185,6 +192,7 @@ impl Frame {
             space_cells: space_slots.iter().map(|&s| (s, Rc::new(Cell::new(None)))).collect(),
             start,
             space,
+            cursor: start,
             gathered: Vec::new(),
         }
     }
@@ -222,6 +230,10 @@ impl Facts for Scope<'_> {
         Some((host, HostScope { values, it: None }))
     }
     fn field(&self, slot: usize) -> EvalResult<Value> {
+        // A field not read yet is not known; it is not "absent".
+        if slot >= self.frame.reached {
+            return Err(EvalError::Unresolved);
+        }
         Ok(self.frame.values[slot].clone())
     }
     fn param(&self, index: usize) -> Value {
@@ -235,6 +247,9 @@ impl Facts for Scope<'_> {
     }
     fn start(&self) -> u64 {
         self.frame.start
+    }
+    fn here(&self) -> u64 {
+        self.frame.cursor
     }
     fn sizeof(&self, slot: usize) -> EvalResult<u64> {
         if let Some((_, size)) = self.frame.gathered.iter().find(|(s, _)| *s == slot) {
@@ -260,6 +275,9 @@ impl Facts for Scope<'_> {
 
 impl Scope<'_> {
     fn span(&self, slot: usize) -> EvalResult<(u64, u64)> {
+        if slot >= self.frame.reached {
+            return Err(EvalError::Unresolved);
+        }
         self.frame.spans[slot].ok_or(EvalError::Failed(ErrorKind::Invalid("the field is absent, so it has no size or position".into())))
     }
 }
@@ -294,6 +312,7 @@ impl<'p> Decoder<'p> {
             last_space: None,
             objects: Vec::new(),
             memo: HashMap::new(),
+            root_spans: Vec::new(),
             owner: Owner::Root,
             path: Vec::new(),
             space_keys: vec![(Owner::Root, Vec::new())],
@@ -412,12 +431,22 @@ impl<'p> Decoder<'p> {
         let ty = &self.prog.types[id];
         let mut frame = Frame::new(plan.fields.len(), args, r.byte_pos(), self.space, &plan.space_slots, Some(plan.names.clone()), ty.param_names.clone());
         let mut order = inherited;
+        let mut pending = Vec::new();
         for member in &plan.members {
+            frame.cursor = r.byte_pos();
             match member {
                 MemberPlan::ByteOrder(e) => {
                     order = Order(Some(byte_order_value(&self.eval(e, &frame, None)?)?));
                 }
                 MemberPlan::BitOrder(o) => r.set_bit_order(*o),
+                MemberPlan::Seek(e) => {
+                    let at = self.eval_u64(e, &frame, None, "the seek position")?;
+                    if at > self.input.len() as u64 {
+                        return Err(invalid(format!("seek position {at} is past the end of the {}-byte input", self.input.len())));
+                    }
+                    r.align();
+                    r.pos = at * 8;
+                }
                 MemberPlan::Let(slot, e) => {
                     let v = self.eval(e, &frame, None).map_err(|e| e.within(&plan.fields[*slot].name))?;
                     frame.values[*slot] = v;
@@ -426,14 +455,25 @@ impl<'p> Decoder<'p> {
                 MemberPlan::Field(slot) => {
                     let field = &plan.fields[*slot];
                     self.decode_field(field, *slot, &mut frame, r, order).map_err(|e| e.within(&field.name))?;
+                    // Fail as soon as a constant or check is wrong, not at
+                    // the end of the struct.
+                    if (field.value.is_some() || !field.checks.is_empty())
+                        && !self.try_verify(field, *slot, &frame).map_err(|e| e.within(&field.name))?
+                    {
+                        pending.push(*slot);
+                    }
                 }
             }
         }
         r.set_bit_order(entry_bit_order);
-        if plan.has_deferred {
-            for (slot, field) in plan.fields.iter().enumerate() {
-                self.verify_field(field, slot, &frame).map_err(|e| e.within(&field.name))?;
-            }
+        // What could not be verified when its field was read can be now.
+        frame.reached = plan.fields.len();
+        for slot in pending {
+            let field = &plan.fields[slot];
+            self.verify_field(field, slot, &frame).map_err(|e| e.within(&field.name))?;
+        }
+        if self.depth == 1 && self.owner == Owner::Root && self.space == 0 {
+            self.root_spans = plan.fields.iter().zip(&frame.spans).filter_map(|(f, s)| s.map(|(a, b)| (f.name.clone(), a, b))).collect();
         }
         let mut out = StructValue::with_capacity(plan.fields.len());
         out.set_type(self.prog.types[id].name.clone());
@@ -520,6 +560,15 @@ impl<'p> Decoder<'p> {
         Ok(())
     }
 
+    /// Verify a field's computed value and checks now if what they read
+    /// is known; returns false when they must wait for later fields.
+    fn try_verify(&self, field: &FieldPlan, slot: usize, frame: &Frame) -> Result<bool, Error> {
+        match self.verify_field(field, slot, frame) {
+            Err(e) if e.kind == ErrorKind::Unsupported(UNRESOLVED.into()) => Ok(false),
+            other => other.map(|()| true),
+        }
+    }
+
     fn verify_field(&self, field: &FieldPlan, slot: usize, frame: &Frame) -> Result<(), Error> {
         if frame.spans[slot].is_none() {
             return Ok(());
@@ -575,7 +624,13 @@ impl<'p> Decoder<'p> {
                 match self.input[range.start] {
                     0 => Value::Bool(false),
                     1 => Value::Bool(true),
-                    b => return Err(invalid(format!("a bool byte is 0 or 1, not {b}")).at(at)),
+                    b => {
+                        return Err(err(ErrorKind::Mismatch {
+                            expected: "a bool byte, 0 or 1".into(),
+                            actual: b.to_string(),
+                        })
+                        .at(at));
+                    }
                 }
             }
             Node::Flag => Value::Bool(r.read_bits(&self.input, 1)? == 1),
@@ -622,7 +677,11 @@ impl<'p> Decoder<'p> {
             }
             Node::Enum { id } => {
                 let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
-                let raw = self.decode_node(&Node::Int(plan.repr), r, frame, index, order)?;
+                let raw = if plan.packed {
+                    scalar::int_from_raw(r.read_bits(&self.input, plan.repr.bits)?, plan.repr.bits, plan.repr.signed)
+                } else {
+                    self.decode_node(&Node::Int(plan.repr), r, frame, index, order)?
+                };
                 let raw = raw.as_int().expect("enum representations fit i128");
                 match plan.value(raw) {
                     Some(mut e) => {
@@ -988,6 +1047,16 @@ impl<'p> Decoder<'p> {
                 }
             }
         };
+        // A bytes or text value is bounded by max_field_length as soon as
+        // its size is known, before any of it is read.
+        if matches!(inner, Node::Bytes | Node::Str(_)) && size > self.limits.max_field_length {
+            return Err(err(ErrorKind::Limit {
+                limit: "max_field_length",
+                max: self.limits.max_field_length,
+                actual: size,
+            })
+            .at(r.byte_pos()));
+        }
         if size > self.limits.max_field_length.max(self.limits.max_input_size) {
             return Err(err(ErrorKind::Limit {
                 limit: "max_input_size",
@@ -1069,12 +1138,19 @@ impl<'p> Decoder<'p> {
             }
             return Ok(Value::Array(items));
         }
+        // In a greedy array of bit fields, bits too few for an element at
+        // the end of the last byte are padding.
+        let element_bits = match count {
+            CCount::Rest => self.prog.fixed_bits(element).filter(|b| b % 8 != 0),
+            _ => None,
+        };
         let mut i = 0u64;
         loop {
-            if let CCount::Rest = count
-                && r.at_end()
-            {
-                break;
+            if let CCount::Rest = count {
+                let left = (r.end * 8).saturating_sub(r.pos);
+                if left == 0 || element_bits.is_some_and(|b| left < b && left < 8) {
+                    break;
+                }
             }
             check_count(i + 1)?;
             let before = r.pos;

@@ -191,6 +191,22 @@ impl<'p> Entry<'p> {
         Ok((value, doc.decoder.extent()))
     }
 
+    /// Like [`Entry::decode_prefix`], also reporting where each field of
+    /// the root struct was read.
+    pub fn decode_prefix_spans(&self, data: impl Into<Bytes>) -> Result<(Value, u64, Vec<FieldSpan>), Error> {
+        let mut doc = self.open(data)?;
+        let root = std::mem::replace(&mut doc.root, Value::None);
+        let value = doc.decoder.expand(root)?;
+        doc.decoder.resolve_all()?;
+        let spans = doc
+            .decoder
+            .root_spans
+            .iter()
+            .map(|(name, start_bit, end_bit)| FieldSpan { path: name.to_string(), start_bit: *start_bit, end_bit: *end_bit })
+            .collect();
+        Ok((value, doc.decoder.extent(), spans))
+    }
+
     /// Read the root value; the objects its references point to are read
     /// when asked for, through the [`Document`].
     pub fn open(&self, data: impl Into<Bytes>) -> Result<Document<'p>, Error> {

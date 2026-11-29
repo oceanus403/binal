@@ -32,7 +32,7 @@ from binal import (
     UInt64,
 )
 from binal._internal.buffer import Writer
-from binal._internal.encoder import encode_into
+from binal._internal.runtime import encode_into
 from binal.errors import DecodeError, SchemaError, ValidationError
 
 
@@ -203,7 +203,8 @@ def test_checksum_error_precedes_model_error():
     bad[-1] ^= 0xFF
     with pytest.raises(DecodeError) as excinfo:
         Guarded.decode(bytes(bad))
-    assert "Checksum mismatch" in str(excinfo.value)
+    assert excinfo.value.path == "Guarded.cks"
+    assert excinfo.value.reason == "Value mismatch"
 
 
 def test_validation_error_paths_and_offsets():

@@ -29,7 +29,7 @@ from ..limits import Limits
 from ..types import BitOrderName, ByteOrderName
 from .btype import BinaryType, is_unbounded_greedy
 from .buffer import Reader
-from .decoder import decode_into
+from .runtime import decode_into
 from .limits_check import (
     check_buffered_input,
     check_field_length,

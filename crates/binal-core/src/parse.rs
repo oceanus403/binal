@@ -370,9 +370,17 @@ impl Parser {
             let name = self.name("a type name")?;
             self.expect_punct(":")?;
             let repr_span = self.span();
-            let repr = match self.ty_primary()? {
-                Type::Int(t) => t,
-                _ => return Err(SchemaError::at(repr_span, "an enum is backed by an integer type such as `u8`")),
+            let (repr, packed) = match self.ty_primary()? {
+                Type::Int(t) => (t, false),
+                Type::Bits { width: Expr::Int(w), signed } if (1..=128).contains(&w) => (
+                    IntType {
+                        bits: w as u32,
+                        signed,
+                        byte_order: None,
+                    },
+                    true,
+                ),
+                _ => return Err(SchemaError::at(repr_span, "an enum is backed by an integer type such as `u8`, or a bit field such as `bits(16)`")),
             };
             self.expect_punct("{")?;
             let variants = self.list("}", |p| {
@@ -392,7 +400,7 @@ impl Parser {
                     _ => Err(SchemaError::at(p.tokens[p.pos - 1].span, "expected an integer variant value")),
                 }
             })?;
-            (name, Vec::new(), TypeBody::Enum(Enum { repr, open, variants }))
+            (name, Vec::new(), TypeBody::Enum(Enum { repr, packed, open, variants }))
         } else if self.eat_word("type") {
             let name = self.name("a type name")?;
             let params = self.params()?;
@@ -454,6 +462,10 @@ impl Parser {
                 Tok::Ident(w) if w == "lsb" => Ok(Member::BitOrder(BitOrder::Lsb)),
                 _ => Err(SchemaError::at(self.tokens[self.pos - 1].span, "bit_order is `msb` or `lsb`")),
             };
+        }
+        if self.at_word("seek") && !self.next_is_colon() {
+            self.pos += 1;
+            return Ok(Member::Seek(self.expr()?));
         }
         if self.at_word("let") && !self.next_is_colon() {
             self.pos += 1;

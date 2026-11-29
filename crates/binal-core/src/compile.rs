@@ -77,8 +77,6 @@ pub(crate) struct StructPlan {
     pub space_slots: Vec<usize>,
     /// For each slot that is a piece of a gathered space: that space's slot.
     pub piece_of: Vec<Option<usize>>,
-    /// Fields with a computed value or checks, verified after decoding.
-    pub has_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -86,6 +84,7 @@ pub(crate) enum MemberPlan {
     Field(usize),
     /// A `let` binding stored in a hidden slot.
     Let(usize, CExpr),
+    Seek(CExpr),
     ByteOrder(CExpr),
     BitOrder(BitOrder),
 }
@@ -106,6 +105,7 @@ pub(crate) struct FieldPlan {
 #[derive(Debug)]
 pub(crate) struct EnumPlan {
     pub repr: IntType,
+    pub packed: bool,
     pub open: bool,
     pub variants: Vec<(Arc<str>, i128)>,
 }
@@ -371,9 +371,6 @@ impl Compiler<'_> {
                     return Err(SchemaError::new("an enum takes no parameters"));
                 }
                 check_int(&e.repr)?;
-                if e.variants.is_empty() {
-                    return Err(SchemaError::new("an enum needs at least one variant"));
-                }
                 let mut variants: Vec<(Arc<str>, i128)> = Vec::new();
                 for v in &e.variants {
                     if variants.iter().any(|(n, _)| **n == *v.name) {
@@ -398,6 +395,7 @@ impl Compiler<'_> {
                 }
                 Ok(Body::Enum(EnumPlan {
                     repr: e.repr,
+                    packed: e.packed,
                     open: e.open,
                     variants,
                 }))
@@ -455,7 +453,6 @@ impl Compiler<'_> {
         }
         let mut members = Vec::new();
         let mut fields = Vec::new();
-        let mut has_deferred = false;
         for m in &s.members {
             let before = Scope {
                 params,
@@ -467,6 +464,7 @@ impl Compiler<'_> {
             match m {
                 Member::ByteOrder(e) => members.push(MemberPlan::ByteOrder(self.expr_of(e, &before, &Kind::Order, "byte_order")?)),
                 Member::BitOrder(o) => members.push(MemberPlan::BitOrder(*o)),
+                Member::Seek(e) => members.push(MemberPlan::Seek(self.expr_of(e, &before, &Kind::Int, "the seek position")?)),
                 Member::Let { name, value } => {
                     let expr = self.expr(value, &before).map_err(|e| e.prefixed(&format!("let `{name}`: ")))?;
                     members.push(MemberPlan::Let(fields.len(), expr));
@@ -488,7 +486,6 @@ impl Compiler<'_> {
                         ..before.clone()
                     };
                     let plan = self.field(f, &before, &all, &kinds[fields.len()].kind).map_err(|e| e.or_span(f.span).prefixed(&format!("field `{}`: ", f.name)))?;
-                    has_deferred |= plan.value.is_some() || !plan.checks.is_empty();
                     members.push(MemberPlan::Field(fields.len()));
                     fields.push(plan);
                 }
@@ -519,7 +516,6 @@ impl Compiler<'_> {
             names,
             space_slots,
             piece_of,
-            has_deferred,
         })
     }
 
@@ -1167,7 +1163,7 @@ impl Compiler<'_> {
                 }
                 Kind::Bytes
             }
-            Start | InputSize => {
+            Start | InputSize | Here => {
                 arity(0)?;
                 Kind::Int
             }
@@ -1349,6 +1345,7 @@ impl Program {
                         match m {
                             MemberPlan::BitOrder(_) => return None,
                             MemberPlan::ByteOrder(_) | MemberPlan::Let(..) => {}
+                            MemberPlan::Seek(_) => return None,
                             MemberPlan::Field(slot) => {
                                 let f = &plan.fields[*slot];
                                 // Positioned data lies outside the sequence,
@@ -1420,7 +1417,7 @@ impl Program {
             Node::Int(t) => t.bits % 8 != 0,
             Node::Ref(r) => r.storage.bits % 8 != 0,
             Node::Bits { .. } | Node::Flag => true,
-            Node::Enum { id } => matches!(&self.types[*id].body, Body::Enum(e) if e.repr.bits % 8 != 0),
+            Node::Enum { id } => matches!(&self.types[*id].body, Body::Enum(e) if e.packed || e.repr.bits % 8 != 0),
             Node::Array { element, count } => !matches!(count, CCount::Prefix(_)) && self.starts_bit_packed(element),
             Node::Match { arms, .. } => arms.iter().all(|(_, n)| self.starts_bit_packed(n)),
             Node::Type { id, .. } => match &self.types[*id].body {

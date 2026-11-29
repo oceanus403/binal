@@ -80,8 +80,14 @@ pub enum ErrorKind {
     CheckFailed(String),
     /// A resource limit was exceeded.
     Limit { limit: &'static str, max: u64, actual: u64 },
-    /// The value given to the encoder does not fit the schema.
+    /// The value given to the encoder is not of the shape the schema
+    /// needs: the wrong kind of value, an unknown field, the wrong
+    /// alternative.
     WrongValue(String),
+    /// The value given to the encoder has the right shape but breaks a
+    /// rule of the layout: it does not fit its width, or disagrees with a
+    /// count, size, or terminator.
+    Constraint(String),
     /// The schema or value uses something the runtime cannot do here.
     Unsupported(String),
 }
@@ -133,7 +139,7 @@ impl Error {
             ErrorKind::RegionMismatch { expected, actual } => {
                 format!("the value covers {actual} bytes of its {expected}-byte region")
             }
-            ErrorKind::Invalid(message) | ErrorKind::WrongValue(message) => message.clone(),
+            ErrorKind::Invalid(message) | ErrorKind::WrongValue(message) | ErrorKind::Constraint(message) => message.clone(),
             ErrorKind::Mismatch { expected, actual } => format!("expected {expected}, found {actual}"),
             ErrorKind::CheckFailed(condition) => format!("check `{condition}` failed"),
             ErrorKind::Limit { limit, max, actual } => format!("{actual} exceeds the limit {limit} = {max}"),

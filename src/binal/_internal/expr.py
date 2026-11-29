@@ -205,7 +205,7 @@ def _check_computed(
             path=path,
             expected=f"at most {limits.max_collection_size}",
             received=value,
-            reason="Collection too large",
+            reason="Limit exceeded",
         )
     if kind == "length" and value > limits.max_field_length:
         _fail(
@@ -215,7 +215,7 @@ def _check_computed(
             path=path,
             expected=f"at most {limits.max_field_length}",
             received=value,
-            reason="Field too large",
+            reason="Limit exceeded",
         )
     return value
 

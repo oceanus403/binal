@@ -83,10 +83,6 @@ impl Reader {
         self.end.saturating_sub(self.byte_pos())
     }
 
-    pub fn at_end(&self) -> bool {
-        self.pos >= self.end * 8
-    }
-
     pub fn short(&self, needed: u64) -> Error {
         let available = self.remaining();
         let kind = if !self.framed {

@@ -52,8 +52,15 @@ fn err(kind: ErrorKind) -> Error {
     Error::new(Phase::Encode, kind)
 }
 
+/// The value is not of the shape the schema needs.
 fn wrong(message: impl Into<String>) -> Error {
     err(ErrorKind::WrongValue(message.into()))
+}
+
+/// The value has the right shape but breaks a rule the layout imposes:
+/// it does not fit its width, or disagrees with a count or a size.
+fn constraint(message: impl Into<String>) -> Error {
+    err(ErrorKind::Constraint(message.into()))
 }
 
 fn from_eval(e: EvalError) -> Error {
@@ -83,6 +90,8 @@ struct EFrame<'p> {
     start: u64,
     /// The level (address space) the struct is written in.
     level: usize,
+    /// The cursor's byte position before the member being written.
+    cursor: u64,
     /// For each gathered space: its stored bytes, and how many of them
     /// the pieces written so far took.
     gathers: Vec<(usize, Vec<u8>, usize)>,
@@ -164,6 +173,9 @@ struct Level<'p> {
     cell: Option<SpaceCell>,
     /// The document space this level re-writes, if it is one.
     doc_space: Option<usize>,
+    /// Where this space's first bit lands in the output, when its bytes
+    /// are stored as they are (no codec, or reversed): for layouts.
+    origin: Option<u64>,
 }
 
 impl Level<'_> {
@@ -178,6 +190,7 @@ impl Level<'_> {
             finished: false,
             cell,
             doc_space: None,
+            origin: None,
         }
     }
 }
@@ -307,6 +320,9 @@ impl Facts for Scope<'_, '_> {
     fn start(&self) -> u64 {
         self.frame.start
     }
+    fn here(&self) -> u64 {
+        self.frame.cursor
+    }
     fn sizeof(&self, slot: usize) -> EvalResult<u64> {
         if let Some((_, data, _)) = self.frame.gathers.iter().find(|(s, ..)| *s == slot) {
             return Ok(data.len() as u64);
@@ -371,7 +387,7 @@ impl<'p> Encoder<'p> {
         Encoder {
             prog,
             limits,
-            cur: Level::new(0, w, None),
+            cur: Level { origin: Some(0), ..Level::new(0, w, None) },
             outer: Vec::new(),
             next_level: 1,
             depth: 0,
@@ -503,6 +519,7 @@ impl<'p> Encoder<'p> {
                     space_cells: Vec::new(),
                     start: self.cur.w.byte_pos(),
                     level: self.cur.id,
+                    cursor: self.cur.w.byte_pos(),
                     gathers: Vec::new(),
                     plan: None,
                 }));
@@ -546,6 +563,7 @@ impl<'p> Encoder<'p> {
             space_cells: plan.space_slots.iter().map(|&s| (s, Rc::new(RefCell::new(SpaceState::NotYet)))).collect(),
             start: self.cur.w.byte_pos(),
             level: self.cur.id,
+            cursor: self.cur.w.byte_pos(),
             gathers: Vec::new(),
             plan: Some(plan),
         }));
@@ -564,9 +582,20 @@ impl<'p> Encoder<'p> {
         let entry_bit_order = self.cur.w.bit_order;
         let mut order = inherited;
         for member in &plan.members {
+            frame.borrow_mut().cursor = self.cur.w.byte_pos();
             match member {
                 MemberPlan::ByteOrder(e) => order = Order(Some(byte_order_value(&self.eval_now(e, &frame, None)?)?)),
                 MemberPlan::BitOrder(o) => self.cur.w.set_bit_order(*o),
+                MemberPlan::Seek(e) => match self.eval(e, &frame, None) {
+                    Ok(v) => {
+                        let at = to_u64(&v, "the seek position").map_err(from_eval)?;
+                        self.cur.w.align();
+                        self.cur.w.pos = at * 8;
+                    }
+                    // Not known yet: the data goes where the cursor is.
+                    Err(EvalError::Unresolved) => {}
+                    Err(e) => return Err(from_eval(e)),
+                },
                 MemberPlan::Let(slot, e) => {
                     let v = self.eval_now(e, &frame, None).map_err(|e| e.within(&plan.fields[*slot].name))?;
                     let mut f = frame.borrow_mut();
@@ -630,7 +659,7 @@ impl<'p> Encoder<'p> {
         let given = frame.borrow().values[slot].clone();
         if !present {
             if !given.is_none() {
-                return Err(wrong("the field's condition is false, so it must be absent (none), but a value was given"));
+                return Err(constraint("the field's condition is false, so it must be absent (none), but a value was given"));
             }
             frame.borrow_mut().known[slot] = true;
             return Ok(());
@@ -727,13 +756,13 @@ impl<'p> Encoder<'p> {
         Ok(())
     }
 
-    /// Record the field just written, when recording a layout. Only the
-    /// root space is recorded: positions in nested spaces are not
-    /// positions in the output.
+    /// Record the field just written, when recording a layout. Fields in
+    /// a space whose bytes are stored as they are have positions in the
+    /// output; others (a compressed space) are not recorded.
     fn record(&mut self, start: u64) {
-        if self.cur.id != 0 {
+        let Some(origin) = self.cur.origin else {
             return;
-        }
+        };
         if let Some(layout) = &mut self.layout {
             let mut path = String::new();
             for seg in &self.path {
@@ -742,7 +771,7 @@ impl<'p> Encoder<'p> {
                 }
                 path.push_str(seg);
             }
-            layout.push((path, start, self.cur.w.pos));
+            layout.push((path, origin + start, origin + self.cur.w.pos));
         }
     }
 
@@ -790,7 +819,7 @@ impl<'p> Encoder<'p> {
                 if !(1..=128).contains(&w) {
                     return Err(wrong(format!("the bit width {w} is not between 1 and 128")));
                 }
-                let raw = scalar::int_to_raw(value, w as u32, *signed).ok_or_else(|| wrong(format!("{value} does not fit {w} bits")))?;
+                let raw = scalar::int_to_raw(value, w as u32, *signed).ok_or_else(|| constraint(format!("{value} does not fit {w} bits")))?;
                 self.cur.w.write_bits(raw, w as u32)
             }
             Node::Float { format, byte_order } => {
@@ -861,7 +890,7 @@ impl<'p> Encoder<'p> {
                     let Some((host, hs)) = scope.host() else {
                         return Err(err(ErrorKind::Unsupported("the schema uses host conversions, and no host was given".into())));
                     };
-                    host.encode(*codec, value, &hs).map_err(wrong)?
+                    host.encode(*codec, value, &hs).map_err(|m| err(ErrorKind::Invalid(m)))?
                 };
                 self.encode_node(storage, &stored, frame, index, order)
             }
@@ -869,8 +898,11 @@ impl<'p> Encoder<'p> {
                 let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
                 let raw = match value {
                     Value::Enum(e) => {
+                        // A name that names a variant must agree with the
+                        // value; another name (a flag combination) is
+                        // judged by its value.
                         if let Some(name) = &e.variant
-                            && !plan.variants.iter().any(|(n, v)| n == name && *v == e.value)
+                            && plan.variants.iter().any(|(n, v)| n == name && *v != e.value)
                         {
                             return Err(wrong(format!("`{name}` = {} is not a variant of `{}`", e.value, self.prog.types[*id].name)));
                         }
@@ -884,9 +916,15 @@ impl<'p> Encoder<'p> {
                     other => return Err(wrong(format!("expected an enum value, found {}", other.kind()))),
                 };
                 if plan.value(raw).is_none() {
-                    return Err(wrong(format!("{raw} is not a value of enum `{}`", self.prog.types[*id].name)));
+                    return Err(constraint(format!("{raw} is not a value of enum `{}`", self.prog.types[*id].name)));
                 }
-                self.write_int(plan.repr, &Value::Int(raw), order)
+                if plan.packed {
+                    let bits = scalar::int_to_raw(&Value::Int(raw), plan.repr.bits, plan.repr.signed)
+                        .ok_or_else(|| constraint(format!("{raw} does not fit {} bits", plan.repr.bits)))?;
+                    self.cur.w.write_bits(bits, plan.repr.bits)
+                } else {
+                    self.write_int(plan.repr, &Value::Int(raw), order)
+                }
             }
             Node::Match { selector, arms } => {
                 let key = self.eval_now(selector, frame, index)?;
@@ -922,6 +960,8 @@ impl<'p> Encoder<'p> {
         }
         let mut level = Level::new(id, w, cell.clone());
         level.doc_space = doc_space;
+        let stored_as_is = matches!(codec, None | Some(crate::schema::Codec::Reverse));
+        level.origin = self.cur.origin.filter(|_| stored_as_is).map(|o| o + self.cur.w.pos.div_ceil(8) * 8);
         let outer = std::mem::replace(&mut self.cur, level);
         self.outer.push(outer);
         // A pool left out is empty apart from what is allocated into it.
@@ -983,7 +1023,7 @@ impl<'p> Encoder<'p> {
                 let remaining = data.len() - *used;
                 let n = take.unwrap_or(remaining);
                 if n > remaining {
-                    return Err(wrong(format!("the piece holds {n} bytes, but only {remaining} of the gathered space remain")));
+                    return Err(constraint(format!("the piece holds {n} bytes, but only {remaining} of the gathered space remain")));
                 }
                 let chunk = data[*used..*used + n].to_vec();
                 *used += n;
@@ -1054,7 +1094,7 @@ impl<'p> Encoder<'p> {
         if let Some((_, data, used)) = f.gathers.iter().find(|(s, ..)| *s == slot)
             && *used != data.len()
         {
-            return Err(wrong(format!("the pieces hold {used} of the gathered space's {} bytes", data.len())));
+            return Err(constraint(format!("the pieces hold {used} of the gathered space's {} bytes", data.len())));
         }
         let at = self.cur.w.pos;
         f.spans[slot] = Some((at, at));
@@ -1265,7 +1305,7 @@ impl<'p> Encoder<'p> {
 
     fn write_int(&mut self, t: IntType, value: &Value, order: Order) -> Result<(), Error> {
         let raw = scalar::int_to_raw(value, t.bits, t.signed).ok_or_else(|| {
-            wrong(format!("{value} does not fit a{} {}-bit integer", if t.signed { " signed" } else { "n unsigned" }, t.bits))
+            constraint(format!("{value} does not fit a{} {}-bit integer", if t.signed { " signed" } else { "n unsigned" }, t.bits))
         })?;
         if t.bits % 8 == 0 {
             let o = if t.bits == 8 { ByteOrder::Big } else { order.get(t.byte_order)? };
@@ -1319,10 +1359,10 @@ impl<'p> Encoder<'p> {
                     (_, v) => return Err(wrong(format!("expected bytes, found {}", v.kind()))),
                 };
                 if raw.len() as u64 > size {
-                    return Err(wrong(format!("{} bytes do not fit the {size}-byte padded field", raw.len())));
+                    return Err(constraint(format!("{} bytes do not fit the {size}-byte padded field", raw.len())));
                 }
                 if raw.last() == Some(pad) {
-                    return Err(wrong(format!(
+                    return Err(constraint(format!(
                         "the value ends with the pad byte {pad}, so decoding would strip it; it cannot round-trip"
                     )));
                 }
@@ -1369,7 +1409,7 @@ impl<'p> Encoder<'p> {
                 self.cur.w.align();
                 let data = &self.cur.w.buf[start..self.cur.w.byte_pos() as usize];
                 if (0..data.len()).step_by(*unit).any(|i| data[i..].starts_with(terminator)) {
-                    return Err(wrong(format!("the value contains its terminator {}", Value::bytes(terminator.clone()))));
+                    return Err(constraint(format!("the value contains its terminator {}", Value::bytes(terminator.clone()))));
                 }
                 self.cur.w.write_bytes(terminator)
             }
@@ -1392,7 +1432,7 @@ impl<'p> Encoder<'p> {
             CCount::Exact(e) => match self.eval(e, frame, None) {
                 Ok(v) => {
                     if !values_equal(&v, &n) {
-                        return Err(wrong(format!("the array has {} elements, but its count is {v}", items.len())));
+                        return Err(constraint(format!("the array has {} elements, but its count is {v}", items.len())));
                     }
                 }
                 Err(EvalError::Unresolved) => self.defer(frame, e, n.clone(), "count"),
@@ -1401,7 +1441,7 @@ impl<'p> Encoder<'p> {
             CCount::Prefix(p) => self.encode_node(p, &n, frame, None, order)?,
             CCount::Until(cond) => {
                 if items.is_empty() {
-                    return Err(wrong("an `until` array needs at least its final element"));
+                    return Err(constraint("an `until` array needs at least its final element"));
                 }
                 // Decoding stops at the first element the condition
                 // accepts, so it must accept the last one and no other.
@@ -1409,7 +1449,7 @@ impl<'p> Encoder<'p> {
                     let stop = self.until_holds(cond, item, frame, i as u64)?;
                     let last = i + 1 == items.len();
                     if stop != last {
-                        return Err(wrong(if last {
+                        return Err(constraint(if last {
                             "the last element does not satisfy the array's `until` condition".to_string()
                         } else {
                             format!("element {i} satisfies the `until` condition, so decoding would stop there")
@@ -1419,7 +1459,7 @@ impl<'p> Encoder<'p> {
             }
             CCount::Terminated(sentinel) => {
                 if let Some(i) = items.iter().position(|x| values_equal(x, sentinel)) {
-                    return Err(wrong(format!("element {i} equals the array's terminator")));
+                    return Err(constraint(format!("element {i} equals the array's terminator")));
                 }
             }
             CCount::Rest => {}
@@ -1464,6 +1504,9 @@ impl<'p> Encoder<'p> {
             fn start(&self) -> u64 {
                 self.inner.start()
             }
+            fn here(&self) -> u64 {
+                self.inner.here()
+            }
             fn sizeof(&self, slot: usize) -> EvalResult<u64> {
                 self.inner.sizeof(slot)
             }
@@ -1478,6 +1521,9 @@ impl<'p> Encoder<'p> {
             }
             fn max_field_length(&self) -> u64 {
                 self.inner.max_field_length()
+            }
+            fn host(&self) -> Option<(&dyn Host, HostScope)> {
+                self.inner.host()
             }
         }
         let f = frame.borrow();

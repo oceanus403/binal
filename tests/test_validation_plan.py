@@ -242,7 +242,9 @@ def test_short_integer_list_errors_are_unchanged() -> None:
     data = b"\x03\x00\x01\x00\x02\x00"
     with pytest.raises(DecodeError) as excinfo:
         Row.decode(data)
-    assert excinfo.value.reason == "Collection too large for input"
+    # The input holds two of the three elements it claims.
+    assert excinfo.value.reason == "Unexpected end of input"
+    assert excinfo.value.path == "Row.values[2]"
     # A stream's total length is unknown, so elements are read one at
     # a time and the error names the element that ran out.
     with pytest.raises(DecodeError) as excinfo:

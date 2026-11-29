@@ -112,6 +112,11 @@ pub enum Member {
     /// A named value computed from earlier fields: zero bytes, not part
     /// of the decoded value, and readable by later expressions.
     Let { name: String, value: Expr },
+    /// Move the cursor to this absolute position; the fields that
+    /// follow are read from there. When encoding, a position that is not
+    /// known yet leaves the cursor where it is, and whatever computes
+    /// the position is computed from where the data landed.
+    Seek(Expr),
 }
 
 /// A named, typed value in a struct.
@@ -165,6 +170,10 @@ impl Field {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Enum {
     pub repr: IntType,
+    /// The representation is a bit field of `repr.bits` bits, read from
+    /// the bit stream like `bits(n)`, rather than a byte-aligned integer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packed: bool,
     /// An open enum accepts values that name no variant; a closed one
     /// rejects them.
     #[serde(default)]
@@ -570,6 +579,8 @@ pub enum Builtin {
     Bytesof,
     /// Absolute position where the current struct starts.
     Start,
+    /// The cursor's position: where the next member is read or written.
+    Here,
     /// Index of the current element, inside an array element's arguments.
     Index,
     /// Total size of the address space being decoded.
@@ -599,6 +610,7 @@ impl Builtin {
         ("offsetof", Builtin::Offsetof),
         ("bytesof", Builtin::Bytesof),
         ("start", Builtin::Start),
+        ("here", Builtin::Here),
         ("index", Builtin::Index),
         ("input_size", Builtin::InputSize),
         ("rfind", Builtin::Rfind),

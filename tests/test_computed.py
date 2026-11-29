@@ -109,8 +109,9 @@ def test_computed_offset_fixed_position() -> None:
     assert Blob.decode(b"\x01\x00\x02\x00\x00\x00\x07\x02xy") == blob
 
 
-def test_computed_offset_encode_mismatch() -> None:
-    """A computed offset that disagrees with the layout fails encode."""
+def test_computed_offset_positions_the_next_field() -> None:
+    """A computed offset is where the next field goes: it is honoured,
+    with the gap before it zero, and read back from there."""
 
     class Blob(BinaryModel):
         name: Annotated[bytes, Prefixed(UInt8)]
@@ -119,8 +120,12 @@ def test_computed_offset_encode_mismatch() -> None:
         )
         payload: Annotated[bytes, Prefixed(UInt8)]
 
-    with pytest.raises(ValidationError):
-        Blob(name=b"abc", payload=b"data").encode()
+    blob = Blob(name=b"abc", payload=b"data")
+    data = blob.encode()
+    assert len(data) == 102 + 5
+    assert data[102:] == b"\x04data"
+    assert data[8:102] == bytes(94)
+    assert Blob.decode(data) == blob
 
 
 # --- Computed lengths, widths, alignments ----------------------------------

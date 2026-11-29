@@ -54,6 +54,9 @@ fn type_def(out: &mut String, def: &TypeDef) {
                         let _ = write!(out, "bit_order {}", if *o == BitOrder::Msb { "msb" } else { "lsb" });
                     }
                     Member::Field(f) => field(out, f),
+                    Member::Seek(e) => {
+                        let _ = write!(out, "seek {}", expr(e));
+                    }
                     Member::Let { name, value } => {
                         let _ = write!(out, "let {name} = {}", expr(value));
                     }
@@ -64,7 +67,12 @@ fn type_def(out: &mut String, def: &TypeDef) {
         }
         TypeBody::Enum(e) => {
             let open = if e.open { "open " } else { "" };
-            let _ = writeln!(out, "{open}enum {}: {} {{", def.name, ty(&Type::Int(e.repr)));
+            let repr = if e.packed {
+                ty(&Type::Bits { width: Expr::Int(e.repr.bits as i128), signed: e.repr.signed })
+            } else {
+                ty(&Type::Int(e.repr))
+            };
+            let _ = writeln!(out, "{open}enum {}: {repr} {{", def.name);
             for v in &e.variants {
                 let _ = writeln!(out, "    {} = {},", v.name, v.value);
             }
@@ -348,6 +356,7 @@ mod tests {
     fn round_trips() {
         let src = r#"
             open enum Kind: u8 { data = 1, ack = 2 }
+            enum Flags: bits(16) { a = 1 }
             type Word(wide: bool) = match wide { true => u64, false => u32 }
             struct Packet(wide: bool) {
                 byte_order big,
@@ -362,6 +371,7 @@ mod tests {
                 _: u32le = crc32(bytesof(kind, len)) where (1 + 2) * 3 > 0,
                 next: [Kind; terminated Kind.ack],
                 let double = len * 2,
+                seek double,
                 x: u8 = len > 3 ? 1 : 2,
                 pool: space(zlib) bytes size 4,
                 g: space(zlib) Kind gather(pad, follow(p, a, b, len * 2)),

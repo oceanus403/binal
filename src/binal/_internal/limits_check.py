@@ -30,11 +30,11 @@ def check_input_size(n: int, limits: Limits, *, path: str = "") -> None:
     """Reject a record of ``n`` bytes larger than ``max_model_size``."""
     if n > limits.max_model_size:
         raise DecodeError(
-            f"Model size {n} exceeds limit {limits.max_model_size}",
+            f"{n} exceeds the limit max_model_size = {limits.max_model_size}",
             path=path,
             expected=f"at most {limits.max_model_size}",
             available=n,
-            reason="Model too large",
+            reason="Limit exceeded",
         )
 
 
@@ -47,7 +47,7 @@ def check_output_size(n: int, limits: Limits, *, path: str = "") -> None:
     """
     if n > limits.max_model_size:
         raise EncodeError(
-            f"Model size {n} exceeds limit {limits.max_model_size}",
+            f"{n} exceeds the limit max_model_size = {limits.max_model_size}",
             path=path,
             expected=f"at most {limits.max_model_size}",
             received=n,
@@ -69,12 +69,12 @@ def check_field_length(
         )
     if n > limits.max_field_length:
         raise DecodeError(
-            f"Field length {n} exceeds limit {limits.max_field_length}",
+            f"{n} exceeds the limit max_field_length = {limits.max_field_length}",
             path=path,
             offset=offset,
             expected=f"at most {limits.max_field_length}",
             received=n,
-            reason="Field too large",
+            reason="Limit exceeded",
         )
 
 
@@ -93,12 +93,12 @@ def check_collection_size(
         )
     if n > limits.max_collection_size:
         raise DecodeError(
-            f"Collection size {n} exceeds limit {limits.max_collection_size}",
+            f"{n} exceeds the limit max_collection_size = {limits.max_collection_size}",
             path=path,
             offset=offset,
             expected=f"at most {limits.max_collection_size}",
             received=n,
-            reason="Collection too large",
+            reason="Limit exceeded",
         )
 
 
@@ -106,11 +106,11 @@ def check_buffered_input(n: int, limits: Limits, *, path: str = "") -> None:
     """Reject buffered input larger than ``max_buffered_input``."""
     if n > limits.max_buffered_input:
         raise DecodeError(
-            f"Buffered input exceeds limit {limits.max_buffered_input}",
+            f"the buffered input exceeds the limit max_buffered_input = {limits.max_buffered_input}",
             path=path,
             expected=f"at most {limits.max_buffered_input}",
             received=n,
-            reason="Buffered input too large",
+            reason="Limit exceeded",
         )
 
 

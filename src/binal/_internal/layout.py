@@ -1,8 +1,9 @@
 """Runtime layout of an instance's encoding.
 
-The layout comes from one real encoding pass, not from re-deriving the
-encoder's framing rules, so it cannot drift from what ``encode()``
-writes. Field kinds and nesting come from the compiled binary types.
+The layout comes from a real encoding pass -- the engine records where
+it writes each field -- not from re-deriving the framing rules, so it
+cannot drift from what ``encode()`` writes. Field kinds and nesting
+come from the compiled binary types.
 """
 
 from __future__ import annotations
@@ -11,29 +12,22 @@ from typing import TYPE_CHECKING, cast
 
 from ..layout import FieldLayout, ModelLayout
 from .btype import ListType, kind_name, unwrap
-from .buffer import Writer
-from .encoder import encode_into
-from .spec import FieldSpec, config_of, is_model, specs_of
+from .runtime import encode_bytes
+from .spec import FieldSpec, is_model, specs_of
 
 if TYPE_CHECKING:
     from ..model import BinaryModel
 
 
 def build_layout(instance: BinaryModel) -> ModelLayout:
-    """The layout of ``instance``'s encoding."""
-    cls = type(instance)
-    config = config_of(cls)
-    writer = Writer(bit_order=config.bit_order, limits=config.limits)
-    bit_offsets: dict[str, tuple[int, int]] = {}
-    encode_into(instance, writer, config.byte_order, cls.__name__, {}, bit_offsets)
-    # The logical end, before the final flush pads to a whole byte.
-    total_bits = writer.tell_bits()
-    writer.flush_bits()
+    """The layout of ``instance``'s encoding, as the engine wrote it."""
+    data, spans = encode_bytes(instance, layout=True)
+    top = {path: (start, end) for path, start, end in spans if "." not in path and "[" not in path}
     fields: list[FieldLayout] = []
-    for spec in specs_of(cls):
-        if spec.name not in bit_offsets:
-            continue  # absent When field: no wire representation
-        bit_start, bit_end = bit_offsets[spec.name]
+    for spec in specs_of(type(instance)):
+        if spec.name not in top or spec.is_context:
+            continue  # absent, or not on the wire
+        bit_start, bit_end = top[spec.name]
         # Byte extent from the bit range: a field sharing a byte with
         # its neighbours occupies that byte.
         byte_start = bit_start // 8
@@ -47,14 +41,12 @@ def build_layout(instance: BinaryModel) -> ModelLayout:
                 bit_offset=bit_start,
                 byte_size=byte_end - byte_start,
                 bit_size=bit_end - bit_start,
-                children=_children(
-                    spec, getattr(instance, spec.name), byte_start, bit_start
-                ),
+                children=_children(spec, getattr(instance, spec.name), byte_start, bit_start),
             )
         )
-    return ModelLayout(
-        fields=tuple(fields), total_bytes=len(writer.data), total_bits=total_bits
-    )
+    # The logical end, before the final padding to a whole byte.
+    total_bits = max((end for _, end in top.values()), default=0)
+    return ModelLayout(fields=tuple(fields), total_bytes=len(data), total_bits=total_bits)
 
 
 def _children(

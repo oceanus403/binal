@@ -1,0 +1,797 @@
+"""Lowering: a ``BinaryModel`` declaration to the portable schema.
+
+The Rust runtime executes the schema; this module translates a model's
+compiled field specs (``FieldSpec`` / ``BinaryType``) into it. What has
+an exact meaning in the schema is written as schema; what only Python
+can evaluate -- callables, codecs, context resolution, float formats
+the runtime does not implement -- becomes a *host* function or
+conversion, evaluated by :class:`Host` during decoding and encoding.
+
+``lower(cls, portable=True)`` refuses host parts instead, and adds the
+field constraints as ``where`` checks: the result is a schema that runs
+in any language. The runtime form leaves constraints to the one Python
+validation pass (``validate_model``), which also checks what no schema
+can (``Custom``, ``Pattern``, ``__binal_validate__``).
+"""
+
+from __future__ import annotations
+
+import codecs
+import enum
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from .. import checksum as checksums
+from ..codecs import Codec
+from ..errors import BinalError, SchemaError
+from ..types import Integer, VarInt
+from .btype import (
+    BinaryType,
+    BitType,
+    BoolType,
+    BytesType,
+    CodecType,
+    ConstrainedType,
+    ContextType,
+    CountComputed,
+    CountFixed,
+    CountGreedy,
+    CountPrefix,
+    CountRef,
+    CountTerminated,
+    EnumType,
+    FixedFrame,
+    FloatType,
+    IntType,
+    ListType,
+    ModelType,
+    PrefixedFrame,
+    StrType,
+    TerminatedFrame,
+    UnionType,
+    VarIntType,
+    unwrap,
+)
+from .context import context_names
+from .expr import EvalScope
+from .floats import FLOAT_BITS, pack_float, unpack_float
+from .spec import FieldSpec, config_of, specs_of
+
+if TYPE_CHECKING:
+    from ..model import BinaryModel
+
+type Json = Any
+
+#: Float formats the runtime implements; the rest are host conversions.
+_NATIVE_FLOATS = {"binary16": "binary16", "bfloat16": "bfloat16", "binary32": "binary32", "binary64": "binary64"}
+
+#: Python codec names of the text encodings the runtime implements.
+_ENCODINGS = {
+    "utf-8": "utf8",
+    "ascii": "ascii",
+    "latin-1": "latin1",
+    "iso8859-1": "latin1",
+    "utf-16-le": "utf16le",
+    "utf-16-be": "utf16be",
+    "utf-32-le": "utf32le",
+    "utf-32-be": "utf32be",
+}
+
+_CHECKSUMS: dict[Callable[[bytes], int], str] = {
+    checksums.CRC8: "crc8",
+    checksums.CRC16: "crc16",
+    checksums.CRC16Modbus: "crc16_modbus",
+    checksums.CRC32: "crc32",
+    checksums.CRC32C: "crc32c",
+    checksums.CRC64: "crc64",
+    checksums.Adler32: "adler32",
+}
+
+_SCALAR_NAMES = re.compile(r"^(u|i)\d+(le|be)?$|^(f16|bf16|f32|f64)(le|be)?$")
+
+
+# -- Schema JSON builders ----------------------------------------------------
+
+
+def _int(bits: int, signed: bool, order: str | None = None) -> Json:
+    t: dict[str, Any] = {"bits": bits, "signed": signed}
+    if order is not None:
+        t["byte_order"] = order
+    return {"int": t}
+
+
+def _lit(value: object, lowering: _Lowering) -> Json:
+    """A literal expression for a Python constant."""
+    if isinstance(value, enum.Enum):
+        return {"int": int(value.value)}
+    if isinstance(value, bool):
+        return {"bool": value}
+    if isinstance(value, int):
+        return {"int": value}
+    if isinstance(value, float):
+        return {"float": value}
+    if isinstance(value, (bytes, bytearray)):
+        return {"bytes": list(value)}
+    if isinstance(value, str):
+        return {"str": value}
+    raise _NotPortable(f"the constant {value!r} has no schema literal")
+
+
+def _name(n: str) -> Json:
+    return {"name": n}
+
+
+def _bin(op: str, a: Json, b: Json) -> Json:
+    return {"binary": [op, a, b]}
+
+
+def _call(builtin: str, *args: Json) -> Json:
+    return {"call": [builtin, list(args)]}
+
+
+class _NotPortable(Exception):
+    """A part with no portable meaning (raised only when lowering portably)."""
+
+
+# -- Host --------------------------------------------------------------------
+
+
+@dataclass
+class Host:
+    """Evaluates the host functions and conversions of a lowered model.
+
+    Functions and codecs are numbered in the order lowering created them;
+    the Rust runtime calls back with the number.
+    """
+
+    functions: list[Callable[[list[Any], dict[str, Any]], Any]] = field(default_factory=list)
+    codecs: list[tuple[Callable[[Any, dict[str, Any]], Any], Callable[[Any, dict[str, Any]], Any]]] = field(default_factory=list)
+
+    def evaluate(self, function: int, args: list[Any], scope: dict[str, Any]) -> Any:
+        return self.functions[function](args, scope)
+
+    def decode(self, codec: int, stored: Any, scope: dict[str, Any]) -> Any:
+        return self.codecs[codec][0](stored, scope)
+
+    def encode(self, codec: int, value: Any, scope: dict[str, Any]) -> Any:
+        return self.codecs[codec][1](value, scope)
+
+
+_CONTEXT = "__ctx_"
+
+
+class Opaque:
+    """A Python value the runtime carries without interpreting it."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+
+def _plain(value: object) -> object:
+    return value.value if isinstance(value, Opaque) else value
+
+
+def _eval_scope(scope: dict[str, Any]) -> EvalScope:
+    """The ``EvalScope`` a Python callable expects: fields so far, and
+    the context fields that have values."""
+    values = {k: _plain(v) for k, v in scope.items() if not k.startswith(_CONTEXT)}
+    context = {k[len(_CONTEXT) :]: _plain(v) for k, v in scope.items() if k.startswith(_CONTEXT) and v is not None}
+    return EvalScope(values, context)
+
+
+def _host_error(exc: Exception, what: str) -> Exception:
+    if isinstance(exc, BinalError):
+        return exc
+    return ValueError(f"{what} failed: {exc}")
+
+
+# -- Lowering ----------------------------------------------------------------
+
+
+@dataclass
+class Lowered:
+    """A model's schema and the Python parts needed to run it."""
+
+    schema: Json
+    root: str
+    #: Struct and enum type name -> (class, init field names) / enum class.
+    classes: dict[str, Any]
+    host: Host
+    #: The root's context parameters, in order.
+    context: tuple[str, ...]
+    #: The root is a storage wrapper: the model is its `value` field.
+    wrapped: bool
+
+    def to_json(self) -> str:
+        return json.dumps(self.schema)
+
+
+def lower(cls: type[BinaryModel], *, portable: bool = False) -> Lowered:
+    """Lower ``cls`` and every model it contains."""
+    lowering = _Lowering(portable)
+    try:
+        name = lowering.model(cls)
+        wrapped = config_of(cls).storage_bits is not None
+        if wrapped:
+            name = lowering.storage_root(cls, name)
+    except _NotPortable as exc:
+        raise SchemaError(f"{cls.__name__} has no portable schema: {exc}") from None
+    return Lowered(
+        schema={"types": lowering.types},
+        root=name,
+        classes=lowering.classes,
+        host=lowering.host,
+        context=lowering.params_of(cls),
+        wrapped=wrapped,
+    )
+
+
+class _Lowering:
+    def __init__(self, portable: bool) -> None:
+        self.portable = portable
+        self.types: list[Json] = []
+        self.names: dict[Any, str] = {}
+        self.used: set[str] = set()
+        self.classes: dict[str, Any] = {}
+        self.host = Host()
+
+    # -- names ---------------------------------------------------------------
+
+    def fresh(self, base: str) -> str:
+        name = re.sub(r"\W", "_", base.replace("<locals>.", "")) or "Model"
+        if name[0].isdigit() or _SCALAR_NAMES.match(name) or name in {"str", "bits", "sbits", "match", "space", "ref", "either", "bytes", "bool", "flag"}:
+            name = f"M_{name}"
+        candidate, n = name, 1
+        while candidate in self.used:
+            n += 1
+            candidate = f"{name}_{n}"
+        self.used.add(candidate)
+        return candidate
+
+    def function(self, fn: Callable[[list[Any], dict[str, Any]], Any], what: str) -> int:
+        if self.portable:
+            raise _NotPortable(what)
+        self.host.functions.append(fn)
+        return len(self.host.functions) - 1
+
+    def codec(self, decode: Callable[[Any, dict[str, Any]], Any], encode: Callable[[Any, dict[str, Any]], Any], what: str) -> int:
+        if self.portable:
+            raise _NotPortable(what)
+        self.host.codecs.append((decode, encode))
+        return len(self.host.codecs) - 1
+
+    def params_of(self, cls: type[BinaryModel]) -> tuple[str, ...]:
+        return tuple(sorted(context_names(cls)))
+
+    # -- models ----------------------------------------------------------------
+
+    def model(self, cls: type[BinaryModel], byte_order: str | None = None) -> str:
+        """The struct for ``cls`` (in ``byte_order`` when it is overridden)."""
+        order = byte_order or config_of(cls).byte_order
+        key = (cls, order)
+        if key in self.names:
+            return self.names[key]
+        suffix = "" if order == config_of(cls).byte_order else f"_{order}"
+        name = self.fresh(cls.__qualname__ + suffix)
+        self.names[key] = name
+        specs = specs_of(cls)
+        self.classes[name] = (cls, tuple(s.name for s in specs if not s.is_derived))
+        index = len(self.types)
+        self.types.append(None)  # reserved: the model may contain itself
+        config = config_of(cls)
+        members: list[Json] = [{"byte_order": {"byte_order": order}}, {"bit_order": config.bit_order}]
+        offsets = {s.offset_target: s for s in self._offset_targets(specs)}
+        outer_order, self._current_order = self._current_order, order
+        try:
+            for spec in specs:
+                link = offsets.get(spec.name)
+                if link is None:
+                    members.append({"field": self.field(cls, spec, specs, offsets)})
+                    continue
+                # Python's Offset: the target is read at the stored position,
+                # and reading continues from the further of where the cursor
+                # was and the target's end.
+                mark = f"__before_{spec.name}"
+                members.append({"let": {"name": mark, "value": _call("here")}})
+                members.append({"seek": self.offset_position(link.offset_spec)})
+                members.append({"field": self.field(cls, spec, specs, offsets)})
+                end = _bin("add", _call("offsetof", _name(spec.name)), _call("sizeof", _name(spec.name)))
+                members.append({"seek": _call("max", _name(mark), end)})
+        finally:
+            self._current_order = outer_order
+        params = [{"name": _CONTEXT + n, "kind": "any"} for n in self.params_of(cls)]
+        self.types[index] = {"name": name, "params": params, "body": {"struct": {"members": members}}}
+        return name
+
+    def storage_root(self, cls: type[BinaryModel], name: str) -> str:
+        """A root for a ``BitModel`` with storage: the storage bytes,
+        reversed when the bit order and the storage byte order disagree,
+        hold the model."""
+        root = self.fresh(name + "_storage")
+        params = [{"name": _CONTEXT + n, "kind": "any"} for n in self.params_of(cls)]
+        field_ = {"name": "value", "type": self.storage_space(cls, name)}
+        self.types.append({"name": root, "params": params, "body": {"struct": {"members": [{"field": field_}]}}})
+        return root
+
+    def storage_space(self, cls: type[BinaryModel], name: str, byte_order: str | None = None) -> Json:
+        config = config_of(cls)
+        assert config.storage_bits is not None
+        # A field-level byte order overrides the class's for the storage word.
+        storage_order = config.storage_order or byte_order or config.byte_order
+        reverse = (config.bit_order == "msb") != (storage_order == "big")
+        space: dict[str, Any] = {"inner": self.named(cls, name)}
+        if reverse:
+            space["codec"] = "reverse"
+        return {"framed": {"inner": {"space": space}, "frame": {"size": {"int": config.storage_bits // 8}}}}
+
+    def named(self, cls: type[BinaryModel], name: str) -> Json:
+        args = [self.context_arg(n) for n in self.params_of(cls)]
+        return {"named": {"name": name, "args": args}}
+
+    def context_arg(self, n: str) -> Json:
+        """A nested model's context value: the supplied value, else the
+        enclosing model's field of the same name, else none."""
+
+        def resolve(_: list[Any], scope: dict[str, Any]) -> Any:
+            supplied = scope.get(_CONTEXT + n)
+            if supplied is not None:
+                return supplied
+            return scope.get(n)
+
+        return {"host": {"function": self.function(resolve, "context fields are supplied by Python"), "args": []}}
+
+    def _offset_targets(self, specs: tuple[FieldSpec, ...]) -> list[Any]:
+        from .compiler import resolve_offset_target
+
+        out = []
+        for spec in specs:
+            if spec.offset is not None:
+                spec_target = resolve_offset_target(spec, specs)
+                out.append(_OffsetLink(spec, spec_target))
+        return out
+
+    # -- fields ----------------------------------------------------------------
+
+    def field(self, cls: type[BinaryModel], spec: FieldSpec, specs: tuple[FieldSpec, ...], offsets: dict[str, Any]) -> Json:
+        out: dict[str, Any] = {"name": spec.name}
+        btype = spec.btype
+        if spec.is_context:
+            out["type"] = self.context_field(spec)
+            return out
+        if spec.padding is not None:
+            n = spec.padding.length
+            out["type"] = {"framed": {"inner": "bytes", "frame": {"size": {"int": n}}}}
+            out["value"] = _call("zeros", {"int": n})
+            return out
+        out["type"] = self.type(btype, spec.name)
+        if spec.when is not None:
+            out["condition"] = self.condition(spec)
+        if spec.align is not None:
+            out["align"] = self.int_expr(spec.align.alignment, f"{spec.name}: Align")
+        if spec.const is not None:
+            out["value"] = _lit(spec.const.value, self)
+        elif spec.length_of is not None:
+            target = next(s for s in specs if s.name == spec.length_of.field)
+            out["value"] = self.length_of(target)
+        elif spec.count_of is not None:
+            out["value"] = _call("len", _name(spec.count_of.field))
+        elif spec.checksum is not None:
+            out["value"] = self.checksum(spec)
+        elif spec.offset is not None:
+            out["value"] = self.offset_value(spec, specs)
+        if self.portable:
+            checks = self.checks(spec)
+            if checks:
+                out["checks"] = checks
+        return out
+
+    def context_field(self, spec: FieldSpec) -> Json:
+        """A context field: no bytes; its value is the supplied context
+        (or the enclosing model's field), else its default."""
+        name = spec.name
+        has_default = spec.has_default
+        default = spec.default
+
+        from .context import check_context_value, context_py_type
+
+        py_type = context_py_type(spec)
+
+        def decode(_: Any, scope: dict[str, Any]) -> Any:
+            supplied = scope.get(_CONTEXT + name)
+            if isinstance(supplied, Opaque):
+                check_context_value(py_type, supplied.value, name)
+                return supplied.value
+            if supplied is not None:  # the enclosing model's field
+                return supplied
+            if has_default:
+                return default
+            from ..errors import ValidationError
+
+            raise ValidationError(f"Missing context value for '{name}'", path=name, expected=f"a context value for '{name}'")
+
+        codec = self.codec(decode, lambda _v, _s: b"", "context fields are supplied by Python")
+        return {"host": {"codec": codec, "storage": {"framed": {"inner": "bytes", "frame": {"size": {"int": 0}}}}}}
+
+    def length_of(self, target: FieldSpec) -> Json:
+        """Python's LengthOf: the length of the target's data, not of its
+        encoding -- a prefix or terminator is not counted. Host functions
+        receive the target as an argument, so the runtime knows what they
+        read."""
+        btype = unwrap(target.btype)
+        if isinstance(btype, (ListType, BytesType)):
+            return _call("len", _name(target.name))
+        if isinstance(btype, StrType):
+            encoding = btype.encoding
+
+            def text_length(args: list[Any], _s: dict[str, Any]) -> int:
+                value = _plain(args[0])
+                return 0 if value is None else len(value.encode(encoding))
+
+            fn = self.function(text_length, f"LengthOf({target.name}) of text")
+            return {"host": {"function": fn, "args": [_name(target.name)]}}
+        if isinstance(btype, CodecType) or (isinstance(btype, ModelType) and btype.frame is None):
+            # A byte-bounded list or a nested model: the bytes it encodes to.
+            return _call("sizeof", _name(target.name))
+
+        def model_length(args: list[Any], _s: dict[str, Any]) -> int:
+            value = _plain(args[0])
+            return value.encoded_size() if hasattr(value, "encoded_size") else len(value)
+
+        fn = self.function(model_length, f"LengthOf({target.name})")
+        return {"host": {"function": fn, "args": [_name(target.name)]}}
+
+    def condition(self, spec: FieldSpec) -> Json:
+        assert spec.when is not None
+        if isinstance(spec.when.field, str):
+            return _bin("eq", _name(spec.when.field), _lit(spec.when.equals, self))
+        predicate = spec.when.field
+
+        def call(_: list[Any], scope: dict[str, Any]) -> bool:
+            try:
+                return bool(predicate(_eval_scope(scope)))
+            except KeyError as exc:
+                missing = exc.args[0] if exc.args else "?"
+                from ..errors import DecodeError
+
+                raise DecodeError(f"When condition reads missing field '{missing}'", path=spec.name, reason="Missing dependency") from None
+            except Exception as exc:
+                raise _host_error(exc, "When condition") from exc
+
+        return {"host": {"function": self.function(call, f"{spec.name}: When(callable)"), "args": []}}
+
+    def int_expr(self, expr: object, what: str) -> Json:
+        if type(expr) is int:
+            return {"int": expr}
+        if isinstance(expr, str):
+            return _name(expr)
+        assert callable(expr)
+        fn = expr
+
+        def call(_: list[Any], scope: dict[str, Any]) -> int:
+            try:
+                return fn(_eval_scope(scope))
+            except KeyError as exc:
+                missing = exc.args[0] if exc.args else "?"
+                raise ValueError(f"reads missing field '{missing}'") from None
+
+        return {"host": {"function": self.function(call, f"{what}(callable)"), "args": []}}
+
+    def checksum(self, spec: FieldSpec) -> Json:
+        assert spec.checksum is not None
+        covered = _call("bytesof", *(_name(f) for f in spec.checksum.fields))
+        builtin = _CHECKSUMS.get(spec.checksum.algorithm)
+        if builtin is not None:
+            return _call(builtin, covered)
+        algorithm = spec.checksum.algorithm
+        fn = self.function(lambda args, _s: algorithm(bytes(args[0])), f"{spec.name}: a custom checksum algorithm")
+        return {"host": {"function": fn, "args": [covered]}}
+
+    def offset_value(self, spec: FieldSpec, specs: tuple[FieldSpec, ...]) -> Json:
+        assert spec.offset is not None
+        target = spec.offset.target
+        if isinstance(target, str):
+            at = _call("offsetof", _name(target))
+            if spec.offset.base == "self":
+                return _bin("sub", at, _call("offsetof", _name(spec.name)))
+            return at
+        return self.int_expr(target, f"{spec.name}: Offset")
+
+    def offset_position(self, spec: FieldSpec) -> Json:
+        assert spec.offset is not None
+        if spec.offset.base == "self":
+            return _bin("add", _call("offsetof", _name(spec.name)), _name(spec.name))
+        return _name(spec.name)
+
+    def checks(self, spec: FieldSpec) -> list[Json]:
+        from ..constraints import MaxLength, MinLength, Range
+
+        out = []
+        for c in spec.constraints:
+            if isinstance(c, Range):
+                out.append(_bin("and", _bin("ge", _name(spec.name), _lit(c.minimum, self)), _bin("le", _name(spec.name), _lit(c.maximum, self))))
+            elif isinstance(c, (MaxLength, MinLength)) and not isinstance(unwrap(spec.btype), StrType):
+                bound = c.maximum if isinstance(c, MaxLength) else c.minimum
+                out.append(_bin("le" if isinstance(c, MaxLength) else "ge", _call("len", _name(spec.name)), {"int": bound}))
+            else:
+                raise _NotPortable(f"{spec.name}: the constraint {c!r} has no schema form")
+        return out
+
+    # -- types -----------------------------------------------------------------
+
+    def type(self, btype: BinaryType, path: str) -> Json:
+        match btype:
+            case ConstrainedType(inner=inner):
+                return self.type(inner, path)
+            case IntType(bits=bits, signed=signed, byte_order=order):
+                if bits > 128:
+                    return self.wide_int(bits, signed, order)
+                return _int(bits, signed, order if bits % 8 == 0 and bits > 8 else None)
+            case FloatType(format=fmt, byte_order=order):
+                if fmt in _NATIVE_FLOATS:
+                    t: dict[str, Any] = {"format": _NATIVE_FLOATS[fmt]}
+                    if order is not None:
+                        t["byte_order"] = order
+                    return {"float": t}
+                return self.host_float(fmt, order, path)
+            case BoolType():
+                return "bool"
+            case VarIntType(kind=kind, zigzag=zigzag, bits=bits):
+                if zigzag:
+                    if kind != "uleb128":
+                        raise SchemaError(f"{path}: a zigzag {kind} varint is not supported by the runtime")
+                    return {"var_int": {"zigzag": {"bits": bits}}}
+                return {"var_int": kind}
+            case BitType() as t:
+                return self.bits(t, path)
+            case EnumType(enum_cls=enum_cls, underlying=underlying, on_unknown=on_unknown):
+                return {"named": {"name": self.enum(enum_cls, underlying.bits, underlying.signed, underlying.byte_order, on_unknown)}}
+            case BytesType(frame=frame):
+                return self.framed("bytes", frame, path)
+            case StrType(frame=frame, encoding=encoding):
+                return self.text(frame, encoding, path)
+            case ListType(element=element, count=count):
+                return {"array": {"element": self.type(element, f"{path}[]"), "count": self.count(count, path)}}
+            case ModelType(cls=cls, frame=frame, byte_order=order):
+                name = self.model(cls, order)
+                inner = self.storage_space(cls, name, order) if config_of(cls).storage_bits is not None else self.named(cls, name)
+                return self.framed(inner, frame, path)
+            case CodecType(codec=codec, storage=storage):
+                return self.host_codec(codec, storage, path)
+            case UnionType(tagged_union=tagged, members=members):
+                return self.union(tagged, members, path)
+            case ContextType():
+                raise SchemaError(f"{path}: a context type outside a context field")
+        raise SchemaError(f"{path}: cannot lower {btype!r}")
+
+    def framed(self, inner: Json, frame: Any, path: str, unit: int = 1) -> Json:
+        match frame:
+            case None:
+                return inner
+            case PrefixedFrame(prefix=prefix):
+                return {"framed": {"inner": inner, "frame": {"prefix": self.prefix(prefix)}}}
+            case FixedFrame(length=length, exact=exact, pad=pad, strip=strip):
+                size = self.int_expr(length, f"{path}: the length")
+                is_text = isinstance(inner, dict) and "str" in inner
+                if exact or (inner != "bytes" and not is_text):
+                    return {"framed": {"inner": inner, "frame": {"size": size}}}
+                if not strip:
+                    return self.padded_keep(inner, size, pad, path)
+                return {"framed": {"inner": inner, "frame": {"padded": {"size": size, "pad": pad[0]}}}}
+            case TerminatedFrame(terminator=terminator):
+                return {"framed": {"inner": inner, "frame": {"terminated": list(terminator)}}}
+        raise SchemaError(f"{path}: cannot lower the frame {frame!r}")
+
+    def padded_keep(self, inner: Json, size: Json, pad: bytes, path: str) -> Json:
+        """``Padded(strip=False)``: padded on encode, kept on decode."""
+        text = inner if isinstance(inner, dict) else None
+        encoding = {v: k for k, v in _ENCODINGS.items()}.get(text["str"]) if text else None
+
+        def decode(raw: Any, _s: dict[str, Any]) -> Any:
+            return raw.decode(encoding) if encoding else raw
+
+        def encode(value: Any, scope: dict[str, Any]) -> Any:
+            raw = value.encode(encoding) if encoding else bytes(value)
+            n = size["int"] if "int" in size else scope[size["name"]]
+            return raw + pad * (n - len(raw))
+
+        codec = self.codec(decode, encode, f"{path}: Padded(strip=False)")
+        return {"host": {"codec": codec, "storage": {"framed": {"inner": "bytes", "frame": {"size": size}}}}}
+
+    def padded_text(self, frame: FixedFrame, encoding: str, path: str) -> Json:
+        """A padded string: Python's rule -- for a NUL pad the text ends at
+        the first NUL and the rest must be zero; a multi-byte encoding
+        strips trailing NUL characters."""
+        from ..errors import ValidationError
+        from .text import decode_str, unpad_str
+
+        size = self.int_expr(frame.length, f"{path}: the length")
+        pad, strip = frame.pad, frame.strip
+
+        def decode(raw: Any, _s: dict[str, Any]) -> str:
+            raw = bytes(raw)
+            return unpad_str(raw, encoding, pad, path) if strip else decode_str(raw, encoding, path)
+
+        def encode(value: Any, scope: dict[str, Any]) -> bytes:
+            raw = value.encode(encoding)
+            n = size["int"] if "int" in size else _plain(scope[size["name"]]) if "name" in size else len(raw)
+            if len(raw) > n:
+                raise ValidationError(f"{path} encodes to {len(raw)} bytes, more than {n}", path=path, expected=f"at most {n} bytes", received=value)
+            padded = raw + pad * (n - len(raw))
+            # Whatever the padding rule hides cannot be written.
+            if strip and decode(padded, scope) != value:
+                raise ValidationError(f"{path} would not decode to the same text after padding", path=path, received=value)
+            return padded
+
+        codec = self.codec(decode, encode, f"{path}: a padded string")
+        return {"host": {"codec": codec, "storage": {"framed": {"inner": "bytes", "frame": {"size": size}}}}}
+
+    def prefix(self, prefix: Any) -> Json:
+        if isinstance(prefix, Integer):
+            # A length or count is never negative: a signed prefix reads
+            # as its unsigned pattern, and a large value is rejected by
+            # the limits or the input's end.
+            return _int(prefix.bits, False, prefix.byte_order)
+        if isinstance(prefix, VarInt):
+            return self.type(VarIntType(prefix.kind, prefix.zigzag, prefix.bits), "prefix")
+        raise SchemaError(f"cannot lower the prefix {prefix!r}")
+
+    def text(self, frame: Any, encoding: str, path: str) -> Json:
+        name = codecs.lookup(encoding).name
+        native = _ENCODINGS.get(name)
+        if isinstance(frame, FixedFrame) and not frame.exact:
+            return self.padded_text(frame, encoding, path)
+        if native is not None:
+            return self.framed({"str": native}, frame, path)
+
+        # Other encodings: bytes, decoded by Python's codecs.
+        def decode(raw: Any, _s: dict[str, Any]) -> str:
+            return bytes(raw).decode(encoding)
+
+        def encode(value: Any, _s: dict[str, Any]) -> bytes:
+            return value.encode(encoding)
+
+        codec = self.codec(decode, encode, f"{path}: the {encoding} encoding")
+        return {"host": {"codec": codec, "storage": self.framed("bytes", frame, path)}}
+
+    def count(self, count: Any, path: str) -> Json:
+        match count:
+            case CountFixed(n=n):
+                return {"exact": {"int": n}}
+            case CountRef(field=f):
+                return {"exact": _name(f)}
+            case CountComputed(expr=e):
+                return {"exact": self.int_expr(e, f"{path}: the count")}
+            case CountPrefix(prefix=prefix):
+                return {"prefix": self.prefix(prefix)}
+            case CountGreedy():
+                return "rest"
+            case CountTerminated(sentinel=sentinel, include=include):
+                if callable(sentinel):
+                    predicate = sentinel
+
+                    def call(_: list[Any], scope: dict[str, Any]) -> bool:
+                        return bool(predicate(scope["it"]))
+
+                    return {"until": {"host": {"function": self.function(call, f"{path}: Terminated(callable)"), "args": []}}}
+                if include:
+                    return {"until": _bin("eq", _name("it"), _lit(sentinel, self))}
+                return {"terminated": _lit(sentinel, self)}
+        raise SchemaError(f"{path}: cannot lower the count {count!r}")
+
+    def bits(self, t: BitType, path: str) -> Json:
+        width = t.width
+        if t.enum_cls is not None:
+            if not isinstance(width, int):
+                raise SchemaError(f"{path}: an enum bit field needs a fixed width")
+            return {"named": {"name": self.enum(t.enum_cls, width, t.signed, None, t.on_unknown, packed=True)}}
+        if t.is_bool:
+            if width != 1:
+                raise SchemaError(f"{path}: a boolean bit field is 1 bit wide")
+            return "flag"
+        # A bit field of any width, whole bytes included: read from the bit
+        # stream, not as a byte-aligned integer.
+        return {"bits": {"width": self.int_expr(width, f"{path}: the bit width"), "signed": t.signed}}
+
+    def enum(self, enum_cls: type[enum.Enum], bits: int, signed: bool, order: str | None, on_unknown: str, packed: bool = False) -> str:
+        key = (enum_cls, bits, signed, order, on_unknown, packed)
+        if key in self.names:
+            return self.names[key]
+        name = self.fresh(enum_cls.__qualname__)
+        self.names[key] = name
+        seen: set[int] = set()
+        variants = []
+        lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+        for member_name, member in enum_cls.__members__.items():
+            value = int(member.value)
+            # A member that cannot be stored is never decoded; encoding it
+            # is a validation error.
+            if value in seen or not lo <= value <= hi:
+                continue
+            seen.add(value)
+            variants.append({"name": member_name, "value": value})
+        open_ = on_unknown == "keep" or issubclass(enum_cls, enum.Flag)
+        repr_ = _int(bits, signed, order if bits % 8 == 0 and bits > 8 else None)["int"]
+        body = {"repr": repr_, "open": open_, "variants": variants}
+        if packed:
+            body["packed"] = True
+        self.types.append({"name": name, "body": {"enum": body}})
+        self.classes[name] = enum_cls
+        return name
+
+    def union(self, tagged: Any, members: tuple[Any, ...], path: str) -> Json:
+        models = [m for m in members if m is not type(None)]
+        if tagged is None:
+            return {"either": [self.named(m, self.model(m)) for m in models]}
+        arms = [
+            {"pattern": _lit(key, self), "type": self.named(model, self.model(model))}
+            for key, model in tagged.variants.items()
+        ]
+        return {"match": {"selector": _name(tagged.discriminator), "arms": arms}}
+
+    def host_codec(self, codec: Codec[Any, Any], storage: BinaryType, path: str) -> Json:
+        from .validate import validate_value
+
+        # The stored value is checked against the storage type and its
+        # constraints, after encoding and before decoding.
+        def decode(stored: Any, scope: dict[str, Any]) -> Any:
+            validate_value(storage, stored, path)
+            try:
+                return codec.decode(stored, _eval_scope(scope))
+            except Exception as exc:
+                raise _host_error(exc, f"Codec for {path}") from exc
+
+        def encode(value: Any, scope: dict[str, Any]) -> Any:
+            try:
+                stored = codec.encode(value, _eval_scope(scope))
+            except Exception as exc:
+                raise _host_error(exc, f"Codec for {path}") from exc
+            validate_value(storage, stored, path)
+            return stored
+
+        index = self.codec(decode, encode, f"{path}: the codec {type(codec).__name__}")
+        return {"host": {"codec": index, "storage": self.type(storage, path)}}
+
+    def host_float(self, fmt: Any, order: str | None, path: str) -> Json:
+        """A float format the runtime lacks: its bytes, converted by Python."""
+        nbytes = FLOAT_BITS[fmt] // 8
+        # Without an override, the byte order is the model's.
+        resolved = order or self._current_order
+
+        def decode(raw: Any, _s: dict[str, Any]) -> float:
+            return unpack_float(bytes(raw), fmt, resolved)
+
+        def encode(value: Any, _s: dict[str, Any]) -> bytes:
+            return pack_float(float(value), fmt, resolved)
+
+        codec = self.codec(decode, encode, f"{path}: the {fmt} float format")
+        return {"host": {"codec": codec, "storage": {"framed": {"inner": "bytes", "frame": {"size": {"int": nbytes}}}}}}
+
+    def wide_int(self, bits: int, signed: bool, order: str | None) -> Json:
+        if bits % 8:
+            raise SchemaError(f"a {bits}-bit integer that is not whole bytes is not supported by the runtime")
+        resolved = order or self._current_order
+
+        def decode(raw: Any, _s: dict[str, Any]) -> int:
+            return int.from_bytes(bytes(raw), resolved, signed=signed)
+
+        def encode(value: Any, _s: dict[str, Any]) -> bytes:
+            return int(value).to_bytes(bits // 8, resolved, signed=signed)
+
+        codec = self.codec(decode, encode, f"a {bits}-bit integer")
+        return {"host": {"codec": codec, "storage": {"framed": {"inner": "bytes", "frame": {"size": {"int": bits // 8}}}}}}
+
+    _current_order: str = "big"
+
+
+@dataclass
+class _OffsetLink:
+    offset_spec: FieldSpec
+    offset_target: str
+
+
+__all__ = ["Host", "Lowered", "lower"]

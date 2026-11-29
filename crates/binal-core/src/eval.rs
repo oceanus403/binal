@@ -64,6 +64,7 @@ pub(crate) trait Facts {
     fn it(&self) -> Option<&Value>;
     fn index(&self) -> Option<u64>;
     fn start(&self) -> u64;
+    fn here(&self) -> u64;
     fn sizeof(&self, slot: usize) -> EvalResult<u64>;
     fn offsetof(&self, slot: usize) -> EvalResult<u64>;
     fn bytesof(&self, slot: usize) -> EvalResult<Bytes>;
@@ -163,6 +164,7 @@ fn call(b: Builtin, args: &[CExpr], f: &dyn Facts) -> EvalResult<Value> {
     };
     Ok(match b {
         Start => Value::Int(f.start() as i128),
+        Here => Value::Int(f.here() as i128),
         Index => Value::Int(f.index().ok_or_else(|| invalid("`index()` outside an array element"))? as i128),
         InputSize => match f.input() {
             Some(input) => Value::Int(input.len() as i128),
