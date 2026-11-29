@@ -23,6 +23,33 @@ fmt.decode("List", b"\x01\x05\x00")                      # {"head": {"value": 5,
 reads a schema file, and `export_schema(Model).format()` gives the
 format of a model.
 
+Records stored back to back decode and encode in one call:
+
+```python
+fmt = Format("struct S { a: u8, b: u16le }")
+data = fmt.encode_many("S", [{"a": 1, "b": 2}, {"a": 3, "b": 4}])
+fmt.decode_many("S", data)   # [{"a": 1, "b": 2}, {"a": 3, "b": 4}]
+```
+
+A failure's path starts with the record's index (`[1].b`), and its
+offset counts from the start of the input.
+
+## Format schemas
+
+The repository's
+[`formats/`](https://github.com/oceanus403/binal/tree/main/formats)
+directory holds schemas for real file formats: ELF, ZIP, PCAPNG, TIFF,
+MP4, SQLite, PNG, GIF, WAV, tar, and gzip. Each decodes and re-encodes
+its sample files byte for byte, and they show how the language handles
+offsets, checksums, compression, and nested containers.
+
+```python
+from pathlib import Path
+
+png = Format.load("formats/png.binal")
+image = png.decode("Png", Path("image.png").read_bytes())
+```
+
 ## Documents
 
 `open` keeps references as references:
