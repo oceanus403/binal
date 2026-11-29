@@ -132,6 +132,10 @@ struct Pending {
 
 enum Slot {
     Pending(Pending),
+    /// Being read: a reference to it now would read it inside itself.
+    Reading,
+    /// Its read failed, with this error, which every later access gets.
+    Failed(Error),
     /// Another reference to an object already known by `id`.
     Alias(usize),
     Done(Object),
@@ -1094,12 +1098,27 @@ impl<'p> Decoder<'p> {
     /// Read the object `id` if it has not been read yet.
     pub fn resolve(&mut self, id: usize) -> Result<usize, Error> {
         let id = self.canonical(id);
-        let Some(Slot::Pending(_)) = self.objects.get(id) else {
-            return Ok(id);
-        };
-        let Slot::Pending(p) = std::mem::replace(&mut self.objects[id], Slot::Alias(id)) else {
+        match self.objects.get(id) {
+            Some(Slot::Pending(_)) => {}
+            Some(Slot::Reading) => {
+                return Err(invalid(
+                    "the references form a cycle: an object is reached again while it is being read",
+                ));
+            }
+            Some(Slot::Failed(e)) => return Err(e.clone()),
+            _ => return Ok(id),
+        }
+        let Slot::Pending(p) = std::mem::replace(&mut self.objects[id], Slot::Reading) else {
             unreachable!()
         };
+        let result = self.read_object(id, p);
+        if let Err(e) = &result {
+            self.objects[id] = Slot::Failed(e.clone());
+        }
+        result
+    }
+
+    fn read_object(&mut self, id: usize, p: Pending) -> Result<usize, Error> {
         let space = match &p.space {
             Where::Space(s) => *s,
             Where::Cell(cell) => cell.get().ok_or_else(|| {
@@ -1115,8 +1134,10 @@ impl<'p> Decoder<'p> {
                         .all(|(x, y)| values_equal(x, y))
             })
         {
-            self.objects[id] = Slot::Alias(*canonical);
-            return Ok(*canonical);
+            let canonical = *canonical;
+            self.objects[id] = Slot::Alias(canonical);
+            // The object it is the same as may itself be unread or being read.
+            return self.resolve(canonical);
         }
         self.memo
             .entry(key)

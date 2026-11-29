@@ -555,6 +555,19 @@ fn a_space_gathered_from_a_field_and_a_chain() {
 }
 
 #[test]
+fn an_object_that_failed_to_read_keeps_failing() {
+    // The reference points past the end of the input: reading the object
+    // fails, and every later access reports that again (it used to hang).
+    let p = program("struct Node { v: u8 } struct Root { r: ref(u8) Node }");
+    let e = p.entry("Root").unwrap();
+    let mut doc = e.open(vec![200]).unwrap();
+    let first = doc.resolve_all().unwrap_err();
+    assert!(first.to_string().contains("past the end"), "{first}");
+    assert_eq!(doc.resolve_all().unwrap_err(), first);
+    assert!(e.encode_document(&mut doc).is_err());
+}
+
+#[test]
 fn a_looping_chain_is_rejected() {
     let p = program(CHAINED);
     // head = 3 bytes, chain at 5 pointing to itself.
