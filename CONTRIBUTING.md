@@ -12,15 +12,18 @@ This project follows Atomic Commit and Conventional Commits.
 
 ## Development
 
+The package includes a Rust extension, so a Rust toolchain is needed
+(`uv sync` builds it with maturin).
+
 ```bash
 uv sync --locked
-uv run ruff format
-uv run ruff check
-uv run pyright
-uv run pytest
-uv run pytest --cov=binal
+scripts/check.sh   # every check CI runs, stopping at the first failure
 uv build
 ```
+
+Benchmarks: `cargo bench -p binal-core` (the engine) and
+`uv run --with construct python benchmarks/bench_compare.py` (against
+`struct` and Construct).
 
 ## Releases
 
