@@ -12,7 +12,7 @@ This project follows Atomic Commit and Conventional Commits.
 
 ## Development
 
-The package includes a Rust extension, so a Rust toolchain is needed
+The package includes a Rust extension, so Rust 1.88 or newer is needed
 (`uv sync` builds it with maturin).
 
 ```bash
