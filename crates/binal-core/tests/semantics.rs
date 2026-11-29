@@ -921,3 +921,16 @@ fn a_schema_states_its_version() {
     let err = Program::from_json(future).unwrap_err();
     assert!(err.to_string().contains("version 2"), "{err}");
 }
+
+#[test]
+fn an_enum_given_by_name_is_its_variant_to_expressions() {
+    let p = program(
+        "enum Kind: u8 { data = 1, ping = 2 }
+         struct M { kind: Kind, extra: u8 if kind == Kind.data }",
+    );
+    let m = p.entry("M").unwrap();
+    let named = s().with("kind", "data").with("extra", Value::Int(7));
+    assert_eq!(m.encode(&named.into()).unwrap(), [1, 7]);
+    let ping = s().with("kind", "ping");
+    assert_eq!(m.encode(&ping.into()).unwrap(), [2]);
+}

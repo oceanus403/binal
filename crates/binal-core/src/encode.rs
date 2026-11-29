@@ -608,6 +608,18 @@ impl<'p> Encoder<'p> {
         result
     }
 
+    /// The enum value `name` names in enum `id`, or the name itself
+    /// when it names no variant (encoding the field reports that).
+    fn variant_named(&self, id: TypeId, name: &str) -> Value {
+        let Body::Enum(plan) = &self.prog.types[id].body else {
+            unreachable!("Node::Enum names an enum")
+        };
+        match plan.variants.iter().find(|(n, _)| &**n == name) {
+            Some((_, raw)) => Value::Enum(plan.value(*raw).expect("a variant")),
+            None => Value::Str(name.into()),
+        }
+    }
+
     fn encode_struct(
         &mut self,
         id: TypeId,
@@ -634,7 +646,12 @@ impl<'p> Encoder<'p> {
             } else {
                 given.get(&f.name)
             };
-            values.push(v.cloned().unwrap_or(Value::None));
+            values.push(match (v, &f.node) {
+                // An enum given by a variant's name is that variant:
+                // expressions see the value a decoder would produce.
+                (Some(Value::Str(name)), Node::Enum { id }) => self.variant_named(*id, name),
+                _ => v.cloned().unwrap_or(Value::None),
+            });
             // A computed field is known once computed; a given value
             // for it is only checked against the computed one.
             known.push(f.value.is_none() && v.is_some());
