@@ -494,7 +494,10 @@ class Ref:
       default two equal values are two objects: identity is not
       equality.
 
-    The target must be a model. Decoding replaces each reference by its
+    The target is a model, or a value -- bytes, a string, a list --
+    that the field's other markers (``Sized("count")``, ``Prefixed``,
+    ``Array``) describe; a size inside a value is a field name or a
+    literal. Decoding replaces each reference by its
     object (copying shared ones); ``Model.open`` keeps references, their
     sharing, and cycles. A Python object graph with a cycle has no plain
     encoding; edit a document instead. Inside a callable (a ``When``

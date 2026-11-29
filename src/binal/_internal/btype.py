@@ -265,7 +265,8 @@ class RefType:
     at ``base + address * unit``; ``null`` means no object, when the
     field is ``optional``."""
 
-    target: ModelType
+    #: A model, or the type of a value (bytes, a string, a list).
+    target: BinaryType
     storage: IntType
     base: Any = 0
     unit: Any = 1
@@ -577,8 +578,12 @@ def size_references(btype: BinaryType) -> frozenset[str]:
             return _frame_refs(frame)
         case ModelType(frame=frame):
             return _frame_refs(frame)
-        case RefType(base=base, unit=unit):
-            return frozenset(e for e in (base, unit) if isinstance(e, str))
+        case RefType(base=base, unit=unit, target=target):
+            own = frozenset(e for e in (base, unit) if isinstance(e, str))
+            # A value's sizes are read where the reference is.
+            if isinstance(target, ModelType):
+                return own
+            return own | size_references(target)
         case BitType(width=width):
             return frozenset({width}) if isinstance(width, str) else frozenset()
         case ListType(element=element, count=CountRef(field=field)):

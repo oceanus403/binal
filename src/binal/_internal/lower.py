@@ -60,6 +60,7 @@ from .btype import (
     TerminatedFrame,
     UnionType,
     VarIntType,
+    size_references,
     unwrap,
 )
 from .context import context_names
@@ -693,6 +694,11 @@ class _Lowering:
         if isinstance(expr, str):
             return _name(expr)
         assert callable(expr)
+        if self._in_alias:
+            raise SchemaError(
+                f"{what}: inside a referenced value, a size is a field name or "
+                "a literal, not a callable"
+            )
         fn = expr
 
         # The runtime checks that the result is an integer.
@@ -870,13 +876,16 @@ class _Lowering:
 
     def reference(self, ref: RefType, path: str) -> Json:
         """``ref(storage, base, unit, null, align, intern) Target``."""
-        cls = ref.target.cls
-        if config_of(cls).storage_bits is not None:
-            raise SchemaError(
-                f"{path}: a Ref target must be a model without a storage word"
-            )
-        name = self.model(cls, self.order_of(ref.target.byte_order))
-        target = self.named(cls, name, ref.target.args, path)["named"]
+        if isinstance(ref.target, ModelType):
+            cls = ref.target.cls
+            if config_of(cls).storage_bits is not None:
+                raise SchemaError(
+                    f"{path}: a Ref target must be a model without a storage word"
+                )
+            name = self.model(cls, self.order_of(ref.target.byte_order))
+            target = self.named(cls, name, ref.target.args, path)["named"]
+        else:
+            target = self.value_target(ref.target, path)
         body: dict[str, Json] = {
             "storage": _int(
                 ref.storage.bits,
@@ -898,6 +907,25 @@ class _Lowering:
         if ref.intern:
             body["intern"] = True
         return {"ref": body}
+
+    def value_target(self, btype: BinaryType, path: str) -> Json:
+        """A named type for a referenced value: an alias whose parameters
+        are the fields its sizes name, passed from where the reference is."""
+        names = sorted(size_references(btype))
+        name = self.fresh(f"{self._model}_{path}")
+        outer, self._in_alias = self._in_alias, True
+        try:
+            body = self.lower_type(btype, path)
+        finally:
+            self._in_alias = outer
+        self.types.append(
+            {
+                "name": name,
+                "params": [{"name": n, "kind": "int"} for n in names],
+                "body": {"alias": body},
+            }
+        )
+        return {"name": name, "args": [_name(n) for n in names]}
 
     def framed(
         self, inner: Json, frame: Frame | None, path: str, unit: int = 1
@@ -1220,6 +1248,8 @@ class _Lowering:
             }
         }
 
+    #: Lowering a referenced value, which sees only its parameters.
+    _in_alias: bool = False
     #: The byte order in effect; None after a ``ByteOrderMark``.
     _current_order: ByteOrderName | None = "big"
 

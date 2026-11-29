@@ -588,32 +588,39 @@ def _finish(
     btype: BinaryType, markers: _Markers, name: str, wrap_constraints: bool
 ) -> BinaryType:
     """Validate a compiled type's byte order and wrap its constraints."""
+    # The markers of a reference to a value describe the value.
+    described: BinaryType
+    match unwrap(btype):
+        case RefType(target=target) if not isinstance(target, ModelType):
+            described = target
+        case _:
+            described = btype
     if markers.byte_order is not None:
         if markers.byte_order not in ("big", "little"):
             raise SchemaError(
                 f"Field '{name}': byte_order must be 'big' or 'little', "
                 f"got {markers.byte_order!r}"
             )
-        if kind_name(btype) not in ("int", "float", "enum", "model"):
+        if kind_name(described) not in ("int", "float", "enum", "model"):
             raise SchemaError(
                 f"Field '{name}': ByteOrder only applies to int, float, "
-                f"enum, and nested-model fields, not {kind_name(btype)}"
+                f"enum, and nested-model fields, not {kind_name(described)}"
             )
     # A dangling Sized/Array marker -- one that no framing or count
     # mechanism consumes -- is a schema error, not a silent no-op.
     if markers.array is not None and not isinstance(
-        unwrap(btype), (ListType, CodecType)
+        unwrap(described), (ListType, CodecType)
     ):
         raise SchemaError(
             f"Field '{name}': Array only applies to list fields, not "
-            f"{kind_name(btype)} fields"
+            f"{kind_name(described)} fields"
         )
     if markers.sized is not None and not isinstance(
-        unwrap(btype), (BytesType, StrType, ModelType, CodecType)
+        unwrap(described), (BytesType, StrType, ModelType, CodecType)
     ):
         raise SchemaError(
             f"Field '{name}': Sized only applies to bytes, str, or "
-            f"nested-model fields, not {kind_name(btype)} fields"
+            f"nested-model fields, not {kind_name(described)} fields"
         )
     if wrap_constraints and markers.constraints:
         return ConstrainedType(btype, tuple(markers.constraints))
@@ -1064,10 +1071,37 @@ def _ref_type(base: Any, markers: _Markers, name: str) -> RefType:
             f"Field '{name}': Ref(null=...) needs the field to be "
             f"{getattr(base, '__name__', base)} | None"
         )
-    if not (isinstance(target, type) and issubclass(target, BinaryModel)):
+    storage = prefix_spec(ref.storage)
+    if not isinstance(storage, Integer) or storage.bits % 8 or storage.bits > 64:
         raise SchemaError(
-            f"Field '{name}': a Ref points to a BinaryModel, not {target!r}; "
-            "wrap other values in a model"
+            f"Field '{name}': a Ref is stored as a whole-byte integer of at most "
+            "64 bits, e.g. Ref(UInt32)"
+        )
+    storage_type = IntType(storage.bits, storage.signed, storage.byte_order)
+    if not (isinstance(target, type) and issubclass(target, BinaryModel)):
+        # A value: the field's other markers describe the object.
+        if markers.args is not None:
+            raise SchemaError(f"Field '{name}': Args applies to a Ref to a model")
+        own = (Ref, When, Range, MaxLength, MinLength, Pattern, Custom)
+        value = compile_binary_type(
+            Annotated[(target, *(m for m in markers.raw if not isinstance(m, own)))],
+            name,
+            wrap_constraints=False,
+        )
+        if _computed_sizes(value):
+            raise SchemaError(
+                f"Field '{name}': the size of a referenced value is a field name "
+                "or a literal, not a callable"
+            )
+        return RefType(
+            target=value,
+            storage=storage_type,
+            base=ref.base,
+            unit=ref.unit,
+            null=ref.null,
+            align=ref.align,
+            intern=ref.intern,
+            optional=optional,
         )
     for label, marker in (
         ("Sized", markers.sized),
@@ -1081,12 +1115,6 @@ def _ref_type(base: Any, markers: _Markers, name: str) -> RefType:
                 f"Field '{name}': {label} does not apply to a Ref field; "
                 "put it on a field of the target model"
             )
-    storage = prefix_spec(ref.storage)
-    if not isinstance(storage, Integer) or storage.bits % 8 or storage.bits > 64:
-        raise SchemaError(
-            f"Field '{name}': a Ref is stored as a whole-byte integer of at most "
-            "64 bits, e.g. Ref(UInt32)"
-        )
     return RefType(
         target=ModelType(
             target,
@@ -1094,7 +1122,7 @@ def _ref_type(base: Any, markers: _Markers, name: str) -> RefType:
             markers.byte_order,
             args=_model_args(target, markers.args, name),
         ),
-        storage=IntType(storage.bits, storage.signed, storage.byte_order),
+        storage=storage_type,
         base=ref.base,
         unit=ref.unit,
         null=ref.null,
@@ -1102,6 +1130,26 @@ def _ref_type(base: Any, markers: _Markers, name: str) -> RefType:
         intern=ref.intern,
         optional=optional,
     )
+
+
+def _computed_sizes(btype: BinaryType) -> bool:
+    """True if a size inside ``btype`` is computed by a callable."""
+    match unwrap(btype):
+        case (
+            BytesType(frame=FixedFrame(length=length))
+            | StrType(frame=FixedFrame(length=length))
+        ):
+            return callable(length)
+        case BitType(width=width):
+            return callable(width)
+        case ListType(count=CountComputed()):
+            return True
+        case ListType(element=element):
+            return _computed_sizes(element)
+        case CodecType(storage=storage):
+            return _computed_sizes(storage)
+        case _:
+            return False
 
 
 def _is_model_class(base: Any) -> bool:

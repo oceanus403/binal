@@ -5,12 +5,6 @@ with one engine everywhere. This roadmap lists planned work by area.
 Items are not commitments to a release date; priorities follow
 correctness first, then completeness, then performance.
 
-## Modeling
-
-
-- **References to non-model values.** Allow `Ref` to target bytes,
-  strings, and arrays directly, without a wrapper model.
-
 ## Formats
 
 - **SQLite invariants.** Model the page count, freelist, and

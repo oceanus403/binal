@@ -121,7 +121,7 @@ def test_base_and_unit_place_objects_in_pages() -> None:
     [
         (Annotated[Node, Ref(UInt8, null=0)], r"needs the field to be Node \| None"),
         (Annotated[Node | None, Ref(UInt8)], "needs the address that means none"),
-        (Annotated[bytes, Ref(UInt8)], "points to a BinaryModel"),
+        (Annotated[bytes, Ref(UInt8), Sized(lambda s: 1)], "not a callable"),
         (Annotated[Node, Ref(UInt8), Sized(2)], "Sized does not apply to a Ref"),
         (Annotated[Node, Ref(Annotated[int, binal.VarInt("uleb128")])], "whole-byte"),
         (Annotated[bytes, Space()], "Space applies to a nested BinaryModel"),
@@ -131,6 +131,23 @@ def test_invalid_references_are_schema_errors(annotation: Any, message: str) -> 
     with pytest.raises(SchemaError, match=message):
         bad = type("Bad", (BinaryModel,), {"__annotations__": {"x": annotation}})
         bad.schema()
+
+
+class Strings(BinaryModel, byte_order="big"):
+    size: UInt8
+    blob: Annotated[bytes, Ref(UInt8), Sized("size")]
+    name: Annotated[str | None, Ref(UInt8, null=0), Prefixed(UInt8)]
+    words: Annotated[list[UInt16], Ref(UInt8), Array(2)]
+
+
+@pytest.mark.parametrize("name", ["hi", None])
+def test_a_ref_points_to_bytes_strings_and_lists(name: str | None) -> None:
+    value = Strings(size=3, blob=b"abc", name=name, words=[1, 2])
+    data = value.encode()
+    assert Strings.decode(data) == value
+    assert Strings.open(data).encode() == data
+    # The size is a parameter of the referenced type: no Python runs.
+    assert binal.host_parts(Strings) == ()
 
 
 def test_marker_arguments_are_checked() -> None:

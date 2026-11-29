@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   earlier `bytes` fields and chains of objects -- as SQLite overflow
   pages and FAT cluster chains require. The pieces are derived fields
   that encoding fills from the model.
+- A `Ref` may point to bytes, a string, or a list, described by the
+  field's other markers (`Annotated[bytes, Ref(UInt32), Sized("count")]`),
+  without a wrapper model.
 
 ## [0.5.1] - 2026-11-28
 

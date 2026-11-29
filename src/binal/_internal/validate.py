@@ -219,8 +219,10 @@ def _btype_has_model(btype: BinaryType) -> bool:
     if isinstance(btype, ConstrainedType):
         return _btype_has_model(btype.inner)
     match unwrap(btype):
-        case ModelType() | RefType():
+        case ModelType() | RefType(target=ModelType()):
             return True
+        case RefType(target=target):
+            return _btype_has_model(target)
         case UnionType():
             return True
         case ListType(element=element):
@@ -403,6 +405,9 @@ def _check_type_inner(
                     received=value,
                     offset=offset,
                 )
+        case RefType(target=target, optional=optional):
+            if not (optional and value is None):
+                _check_type(target, value, path, offset, context)
         case EnumType() as t:
             if isinstance(value, t.enum_cls):
                 return
@@ -760,6 +765,11 @@ def _compile_check(btype: BinaryType) -> Check | None:
             return lambda value: isinstance(value, cls)
         case RefType(target=ModelType(cls=cls), optional=optional):
             return lambda value: isinstance(value, cls) or (optional and value is None)
+        case RefType(target=target, optional=optional):
+            inner = _compile_check(target)
+            if inner is None:
+                return None
+            return lambda value: (optional and value is None) or inner(value)
         case EnumType(enum_cls=enum_cls, on_unknown=on_unknown):
             lo, hi = int_range(btype.underlying)
             keep = on_unknown == "keep"
@@ -954,7 +964,7 @@ def _nested_models(
     while isinstance(btype, ConstrainedType):
         btype = btype.inner
     match btype:
-        case ModelType() | RefType():
+        case ModelType() | RefType(target=ModelType()):
             if value is None or (
                 trust_marked and getattr(value, "_binal_validated", False)
             ):
