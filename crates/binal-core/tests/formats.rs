@@ -531,6 +531,75 @@ fn sqlite_overflow_pages() {
     assert_eq!(table.encode_document(&mut doc).unwrap(), data);
 }
 
+#[test]
+fn sqlite_index() {
+    let p = schema("sqlite");
+    let (data, exp) = fixture("index.sqlite");
+    let db = p
+        .entry("Database")
+        .unwrap()
+        .decode_prefix(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .0;
+    let mut schema_cells = Vec::new();
+    leaf_cells(at(&db, "schema"), &mut schema_cells);
+    let schema_rows: Vec<Vec<Json>> = schema_cells.iter().map(|c| row(c).1).collect();
+    assert_eq!(Json::from(schema_rows.clone()), exp["schema"]);
+    let root = schema_rows.iter().find(|r| r[0] == "index").unwrap()[3]
+        .as_i64()
+        .unwrap() as i128;
+    let index = p
+        .entry("Table")
+        .unwrap()
+        .with_args(vec![Value::Int(root), Value::Int(512), Value::Int(512)])
+        .unwrap();
+    let tree = index
+        .decode_prefix(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .0;
+    assert_eq!(
+        int(&tree, "root_page.type"),
+        2,
+        "the fixture's index spans several pages"
+    );
+    // An interior index cell holds a key too: entries come in order from
+    // the left subtree, the cell itself, then the next subtree.
+    fn entries<'a>(page: &'a Value, out: &mut Vec<&'a Value>) {
+        for cell in array(page, "cells") {
+            if let Some(child) = cell.get("child") {
+                entries(child, out);
+            }
+            out.push(cell);
+        }
+        if let Some(right) = page.get("right").filter(|r| !r.is_none()) {
+            entries(right, out);
+        }
+    }
+    let mut cells = Vec::new();
+    entries(at(&tree, "root_page"), &mut cells);
+    let keys: Vec<Json> = cells
+        .iter()
+        .map(|c| {
+            let types = array(c, "record.serial_types");
+            let values = array(c, "record.values");
+            Json::from(
+                values
+                    .iter()
+                    .zip(types)
+                    .map(|(v, t)| column(v, t.as_int().unwrap()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(Json::from(keys), exp["entries"]);
+    assert!(
+        cells.iter().any(|c| !at(c, "overflow").is_none()),
+        "some keys overflow"
+    );
+    let mut doc = index.open(data.clone()).unwrap();
+    assert_eq!(index.encode_document(&mut doc).unwrap(), data);
+}
+
 /// Growing a row rebuilds its overflow chain: the edited document
 /// decodes to the new row and leaves the others intact. (The result is
 /// not yet a database SQLite accepts: SQLite's own allocator invariants

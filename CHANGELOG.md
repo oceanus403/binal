@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `Ref` may point to bytes, a string, or a list, described by the
   field's other markers (`Annotated[bytes, Ref(UInt32), Sized("count")]`),
   without a wrapper model.
+- The SQLite schema reads index b-trees: interior and leaf index pages,
+  with index keys that spill into overflow pages, checked against
+  sqlite3.
 
 ## [0.5.1] - 2026-11-28
 

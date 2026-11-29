@@ -319,16 +319,13 @@ evaluated by walking a tree, are where further gains are.
 
 These are stated plainly so the documentation matches the code.
 
-- **Gathered spaces in Python models.** `Ref` and `Space` are model
-  markers; scattered storage (`gather`) and `either` are reachable only
-  from `.binal` schemas through `binal.Format`.
+
 - **Formats the runtime lacks:** 8-bit, x87, and binary128 floats,
   BID/DPD decimals, and text encodings beyond UTF-8/16/32, ASCII, and
   Latin-1. Python models still use them, as host conversions.
 - **SQLite invariants.** A database re-encoded after a row grew is
   exact by the schema, but sqlite3 rejects it: the page count, the
-  freelist, and fragmentation are not modelled. Index b-trees are not
-  modelled; checks reject them rather than misread them.
+  freelist, and fragmentation are not modelled.
 - **Code generation** for other languages from the schema (it is
   already language-independent JSON).
 - **Coverage-guided fuzzing.** Property tests (`tests/properties.rs`)

@@ -9,7 +9,6 @@ correctness first, then completeness, then performance.
 
 - **SQLite invariants.** Model the page count, freelist, and
   fragmentation counters so edited databases remain valid to SQLite.
-- **SQLite index b-trees.**
 - **Additional validation formats.** PNG, GIF, WAV, tar, and gzip, each
   checked against an independent reader.
 

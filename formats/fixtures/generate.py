@@ -7,7 +7,7 @@ with binal:
 
     ELF     gcc (64-bit LE) / hand-built (32-bit BE)   -> readelf
     ZIP     zipfile                                    -> zipfile
-    SQLite  sqlite3                                    -> sqlite3
+    SQLite  sqlite3 (tables, overflow pages, an index) -> sqlite3
     TIFF    Pillow                                     -> Pillow
     MP4     ffmpeg                                     -> ffprobe
     PCAPNG  dpkt                                       -> dpkt
@@ -264,6 +264,43 @@ def sqlite_overflow_db() -> None:
         )
 
 
+def sqlite_index_db() -> None:
+    """An index b-tree several pages deep, with keys long enough to
+    spill into overflow pages."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "db.sqlite"
+        con = sqlite3.connect(path)
+        con.execute("PRAGMA page_size = 512")
+        con.execute("CREATE TABLE tag (id INTEGER PRIMARY KEY, name TEXT)")
+        con.execute("CREATE INDEX tag_name ON tag (name)")
+        con.executemany(
+            "INSERT INTO tag VALUES (?, ?)",
+            [
+                (i, f"{(i * 37) % 200:03d}-" + "k" * (i % 7) * (60 if i % 25 == 0 else 1))
+                for i in range(1, 201)
+            ],
+        )
+        con.commit()
+        con.execute("VACUUM")
+        con.close()
+        con = sqlite3.connect(path)
+        schema = con.execute(
+            "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema"
+        ).fetchall()
+        # The index holds (name, rowid), in that order.
+        entries = con.execute("SELECT name, id FROM tag ORDER BY name, id").fetchall()
+        con.close()
+        save(
+            "index.sqlite",
+            path.read_bytes(),
+            {
+                "page_size": 512,
+                "schema": [list(r) for r in schema],
+                "entries": [list(r) for r in entries],
+            },
+        )
+
+
 # -- TIFF ----------------------------------------------------------------
 
 
@@ -385,6 +422,7 @@ if __name__ == "__main__":
     zip_archive()
     sqlite_db()
     sqlite_overflow_db()
+    sqlite_index_db()
     tiff_image()
     mp4_video()
     pcapng_capture()

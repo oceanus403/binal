@@ -5,10 +5,9 @@
 // are b-trees of pages: interior pages point to child pages, leaf pages
 // hold rows as records. Decode a table by its root page with `Table`.
 //
-// Covered: table b-trees, including payloads larger than a page, whose
-// tail continues in a chain of overflow pages: the record is gathered
-// from the bytes in the page and the chain. Index b-trees are rejected
-// by a check, not misread.
+// Covered: table and index b-trees, including payloads larger than a
+// page, whose tail continues in a chain of overflow pages: the record
+// is gathered from the bytes in the page and the chain.
 
 struct Database {
     byte_order big,
@@ -17,7 +16,8 @@ struct Database {
     schema: Page(true, page_size, page_size - header.reserved_space) at 100,
 }
 
-// One table's b-tree, for a root page found in the schema table.
+// One table's or index's b-tree, for a root page found in the schema
+// table.
 struct Table(root: int, page_size: int, usable: int) {
     byte_order big,
     root_page: Page(root == 1, page_size, usable) at (root - 1) * page_size + (root == 1 ? 100 : 0),
@@ -53,13 +53,14 @@ struct Header {
 }
 
 struct Page(first: bool, page_size: int, usable: int) {
-    // Table b-tree pages only: 5 = interior, 13 = leaf.
-    type: u8 where type == 5 || type == 13,
+    // Index b-tree pages: 2 = interior, 10 = leaf; table b-tree pages:
+    // 5 = interior, 13 = leaf.
+    type: u8 where type == 2 || type == 5 || type == 10 || type == 13,
     first_freeblock: u16,
     cell_count: u16,
     content_start: u16,
     fragmented_bytes: u8,
-    right: PageRef(page_size, usable) if type == 5,
+    right: PageRef(page_size, usable) if type == 2 || type == 5,
     // Cell pointers are relative to the start of the page, which on
     // page 1 is the start of the file, before the database header.
     let page_start = first ? start() - 100 : start(),
@@ -67,7 +68,9 @@ struct Page(first: bool, page_size: int, usable: int) {
 }
 
 type Cell(type: int, page_size: int, usable: int) = match type {
+    2 => InteriorIndexCell(page_size, usable),
     5 => InteriorCell(page_size, usable),
+    10 => LeafIndexCell(page_size, usable),
     13 => LeafCell(page_size, usable),
 }
 
@@ -82,6 +85,32 @@ struct LeafCell(page_size: int, usable: int) {
     // How much of the payload the page holds (file format, section 1.6);
     // the rest continues in overflow pages.
     let max_local = usable - 35,
+    let min_local = (usable - 12) * 32 / 255 - 23,
+    let spill = min_local + (payload_size - min_local) % (usable - 4),
+    let local = payload_size <= max_local ? payload_size : spill <= max_local ? spill : min_local,
+    local_payload: bytes size local,
+    overflow: ref(u32, base -page_size, unit page_size) Overflow(payload_size - local, page_size, usable) if payload_size > local,
+    record: space Record gather(local_payload, follow(overflow, content, next, usable - 4)),
+}
+
+// An index entry: a record of the indexed columns and the rowid, whose
+// payload spills to overflow pages sooner than a table row's does.
+struct LeafIndexCell(page_size: int, usable: int) {
+    payload_size: sqlite_varint = sizeof(record),
+    let max_local = (usable - 12) * 64 / 255 - 23,
+    let min_local = (usable - 12) * 32 / 255 - 23,
+    let spill = min_local + (payload_size - min_local) % (usable - 4),
+    let local = payload_size <= max_local ? payload_size : spill <= max_local ? spill : min_local,
+    local_payload: bytes size local,
+    overflow: ref(u32, base -page_size, unit page_size) Overflow(payload_size - local, page_size, usable) if payload_size > local,
+    record: space Record gather(local_payload, follow(overflow, content, next, usable - 4)),
+}
+
+// An interior index cell: the child page of smaller keys, then a key.
+struct InteriorIndexCell(page_size: int, usable: int) {
+    child: PageRef(page_size, usable),
+    payload_size: sqlite_varint = sizeof(record),
+    let max_local = (usable - 12) * 64 / 255 - 23,
     let min_local = (usable - 12) * 32 / 255 - 23,
     let spill = min_local + (payload_size - min_local) % (usable - 4),
     let local = payload_size <= max_local ? payload_size : spill <= max_local ? spill : min_local,
