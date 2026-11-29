@@ -20,7 +20,8 @@ pub enum Value {
     /// Bytes share the input buffer when decoded: no copy is made.
     Bytes(Bytes),
     Str(String),
-    Array(Vec<Value>),
+    /// Elements are shared: cloning an array does not copy them.
+    Array(Arc<[Value]>),
     Struct(StructValue),
     Enum(EnumValue),
     /// A reference to an object of a [`crate::Document`].
@@ -186,7 +187,7 @@ impl From<String> for Value {
 
 impl From<Vec<Value>> for Value {
     fn from(v: Vec<Value>) -> Value {
-        Value::Array(v)
+        Value::Array(v.into())
     }
 }
 

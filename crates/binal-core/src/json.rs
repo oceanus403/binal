@@ -169,7 +169,7 @@ mod tests {
                 .with("nan", f64::INFINITY)
                 .with("b", Value::bytes(vec![0, 255]))
                 .with("s", "text")
-                .with("a", Value::Array(vec![Value::Bool(true), Value::None])),
+                .with("a", Value::from(vec![Value::Bool(true), Value::None])),
         );
         let json = v.to_json();
         assert_eq!(json["b"], serde_json::json!({"$hex": "00ff"}));

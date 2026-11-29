@@ -273,7 +273,7 @@ fn a_string_table_is_built_and_interned_on_encode() {
     let table: Value = s()
         .with(
             "symbols",
-            Value::Array(vec![sym("main", 1), sym("exit", 2), sym("main", 3)]),
+            Value::from(vec![sym("main", 1), sym("exit", 2), sym("main", 3)]),
         )
         .into();
     let bytes = e.encode(&table).unwrap();
@@ -351,12 +351,12 @@ fn heterogeneous_chunk_stream() {
     let file: Value = s()
         .with(
             "chunks",
-            Value::Array(vec![
+            Value::from(vec![
                 chunk(b"NUMS", ints(&[1, 2])),
                 chunk(
                     b"LIST",
                     s().with("kind", b(b"info"))
-                        .with("chunks", Value::Array(vec![chunk(b"NAME", b(b"abc"))]))
+                        .with("chunks", Value::from(vec![chunk(b"NAME", b(b"abc"))]))
                         .into(),
                 ),
             ]),
@@ -400,7 +400,7 @@ fn a_directory_of_records_stored_elsewhere() {
     let rec =
         |id: i128, data: &[u8]| -> Value { s().with("id", id).with("payload", b(data)).into() };
     let archive: Value = s()
-        .with("directory", Value::Array(vec![rec(1, b"x"), rec(2, b"yz")]))
+        .with("directory", Value::from(vec![rec(1, b"x"), rec(2, b"yz")]))
         .into();
     let bytes = e.encode(&archive).unwrap();
     assert_eq!(

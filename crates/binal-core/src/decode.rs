@@ -1235,8 +1235,8 @@ impl<'p> Decoder<'p> {
             }
             Value::Array(items) => Value::Array(
                 items
-                    .into_iter()
-                    .map(|v| self.expand_inner(v, stack, budget))
+                    .iter()
+                    .map(|v| self.expand_inner(v.clone(), stack, budget))
                     .collect::<Result<_, _>>()?,
             ),
             Value::Struct(s) => {
@@ -1459,7 +1459,7 @@ impl<'p> Decoder<'p> {
         if let Some(n) = exact {
             check_count(n)?;
             if let Some(items) = self.scalar_array(element, n, r, order)? {
-                return Ok(Value::Array(items));
+                return Ok(Value::Array(items.into()));
             }
             // Never allocate for more elements than the input can hold.
             items.reserve(n.min(r.remaining() + 1) as usize);
@@ -1472,7 +1472,7 @@ impl<'p> Decoder<'p> {
                 let v = v?;
                 items.push(v);
             }
-            return Ok(Value::Array(items));
+            return Ok(Value::Array(items.into()));
         }
         // In a greedy array of bit fields, bits too few for an element at
         // the end of the last byte are padding.
@@ -1531,7 +1531,7 @@ impl<'p> Decoder<'p> {
             }
             i += 1;
         }
-        Ok(Value::Array(items))
+        Ok(Value::Array(items.into()))
     }
 }
 

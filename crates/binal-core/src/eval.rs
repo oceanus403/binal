@@ -413,7 +413,7 @@ fn compare(a: &Value, b: &Value) -> EvalResult<std::cmp::Ordering> {
 pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| values_equal(p, q))
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| values_equal(p, q))
         }
         (Value::Struct(x), Value::Struct(y)) => {
             x.len() == y.len()

@@ -426,7 +426,7 @@ fn element_index_in_arguments() {
         "S",
         s().with(
             "items",
-            Value::Array(vec![s().into(), s().into(), s().into()]),
+            Value::from(vec![s().into(), s().into(), s().into()]),
         )
         .into(),
         &[0, 2, 4],

@@ -562,16 +562,20 @@ fn sqlite_overflow_chains_are_rebuilt_when_a_row_grows() {
             let Some(Value::Struct(mut record)) = c.get("record").cloned() else {
                 panic!()
             };
-            let Some(Value::Array(mut values)) = record.get("values").cloned() else {
-                panic!()
-            };
+            let mut values = record
+                .get("values")
+                .and_then(Value::as_array)
+                .unwrap()
+                .to_vec();
             values[1] = Value::Str(long.clone());
-            record.insert("values", Value::Array(values));
-            let Some(Value::Array(mut types)) = record.get("serial_types").cloned() else {
-                panic!()
-            };
+            record.insert("values", Value::from(values));
+            let mut types = record
+                .get("serial_types")
+                .and_then(Value::as_array)
+                .unwrap()
+                .to_vec();
             types[1] = Value::Int(long.len() as i128 * 2 + 13);
-            record.insert("serial_types", Value::Array(types));
+            record.insert("serial_types", Value::from(types));
             c.insert("record", Value::Struct(record));
             edited = Some((id, cell));
             break;

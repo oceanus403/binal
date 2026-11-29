@@ -1760,7 +1760,7 @@ impl Program {
                     _ => return None,
                 };
                 let mut bits = prefix;
-                for item in items {
+                for item in items.iter() {
                     let b = self.value_bits(element, item)?;
                     if b % 8 != 0 {
                         return None;
