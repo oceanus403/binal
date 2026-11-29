@@ -206,7 +206,7 @@ fn tiff() {
     // file keeps them, and every object goes back where it was.
     let entry = p.entry("Tiff").unwrap();
     let mut doc = entry.open(data.clone()).unwrap();
-    assert_eq!(entry.encode_document_over(&data, &mut doc).unwrap(), data);
+    assert_eq!(entry.encode_document(&mut doc).unwrap(), data);
 }
 
 fn child<'a>(boxes: &'a [Value], kind: &[u8]) -> &'a Value {
@@ -328,8 +328,8 @@ fn sqlite() {
     // Free space inside pages is not modelled: encoding the documents
     // over the file keeps it, and every page and cell goes back in place.
     let mut doc = table.open(data.clone()).unwrap();
-    assert_eq!(table.encode_document_over(&data, &mut doc).unwrap(), data);
+    assert_eq!(table.encode_document(&mut doc).unwrap(), data);
     let database = p.entry("Database").unwrap();
     let mut doc = database.open(data.clone()).unwrap();
-    assert_eq!(database.encode_document_over(&data, &mut doc).unwrap(), data);
+    assert_eq!(database.encode_document(&mut doc).unwrap(), data);
 }

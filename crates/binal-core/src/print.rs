@@ -185,6 +185,9 @@ pub fn ty(t: &Type) -> String {
             if let Some(a) = r.align {
                 opts.push(format!("align {a}"));
             }
+            if r.intern {
+                opts.push("intern".into());
+            }
             let target = ty(&Type::Named { name: r.target.clone(), args: r.args.clone() });
             format!("ref({}) {target}", opts.join(", "))
         }
@@ -342,7 +345,7 @@ mod tests {
                 let double = len * 2,
                 x: u8 = len > 3 ? 1 : 2,
                 pool: space(zlib) bytes size 4,
-                p: ref(u32, base start(), unit 4, null 0, in pool, align 2) Word(true),
+                p: ref(u32, base start(), unit 4, null 0, in pool, align 2, intern) Word(true),
             }
         "#;
         let schema = parse(src).unwrap();

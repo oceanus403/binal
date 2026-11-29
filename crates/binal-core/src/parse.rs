@@ -615,6 +615,7 @@ impl Parser {
                     null: None,
                     space: None,
                     align: None,
+                    intern: false,
                 };
                 while self.eat_punct(",") {
                     let span = self.span();
@@ -626,10 +627,12 @@ impl Parser {
                         r.null = Some(self.int_literal()?);
                     } else if self.eat_word("in") {
                         r.space = Some(self.name("a space")?);
+                    } else if self.eat_word("intern") {
+                        r.intern = true;
                     } else if self.eat_word("align") {
                         r.align = Some(self.int_literal()?.try_into().map_err(|_| SchemaError::at(span, "the alignment is positive"))?);
                     } else {
-                        return Err(SchemaError::at(span, format!("expected `base`, `unit`, `null`, `in`, or `align`, found {}", self.found())));
+                        return Err(SchemaError::at(span, format!("expected `base`, `unit`, `null`, `in`, `align`, or `intern`, found {}", self.found())));
                     }
                 }
                 self.expect_punct(")")?;

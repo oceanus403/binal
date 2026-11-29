@@ -48,9 +48,24 @@ fn references_to_one_object_share_it() {
     assert_eq!(doc.object(a).unwrap().value.get("v"), Some(&Value::Int(0x1234)));
     // Re-encoding the document keeps one copy, where it was.
     assert_eq!(e.encode_document(&mut doc).unwrap(), data);
-    // Equal inline objects are stored once too.
+    // Equal values are not the same object: as a plain value, each
+    // reference gets its own copy.
     let leaf = s().with("v", 0x1234);
-    assert_eq!(e.encode(&s().with("a", leaf.clone()).with("b", leaf).into()).unwrap(), data);
+    assert_eq!(e.encode(&s().with("a", leaf.clone()).with("b", leaf).into()).unwrap(), [2, 4, 0x12, 0x34, 0x12, 0x34]);
+}
+
+#[test]
+fn equal_objects_at_different_addresses_stay_distinct() {
+    let p = program(
+        "struct Leaf { byte_order big, v: u16 }
+         struct Pair { byte_order big, a: ref(u8) Leaf, b: ref(u8) Leaf }",
+    );
+    let e = p.entry("Pair").unwrap();
+    let data = vec![2, 4, 0x12, 0x34, 0x12, 0x34];
+    let mut doc = e.open(data.clone()).unwrap();
+    let (Some(Value::Ref(a)), Some(Value::Ref(b))) = (doc.root().get("a").cloned(), doc.root().get("b").cloned()) else { panic!() };
+    assert!(!doc.same(a, b).unwrap(), "equal values, two objects");
+    assert_eq!(e.encode_document(&mut doc).unwrap(), data);
 }
 
 #[test]
@@ -114,13 +129,14 @@ fn edits_keep_the_layout_and_relocate_what_no_longer_fits() {
     assert_eq!(e.encode_document(&mut doc).unwrap(), data);
     // Grow `a`: it no longer fits in its old place, so it moves to the
     // end and its reference follows; `b` stays where it was. Its old
-    // bytes are not part of any value, so a fresh encoding zeroes them.
+    // bytes are no longer part of any value, and the document keeps them,
+    // as it keeps every byte the schema does not describe.
     let mut root = doc.root().clone();
     let Value::Struct(sv) = &mut root else { panic!() };
     sv.insert("a", s().with("s", "hello"));
     doc.set_root(root);
     let out = e.encode_document(&mut doc).unwrap();
-    assert_eq!(out, b"\x08\x05\x00\x00\x00\x02yo\x05hello");
+    assert_eq!(out, b"\x08\x05\x02hi\x02yo\x05hello");
     assert_eq!(e.decode(out).unwrap().get("a").unwrap().get("s"), Some(&Value::Str("hello".into())));
 }
 
@@ -177,17 +193,20 @@ fn a_compressed_substructure() {
 }
 
 #[test]
-fn a_space_must_be_covered_by_its_value() {
+fn a_space_may_hold_bytes_no_field_describes() {
     let p = program("struct In { a: u8 } struct Out { inner: space In size 2 }");
-    let err = p.entry("Out").unwrap().decode(vec![1, 2]).unwrap_err();
-    assert!(matches!(err.kind, ErrorKind::RegionMismatch { expected: 2, actual: 1 }), "{err}");
+    let e = p.entry("Out").unwrap();
+    let mut doc = e.open(vec![1, 2]).unwrap();
+    assert_eq!(doc.root().get("inner").unwrap().get("a"), Some(&Value::Int(1)));
+    // A document keeps them; a plain value has nothing to say about them.
+    assert_eq!(e.encode_document(&mut doc).unwrap(), [1, 2]);
 }
 
 // -- String tables: references allocated into a space ---------------------
 
 const TABLE: &str = r#"
     type Name = str terminated 0
-    struct Symbol(strings: space) { byte_order big, name: ref(u16, in strings) Name, value: u32 }
+    struct Symbol(strings: space) { byte_order big, name: ref(u16, in strings, intern) Name, value: u32 }
     struct Table {
         byte_order big,
         count: u16 = len(symbols),
@@ -299,4 +318,89 @@ fn a_directory_of_records_stored_elsewhere() {
     let bytes = e.encode(&archive).unwrap();
     assert_eq!(bytes, b"\x02\x00\x00\x00\x09\x00\x00\x00\x0d\x00\x01\x01x\x00\x02\x02yz");
     assert_eq!(e.decode(bytes).unwrap().get("directory"), archive.get("directory"));
+}
+
+// -- Lossless documents and nested-space identity --------------------------
+
+fn zlib(data: &[u8], level: u32) -> Vec<u8> {
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
+    std::io::Write::write_all(&mut z, data).unwrap();
+    z.finish().unwrap()
+}
+
+const PACKED: &str = "
+    struct Blob { byte_order big, data: bytes prefix u8 }
+    struct Inner { byte_order big, first: ref(u8) Blob, second: ref(u8) Blob }
+    struct Outer { byte_order big, size: u16 = sizeof(inner), inner: space(zlib) Inner size size }
+";
+
+#[test]
+fn unchanged_compressed_spaces_keep_their_bytes() {
+    let p = program(PACKED);
+    let e = p.entry("Outer").unwrap();
+    // Compressed at a level the encoder would not choose: re-compressing
+    // would change the bytes.
+    let inner = b"\x02\x05\x02hi\x02yo";
+    let packed = zlib(inner, 9);
+    assert_ne!(packed, zlib(inner, 6));
+    let mut data = (packed.len() as u16).to_be_bytes().to_vec();
+    data.extend(&packed);
+    let mut doc = e.open(data.clone()).unwrap();
+    assert_eq!(e.encode_document(&mut doc).unwrap(), data);
+}
+
+#[test]
+fn objects_keep_their_place_inside_a_nested_space() {
+    let p = program(PACKED);
+    let e = p.entry("Outer").unwrap();
+    let inner = b"\x02\x05\x02hi\x02yo";
+    let packed = zlib(inner, 6);
+    let mut data = (packed.len() as u16).to_be_bytes().to_vec();
+    data.extend(&packed);
+    let mut doc = e.open(data).unwrap();
+    // Grow `first`: inside the space it moves to the end; `second` stays
+    // at its address in the space.
+    let root = doc.root().clone();
+    let Value::Struct(mut outer) = root else { panic!() };
+    let Some(Value::Struct(mut inner_v)) = outer.get("inner").cloned() else { panic!() };
+    inner_v.insert("first", s().with("data", b(b"hello")));
+    outer.insert("inner", Value::Struct(inner_v));
+    doc.set_root(outer.into());
+    let out = e.encode_document(&mut doc).unwrap();
+    let mut z = flate2::read::ZlibDecoder::new(&out[2..]);
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut z, &mut raw).unwrap();
+    // Old bytes of `first` are kept: the space is written over its
+    // original contents.
+    assert_eq!(raw, b"\x08\x05\x02hi\x02yo\x05hello");
+}
+
+#[test]
+fn unmodelled_bytes_inside_a_space_are_kept() {
+    let p = program(
+        "struct In { byte_order big, a: u8 at 0, b: u8 at 3 }
+         struct Out { inner: space In size 4 }",
+    );
+    let e = p.entry("Out").unwrap();
+    let data = vec![1, 0xaa, 0xbb, 2];
+    let mut doc = e.open(data.clone()).unwrap();
+    let mut root = doc.root().clone();
+    let Value::Struct(sv) = &mut root else { panic!() };
+    sv.insert("inner", s().with("a", 9).with("b", 2));
+    doc.set_root(root);
+    assert_eq!(e.encode_document(&mut doc).unwrap(), [9, 0xaa, 0xbb, 2]);
+}
+
+#[test]
+fn spaces_are_matched_by_identity_not_position() {
+    // Two equal-sized spaces swap order in the value: each keeps the
+    // contents (and unmodelled bytes) of the space it came from.
+    let p = program(
+        "struct In { byte_order big, tag: u8 at 0 }
+         struct Out { first: space In size 2, second: space In size 2 }",
+    );
+    let e = p.entry("Out").unwrap();
+    let data = vec![1, 0x11, 2, 0x22];
+    let mut doc = e.open(data.clone()).unwrap();
+    assert_eq!(e.encode_document(&mut doc).unwrap(), data);
 }

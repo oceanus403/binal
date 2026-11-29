@@ -16,8 +16,9 @@
 //! * A **size or count** that depends on a backpatched value is not
 //!   needed to write the data; it is **verified** after patching.
 //!
-//! Every computed value given in the input must equal the computed
-//! one: the encoder checks it, it never overrides it silently.
+//! Every computed value given in a plain value must equal the computed
+//! one: the encoder checks it, it never overrides it silently. In a
+//! document, computed values are what was read, so they are recomputed.
 //!
 //! Each address space is written by its own level: a `space` value is
 //! encoded into a fresh writer, which is finished -- allocations placed,
@@ -38,7 +39,7 @@ use std::rc::Rc;
 use bytes::Bytes;
 
 use crate::compile::{Body, CArg, CCount, CExpr, CFrame, FieldPlan, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
-use crate::decode::{STACK_GROWTH, STACK_RED_ZONE, byte_order_value};
+use crate::decode::{Owner, STACK_GROWTH, STACK_RED_ZONE, Seg, SpaceKey, byte_order_value};
 use crate::error::{Error, ErrorKind, Limits, Phase};
 use crate::eval::{EvalError, EvalResult, Facts, eval, to_u64, truth, values_equal};
 use crate::io::Writer;
@@ -117,6 +118,7 @@ struct EObject {
     order: Option<ByteOrder>,
     bit_order: BitOrder,
     align: u64,
+    intern: bool,
     /// Its address must be `base + n * unit` for the reference that
     /// allocated it.
     base: i128,
@@ -124,6 +126,8 @@ struct EObject {
     /// Where a decoded document read it and how large it was, to keep it
     /// there if it still fits.
     preferred: Option<(u64, u64)>,
+    /// The document space it was read from.
+    doc_space: Option<usize>,
     address: Option<u64>,
     document_id: Option<usize>,
 }
@@ -153,6 +157,8 @@ struct Level<'p> {
     finished: bool,
     /// The named space this level writes, if any.
     cell: Option<SpaceCell>,
+    /// The document space this level re-writes, if it is one.
+    doc_space: Option<usize>,
 }
 
 impl Level<'_> {
@@ -166,14 +172,20 @@ impl Level<'_> {
             pointers: Vec::new(),
             finished: false,
             cell,
+            doc_space: None,
         }
     }
 }
 
-/// The objects of a decoded document, for `encode_document`.
+/// What a decoded document contributes to its re-encoding.
 pub(crate) struct DocumentObjects {
-    /// By object id: the value and address, for objects of the input space.
-    pub objects: Vec<Option<(Value, Option<(u64, u64)>)>>,
+    /// By object id: the value, and where it was read (space, address, size).
+    pub objects: Vec<Option<(Value, (usize, u64, u64))>>,
+    /// Spaces by identity, with their contents and stored bytes.
+    pub spaces: std::collections::HashMap<SpaceKey, usize>,
+    /// Where positioned fields were read, by value path.
+    pub positions: std::collections::HashMap<SpaceKey, (u64, u64)>,
+    pub contents: Vec<(Bytes, Bytes)>,
     /// By object id: the id of the object it is another reference to.
     pub canonical: Vec<usize>,
 }
@@ -203,6 +215,9 @@ struct Placement<'p> {
     slot: usize,
     order: Option<ByteOrder>,
     bit_order: BitOrder,
+    /// The value path of the struct the field belongs to.
+    owner: Owner,
+    vpath: Vec<Seg>,
 }
 
 /// A size, count, or position verified after patching.
@@ -232,6 +247,9 @@ pub(crate) struct Encoder<'p> {
     field_space: Option<SpaceCell>,
     /// Nesting of `measure` calls, to bound sizes that depend on each other.
     measuring: std::cell::Cell<u32>,
+    /// Where in the value being written the encoder is.
+    owner: Owner,
+    vpath: Vec<Seg>,
 }
 
 struct Scope<'a, 'p> {
@@ -336,6 +354,8 @@ impl<'p> Encoder<'p> {
             document_map: std::collections::HashMap::new(),
             field_space: None,
             measuring: std::cell::Cell::new(0),
+            owner: Owner::Root,
+            vpath: Vec::new(),
         }
     }
 
@@ -358,7 +378,12 @@ impl<'p> Encoder<'p> {
         Some(scratch.cur.w.pos.div_ceil(8))
     }
 
+    /// Re-encode a document: the root space is written over the
+    /// original input, so bytes the schema does not describe are kept.
     pub fn with_document(mut self, document: DocumentObjects) -> Self {
+        let base = document.contents[0].0.to_vec();
+        self.cur.w = Writer::over(base, self.limits.max_input_size);
+        self.cur.doc_space = Some(0);
         self.document = Some(document);
         self
     }
@@ -541,6 +566,13 @@ impl<'p> Encoder<'p> {
     }
 
     fn encode_field(&mut self, field: &'p FieldPlan, slot: usize, frame: &FrameRef<'p>, order: Order) -> Result<(), Error> {
+        self.vpath.push(Seg::Field(slot as u32));
+        let result = self.encode_field_at(field, slot, frame, order);
+        self.vpath.pop();
+        result
+    }
+
+    fn encode_field_at(&mut self, field: &'p FieldPlan, slot: usize, frame: &FrameRef<'p>, order: Order) -> Result<(), Error> {
         let present = match &field.condition {
             Some(cond) => truth(&self.eval_now(cond, frame, None)?).map_err(from_eval)?,
             None => true,
@@ -568,11 +600,14 @@ impl<'p> Encoder<'p> {
                     return result;
                 }
                 Err(EvalError::Unresolved) => {
+                    let vpath = self.vpath[..self.vpath.len().saturating_sub(1)].to_vec();
                     self.cur.placements.push(Placement {
                         frame: frame.clone(),
                         slot,
                         order: order.0,
                         bit_order: self.cur.w.bit_order,
+                        owner: self.owner,
+                        vpath,
                     });
                     return Ok(());
                 }
@@ -646,7 +681,9 @@ impl<'p> Encoder<'p> {
     fn set_computed(&self, frame: &FrameRef<'p>, slot: usize, v: Value) -> Result<(), Error> {
         let mut f = frame.borrow_mut();
         let given = &f.values[slot];
-        if !given.is_none() && !values_equal(given, &v) {
+        // A document's computed values were read, not chosen: they are
+        // recomputed. A plain value's are checked.
+        if self.document.is_none() && !given.is_none() && !values_equal(given, &v) {
             return Err(err(ErrorKind::Mismatch {
                 expected: v.to_string(),
                 actual: format!("{given} (given)"),
@@ -762,12 +799,23 @@ impl<'p> Encoder<'p> {
     fn encode_space(&mut self, codec: Option<crate::schema::Codec>, inner: &'p Node, value: &Value, frame: &FrameRef<'p>, index: Option<u64>, order: Order, cell: Option<SpaceCell>) -> Result<(), Error> {
         let id = self.next_level;
         self.next_level += 1;
-        let mut w = Writer::new(self.limits.max_input_size);
+        // The same space of the document, by identity: written over its
+        // original contents, and its objects keep their addresses.
+        let doc_space = match (&self.document, self.owner) {
+            (Some(d), owner) if owner != Owner::Fresh => d.spaces.get(&(owner, self.vpath.clone())).copied(),
+            _ => None,
+        };
+        let mut w = match doc_space {
+            Some(ds) => Writer::over(self.document.as_ref().expect("mapped").contents[ds].0.to_vec(), self.limits.max_input_size),
+            None => Writer::new(self.limits.max_input_size),
+        };
         w.bit_order = self.cur.w.bit_order;
         if let Some(c) = &cell {
             *c.borrow_mut() = SpaceState::Open(id);
         }
-        let outer = std::mem::replace(&mut self.cur, Level::new(id, w, cell.clone()));
+        let mut level = Level::new(id, w, cell.clone());
+        level.doc_space = doc_space;
+        let outer = std::mem::replace(&mut self.cur, level);
         self.outer.push(outer);
         // A pool left out is empty apart from what is allocated into it.
         let empty = Value::bytes(Vec::new());
@@ -779,9 +827,14 @@ impl<'p> Encoder<'p> {
         }
         result?;
         let bytes = level.w.into_bytes();
-        let stored = match codec {
-            None => bytes,
-            Some(codec) => crate::codec::encode(codec, &bytes),
+        let stored = match (codec, doc_space) {
+            (None, _) => bytes,
+            // Unchanged contents keep their original stored form: a
+            // codec need not reproduce the bytes it was read from.
+            (Some(_), Some(ds)) if self.document.as_ref().is_some_and(|d| d.contents[ds].0[..] == bytes[..]) => {
+                self.document.as_ref().expect("mapped").contents[ds].1.to_vec()
+            }
+            (Some(codec), _) => crate::codec::encode(codec, &bytes),
         };
         self.write_limited(&stored)
     }
@@ -847,16 +900,22 @@ impl<'p> Encoder<'p> {
                 if let Some(&existing) = self.document_map.get(id) {
                     return Ok(existing);
                 }
-                let Some((v, address)) = self.document.as_ref().and_then(|d| d.objects.get(*id).cloned().flatten()) else {
+                let Some((v, (space, address, size))) = self.document.as_ref().and_then(|d| d.objects.get(*id).cloned().flatten()) else {
                     return Err(wrong(format!("@{id} is not an object of the document being encoded")));
                 };
-                (v, address, Some(*id))
+                (v, Some((space, address, size)), Some(*id))
             }
             other => (other.clone(), None, None),
         };
-        if document_id.is_none()
+        let (doc_space, preferred) = match preferred {
+            Some((space, address, size)) => (Some(space), Some((address, size))),
+            None => (None, None),
+        };
+        if node.intern
+            && document_id.is_none()
             && let Some(i) = self.objects.iter().position(|o| {
-                o.document_id.is_none()
+                o.intern
+                    && o.document_id.is_none()
                     && o.target == node.target
                     && same_dest(&o.dest, &dest)
                     && o.args.values.len() == args.values.len()
@@ -881,9 +940,11 @@ impl<'p> Encoder<'p> {
             order: order.0,
             bit_order: self.cur.w.bit_order,
             align: node.align.unwrap_or(1),
+            intern: node.intern,
             base,
             unit,
             preferred,
+            doc_space,
             address: None,
             document_id,
         });
@@ -921,10 +982,17 @@ impl<'p> Encoder<'p> {
     }
 
     fn place_object(&mut self, i: usize) -> Result<(), Error> {
-        let (target, order, bit_order, align, preferred, base, unit) = {
+        let (target, order, bit_order, align, base, unit) = {
             let o = &self.objects[i];
-            (o.target, o.order, o.bit_order, o.align, o.preferred, o.base, o.unit)
+            (o.target, o.order, o.bit_order, o.align, o.base, o.unit)
         };
+        // Its old address applies only in the space it was read from.
+        let preferred = self.objects[i].preferred.filter(|_| self.objects[i].doc_space.is_some() && self.objects[i].doc_space == self.cur.doc_space);
+        let owner = match self.objects[i].document_id {
+            Some(d) => Owner::Object(d),
+            None => Owner::Fresh,
+        };
+        let saved_path = (std::mem::replace(&mut self.owner, owner), std::mem::take(&mut self.vpath));
         let value = self.objects[i].value.clone();
         let type_name = self.prog.types[target].name.clone();
         let saved_depth = std::mem::replace(&mut self.depth, 0);
@@ -944,6 +1012,7 @@ impl<'p> Encoder<'p> {
                 Ok(()) if fits => {
                     self.cur.w.commit_trial();
                     self.depth = saved_depth;
+                    (self.owner, self.vpath) = saved_path;
                     return Ok(());
                 }
                 _ => {
@@ -967,6 +1036,7 @@ impl<'p> Encoder<'p> {
         let result = self.encode_type(target, clone_args(&args), &value, Order(order));
         self.objects[i].args = args;
         self.depth = saved_depth;
+        (self.owner, self.vpath) = saved_path;
         result.map_err(|e| e.within(&format!("<{type_name}>")))
     }
 
@@ -1132,7 +1202,10 @@ impl<'p> Encoder<'p> {
             CCount::Rest => {}
         }
         for (i, item) in items.iter().enumerate() {
-            self.encode_node(element, item, frame, Some(i as u64), order).map_err(|e| e.within(&format!("[{i}]")))?;
+            self.vpath.push(Seg::Index(i as u64));
+            let r = self.encode_node(element, item, frame, Some(i as u64), order);
+            self.vpath.pop();
+            r.map_err(|e| e.within(&format!("[{i}]")))?;
         }
         if let CCount::Terminated(sentinel) = count {
             self.encode_node(element, sentinel, frame, Some(items.len() as u64), order)?;
@@ -1232,22 +1305,55 @@ impl<'p> Encoder<'p> {
         let mut next = 0;
         let any = !self.cur.placements.is_empty();
         while next < self.cur.placements.len() {
-            let Placement { frame, slot, order, bit_order } = {
+            let Placement { frame, slot, order, bit_order, owner, vpath } = {
                 let p = &self.cur.placements[next];
                 Placement {
                     frame: p.frame.clone(),
                     slot: p.slot,
                     order: p.order,
                     bit_order: p.bit_order,
+                    owner: p.owner,
+                    vpath: p.vpath.clone(),
                 }
             };
+            let saved = (std::mem::replace(&mut self.owner, owner), std::mem::replace(&mut self.vpath, vpath));
             next += 1;
             let plan = frame.borrow().plan();
             let field = &plan.fields[slot];
-            self.cur.w.pos = self.cur.w.buf.len() as u64 * 8;
-            self.cur.w.bit_order = bit_order;
-            let at = self.cur.w.pos / 8;
-            self.write_field(field, slot, &frame, Order(order)).map_err(|e| e.within(&field.name))?;
+            self.vpath.push(Seg::Field(slot as u32));
+            // In a document, the field goes back where it was read if it
+            // still fits there; otherwise it is appended.
+            let previous = self.document.as_ref().and_then(|d| d.positions.get(&(self.owner, self.vpath.clone()))).copied();
+            let mut written = None;
+            if let Some((at, size)) = previous.filter(|_| self.cur.doc_space.is_some()) {
+                let marks = (self.cur.patches.len(), self.cur.deferred.len(), self.cur.pointers.len(), self.objects.len());
+                self.cur.w.begin_trial();
+                self.cur.w.pos = at * 8;
+                self.cur.w.bit_order = bit_order;
+                let result = self.write_field(field, slot, &frame, Order(order));
+                if result.is_ok() && self.cur.w.pos.div_ceil(8) <= at + size {
+                    self.cur.w.commit_trial();
+                    written = Some((at, Ok(())));
+                } else {
+                    self.cur.w.rollback_trial();
+                    self.cur.patches.truncate(marks.0);
+                    self.cur.deferred.truncate(marks.1);
+                    self.cur.pointers.truncate(marks.2);
+                    self.objects.truncate(marks.3);
+                    self.document_map.retain(|_, v| *v < marks.3);
+                    frame.borrow_mut().spans[slot] = None;
+                }
+            }
+            let (at, written) = match written {
+                Some(w) => w,
+                None => {
+                    self.cur.w.pos = self.cur.w.buf.len() as u64 * 8;
+                    self.cur.w.bit_order = bit_order;
+                    (self.cur.w.pos / 8, self.write_field(field, slot, &frame, Order(order)))
+                }
+            };
+            (self.owner, self.vpath) = saved;
+            written.map_err(|e| e.within(&field.name))?;
             // The position must agree with where the field landed,
             // once every computed value is known.
             let actual = frame.borrow().spans[slot].map_or(at, |(s, _)| s / 8);

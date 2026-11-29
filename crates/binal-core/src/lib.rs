@@ -187,29 +187,35 @@ impl<'p> Entry<'p> {
         Ok(encoder.into_bytes())
     }
 
-    /// Encode a document: references to one object stay shared, cycles
-    /// are kept, and every object read from the input is written back at
-    /// its address unless it now overlaps other data, in which case it
-    /// is moved to the end.
+    /// Encode a document after editing it.
+    ///
+    /// Identity is kept: references to one object stay shared, and
+    /// cycles stay cycles. So is layout, wherever the edit allows: each
+    /// object read from the input goes back to its address in the same
+    /// space -- spaces are matched by the value they belong to, not by
+    /// position -- unless it grew or now overlaps other data, in which
+    /// case it is appended and every reference to it follows. Bytes the
+    /// schema does not describe keep their contents, in the input and in
+    /// every space, and a compressed space whose contents did not change
+    /// keeps its original compressed bytes.
     pub fn encode_document(&self, document: &mut Document<'_>) -> Result<Vec<u8>, Error> {
-        self.encode_document_with(io::Writer::new(self.limits.max_input_size), document)
-    }
-
-    /// Encode a document over existing bytes, such as the file it was
-    /// read from: bytes the schema does not describe keep their contents.
-    pub fn encode_document_over(&self, base: &[u8], document: &mut Document<'_>) -> Result<Vec<u8>, Error> {
-        self.encode_document_with(io::Writer::over(base.to_vec(), self.limits.max_input_size), document)
-    }
-
-    fn encode_document_with(&self, writer: io::Writer, document: &mut Document<'_>) -> Result<Vec<u8>, Error> {
         self.check_args(Phase::Encode)?;
         document.resolve_all()?;
         let d = &document.decoder;
         let objects = (0..d.object_count())
-            .map(|i| d.object(i).map(|o| (o.value.clone(), Some((o.address, o.size)))))
+            .map(|i| d.object(i).map(|o| (o.value.clone(), (o.space, o.address, o.size))))
             .collect();
         let canonical = (0..d.object_count()).map(|i| d.canonical(i)).collect();
-        let mut encoder = encode::Encoder::with_writer(self.program, self.limits, writer).with_document(encode::DocumentObjects { objects, canonical });
+        let spaces = (0..d.space_count()).map(|i| (d.space_key(i).clone(), i)).collect();
+        let contents = (0..d.space_count())
+            .map(|i| {
+                let (content, stored) = d.space_bytes(i);
+                (content.clone(), stored.clone())
+            })
+            .collect();
+        let positions = d.positions().clone();
+        let document_objects = encode::DocumentObjects { objects, canonical, spaces, positions, contents };
+        let mut encoder = encode::Encoder::new(self.program, self.limits).with_document(document_objects);
         encoder.encode_root(self.id, self.args.clone(), &document.root)?;
         Ok(encoder.into_bytes())
     }

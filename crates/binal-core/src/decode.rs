@@ -50,7 +50,38 @@ pub(crate) struct Decoder<'p> {
     objects: Vec<Slot>,
     /// Objects by (space, type, address), each with its arguments.
     memo: HashMap<(usize, TypeId, u64), Vec<(Vec<Value>, usize)>>,
+    /// Where in the value being read the decoder is: which object (or
+    /// the root) and the field/element path within it.
+    owner: Owner,
+    path: Vec<Seg>,
+    /// Each space's identity, and its bytes as stored (before its codec).
+    space_keys: Vec<SpaceKey>,
+    stored: Vec<Bytes>,
+    /// Where each positioned field was read: (start, size) in bytes, by
+    /// its value path.
+    positions: HashMap<SpaceKey, (u64, u64)>,
 }
+
+/// What a value path is relative to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Owner {
+    Root,
+    /// An object of the document, by canonical id.
+    Object(usize),
+    /// A value that did not come from a document (encoding only).
+    Fresh,
+}
+
+/// One step of a value path: a struct slot or an array element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Seg {
+    Field(u32),
+    Index(u64),
+}
+
+/// A space's identity: the value it belongs to and the path to it.
+/// Stable under relocation and independent of reading order.
+pub(crate) type SpaceKey = (Owner, Vec<Seg>);
 
 /// A handle to an address space that may not have been read yet: a
 /// `space` field fills it when its turn comes.
@@ -220,6 +251,7 @@ impl Order {
 
 impl<'p> Decoder<'p> {
     pub fn new(prog: &'p Program, input: Bytes, limits: Limits) -> Self {
+        let root_input = input.clone();
         Decoder {
             prog,
             spaces: vec![input.clone()],
@@ -232,7 +264,29 @@ impl<'p> Decoder<'p> {
             last_space: None,
             objects: Vec::new(),
             memo: HashMap::new(),
+            owner: Owner::Root,
+            path: Vec::new(),
+            space_keys: vec![(Owner::Root, Vec::new())],
+            stored: vec![root_input],
+            positions: HashMap::new(),
         }
+    }
+
+    pub fn positions(&self) -> &HashMap<SpaceKey, (u64, u64)> {
+        &self.positions
+    }
+
+    pub fn space_count(&self) -> usize {
+        self.spaces.len()
+    }
+
+    pub fn space_key(&self, id: usize) -> &SpaceKey {
+        &self.space_keys[id]
+    }
+
+    /// A space's contents, and its bytes as stored before its codec.
+    pub fn space_bytes(&self, id: usize) -> (&Bytes, &Bytes) {
+        (&self.spaces[id], &self.stored[id])
     }
 
     /// Read the root value; objects it refers to are read on demand.
@@ -353,6 +407,13 @@ impl<'p> Decoder<'p> {
     }
 
     fn decode_field(&mut self, field: &FieldPlan, slot: usize, frame: &mut Frame, r: &mut Reader, order: Order) -> Result<(), Error> {
+        self.path.push(Seg::Field(slot as u32));
+        let result = self.decode_field_at(field, slot, frame, r, order);
+        self.path.pop();
+        result
+    }
+
+    fn decode_field_at(&mut self, field: &FieldPlan, slot: usize, frame: &mut Frame, r: &mut Reader, order: Order) -> Result<(), Error> {
         if let Some(cond) = &field.condition {
             let present = truth(&self.eval(cond, frame, None)?).map_err(from_eval)?;
             if !present {
@@ -399,6 +460,9 @@ impl<'p> Decoder<'p> {
             self.extents[self.space] = self.extents[self.space].max(c.byte_pos());
         }
         let (value, start, end) = result?;
+        if cursor.is_some() {
+            self.positions.insert((self.owner, self.path.clone()), (start / 8, end.div_ceil(8) - start / 8));
+        }
         if let Some(sid) = self.last_space.take()
             && let Some((_, cell)) = frame.space_cells.iter().find(|(s, _)| *s == slot)
         {
@@ -523,7 +587,7 @@ impl<'p> Decoder<'p> {
     }
 
     /// Open an address space over the rest of the region and read
-    /// `inner` in it; the value must cover the whole space.
+    /// `inner` in it.
     fn decode_space(&mut self, codec: Option<Codec>, inner: &Node, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
         let at = r.byte_pos();
         let raw = self.rest(r)?;
@@ -533,6 +597,8 @@ impl<'p> Decoder<'p> {
         };
         let id = self.spaces.len();
         self.spaces.push(data.clone());
+        self.stored.push(raw_stored(&self.input, at, r.byte_pos()));
+        self.space_keys.push((self.owner, self.path.clone()));
         self.extents.push(0);
         let outer = (std::mem::replace(&mut self.input, data), self.space);
         self.space = id;
@@ -542,11 +608,9 @@ impl<'p> Decoder<'p> {
         self.space = outer.1;
         self.input = outer.0;
         let value = result?;
-        let covered = self.extents[id].max(sub.byte_pos());
-        let len = self.spaces[id].len() as u64;
-        if covered != len {
-            return Err(err(ErrorKind::RegionMismatch { expected: len, actual: covered }).at(at));
-        }
+        // Like the input, a space may hold bytes no field describes (and
+        // objects read later): they are data the schema does not model.
+        self.extents[id] = self.extents[id].max(sub.byte_pos());
         self.last_space = Some(id);
         Ok(value)
     }
@@ -629,6 +693,7 @@ impl<'p> Decoder<'p> {
             return Err(invalid(format!("a reference to `{type_name}` points to {}, past the end of its {len}-byte space", p.address)).at(p.address));
         }
         let outer = (std::mem::replace(&mut self.input, self.spaces[space].clone()), self.space, self.depth);
+        let outer_path = (std::mem::replace(&mut self.owner, Owner::Object(id)), std::mem::take(&mut self.path));
         self.space = space;
         self.depth = 0;
         let mut reader = Reader::at(p.address, len, p.bit_order);
@@ -636,6 +701,7 @@ impl<'p> Decoder<'p> {
         self.input = outer.0;
         self.space = outer.1;
         self.depth = outer.2;
+        (self.owner, self.path) = outer_path;
         let value = result.map_err(|e| e.within(&format!("<{type_name} at {}>", p.address)))?;
         let end = reader.byte_pos();
         self.extents[space] = self.extents[space].max(end);
@@ -840,7 +906,10 @@ impl<'p> Decoder<'p> {
             // Never allocate for more elements than the input can hold.
             items.reserve(n.min(r.remaining() + 1) as usize);
             for i in 0..n {
-                let v = self.decode_node(element, r, frame, Some(i), order).map_err(|e| e.within(&format!("[{i}]")))?;
+                self.path.push(Seg::Index(i));
+                let v = self.decode_node(element, r, frame, Some(i), order).map_err(|e| e.within(&format!("[{i}]")));
+                self.path.pop();
+                let v = v?;
                 items.push(v);
             }
             return Ok(Value::Array(items));
@@ -854,7 +923,10 @@ impl<'p> Decoder<'p> {
             }
             check_count(i + 1)?;
             let before = r.pos;
-            let v = self.decode_node(element, r, frame, Some(i), order).map_err(|e| e.within(&format!("[{i}]")))?;
+            self.path.push(Seg::Index(i));
+                let v = self.decode_node(element, r, frame, Some(i), order).map_err(|e| e.within(&format!("[{i}]")));
+                self.path.pop();
+                let v = v?;
             if r.pos == before && !matches!(count, CCount::Until(_)) {
                 return Err(invalid("an array element read no data, so the array would never end").within(&format!("[{i}]")));
             }
@@ -894,4 +966,9 @@ pub(crate) fn byte_order_value(v: &Value) -> Result<ByteOrder, Error> {
         Some("big") => Ok(ByteOrder::Big),
         _ => Err(invalid(format!("a byte order is `little` or `big`, not {v}"))),
     }
+}
+
+/// The bytes a space was stored as: its region of the enclosing space.
+fn raw_stored(input: &Bytes, start: u64, end: u64) -> Bytes {
+    input.slice(start as usize..end as usize)
 }

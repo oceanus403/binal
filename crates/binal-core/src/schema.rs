@@ -239,8 +239,10 @@ pub enum Type {
 ///
 /// The `storage` integer holds the object's address relative to `base`,
 /// in the current address space or in the space `space` names. Objects
-/// are identified by space, address, type, and arguments: references to
-/// the same object share it, and references may form cycles. Objects
+/// are identified by space, address, type, and arguments -- where they
+/// are, never what they contain: references to one object share it,
+/// equal objects at different addresses stay distinct, and references
+/// may form cycles. Objects
 /// are read after the structure that refers to them, which is what makes
 /// them lazy, and on encoding they are allocated, so their addresses
 /// are always computed, never given.
@@ -266,6 +268,12 @@ pub struct RefType {
     /// Allocated objects start at a multiple of this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<u64>,
+    /// Equal objects allocated through references with this set are
+    /// stored once (a string table's deduplication). Without it, every
+    /// reference in a plain value is its own object: equal values are
+    /// not the same object.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub intern: bool,
 }
 
 /// A reversible transformation of a space's bytes.

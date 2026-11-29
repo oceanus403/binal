@@ -152,6 +152,7 @@ pub(crate) struct RefNode {
     pub null: Option<i128>,
     pub space: Option<SpaceRef>,
     pub align: Option<u64>,
+    pub intern: bool,
 }
 
 /// An argument: a value, or a handle to an address space.
@@ -637,6 +638,7 @@ impl Compiler<'_> {
                     null: r.null,
                     space: r.space.as_ref().map(|n| self.space_ref(n, scope)).transpose()?,
                     align: r.align,
+                    intern: r.intern,
                 }))
             }
             Type::Framed { inner, frame } => {
