@@ -312,6 +312,45 @@ class ByteOrder:
             )
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class ByteOrderMark:
+    """The field's value chooses the byte order of the fields after it.
+
+    ``Annotated[bytes, Sized(2), ByteOrderMark({b"II": "little", b"MM":
+    "big"})]`` reads two bytes and continues in the byte order they
+    name, as TIFF does. The keys are values of the field: ints, enum
+    members, bytes, or strings. Nested models and referenced objects
+    after the mark are read in its byte order too, unless a
+    ``ByteOrder`` marker overrides it. A value the mapping does not
+    name is a decode error and fails validation.
+    """
+
+    orders: Mapping[Any, ByteOrderName]
+
+    def __post_init__(self) -> None:
+        if not self.orders:
+            raise SchemaError("ByteOrderMark needs at least one value")
+        for key, order in self.orders.items():
+            if order not in ("big", "little"):
+                raise SchemaError(
+                    f"ByteOrderMark order for {key!r} must be 'big' or 'little', "
+                    f"got {order!r}"
+                )
+        object.__setattr__(self, "orders", MappingProxyType(dict(self.orders)))
+
+    def __repr__(self) -> str:
+        return f"ByteOrderMark({dict(self.orders)!r})"
+
+    def describe(self) -> str:
+        return "one of " + ", ".join(repr(k) for k in self.orders)
+
+    def check(self, value: Any) -> bool:
+        try:
+            return value in self.orders
+        except TypeError:  # an unhashable value names no order
+            return False
+
+
 @dataclass(frozen=True, slots=True)
 class Offset:
     """Derived field holding the byte position of another field.
@@ -509,6 +548,7 @@ __all__ = [
     "Bits",
     "Bool1",
     "ByteOrder",
+    "ByteOrderMark",
     "Const",
     "CountOf",
     "EnumField",

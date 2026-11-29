@@ -14,8 +14,6 @@ correctness first, then completeness, then performance.
   explicitly, alongside tagged unions.
 - **References to non-model values.** Allow `Ref` to target bytes,
   strings, and arrays directly, without a wrapper model.
-- **Data-dependent byte order in models.** Select a model's byte order
-  from a field, as TIFF and ELF require.
 - **Schema parameters in Python.** Typed parameters for nested models,
   replacing context fields where a value only flows from parent to child.
 

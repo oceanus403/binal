@@ -51,6 +51,7 @@ EXPECTED_ALL = [
     "Bool1",
     "Bool8",
     "ByteOrder",
+    "ByteOrderMark",
     "CRC16Modbus",
     "Checksum",
     "ChecksumAlgorithm",

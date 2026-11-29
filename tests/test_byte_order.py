@@ -1,18 +1,24 @@
 """Unified field-level byte order (P2)."""
 
+from dataclasses import field
 from typing import Annotated
 
 import pytest
 
 from binal import (
+    CRC32,
     Array,
     BinaryModel,
     ByteOrder,
+    ByteOrderMark,
+    Checksum,
     Float32,
+    Ref,
+    Sized,
     UInt16,
     UInt32,
 )
-from binal.errors import SchemaError
+from binal.errors import DecodeError, SchemaError, ValidationError
 
 
 class Big(BinaryModel, byte_order="big"):
@@ -92,3 +98,53 @@ def test_per_field_byte_order_marker_is_canonical():
     m = M(x=0x1234)
     assert m.encode() == b"\x34\x12"
     assert M.decode(b"\x34\x12") == m
+
+
+class MarkedNode(BinaryModel):
+    value: UInt16
+    next: Annotated["MarkedNode | None", Ref(UInt32, null=0)] = None
+
+
+class Marked(BinaryModel):
+    order: Annotated[bytes, Sized(2), ByteOrderMark({b"II": "little", b"MM": "big"})]
+    magic: UInt16
+    pinned: Annotated[UInt16, ByteOrder("big")]
+    node: MarkedNode
+    crc: Annotated[UInt32, Checksum(CRC32, ("magic",))] = field(init=False)
+
+
+@pytest.mark.parametrize(
+    ("order", "encoded", "crc"),
+    [
+        (b"II", "4949 2a00 0102 0300 10000000 d7deb22e 0400 00000000", 0x2EB2DED7),
+        (b"MM", "4d4d 002a 0102 0003 00000010 9a62db29 0004 00000000", 0x9A62DB29),
+    ],
+)
+def test_byte_order_mark_sets_the_order_of_later_fields(order, encoded, crc):
+    """Nested models and referenced objects follow the mark; a field's
+    own ByteOrder still wins, and a derived checksum reads its value in
+    the marked order."""
+    m = Marked(order=order, magic=42, pinned=0x0102, node=MarkedNode(3, MarkedNode(4)))
+    data = m.encode()
+    assert data == bytes.fromhex(encoded)
+    assert Marked.decode(data) == m
+    assert m.crc == crc
+
+
+def test_byte_order_mark_rejects_a_value_it_does_not_name():
+    with pytest.raises(ValidationError):
+        Marked(order=b"XX", magic=42, pinned=0, node=MarkedNode(0))
+    with pytest.raises(DecodeError, match="check"):
+        Marked.decode(b"XX" + bytes(14))
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Annotated[UInt16, ByteOrderMark({b"II": "little"})],  # key is not a value
+        Annotated[float, Float32, ByteOrderMark({1.0: "little"})],  # not a value type
+    ],
+)
+def test_byte_order_mark_keys_must_be_values_of_the_field(annotation):
+    with pytest.raises(SchemaError, match="ByteOrderMark"):
+        type("Bad", (BinaryModel,), {"__annotations__": {"x": annotation}})

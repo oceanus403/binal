@@ -24,11 +24,12 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .. import checksum as checksums
 from ..codecs import Codec
 from ..errors import BinalError, SchemaError
+from ..fields import ByteOrderMark
 from ..portable import HostPart, HostPartKind
 from ..types import ByteOrderName, Integer, VarInt
 from .btype import (
@@ -104,6 +105,10 @@ _CHECKSUMS: dict[Callable[[bytes], int], str] = {
     checksums.CRC64: "crc64",
     checksums.Adler32: "adler32",
 }
+
+#: A model's byte order; ``"inherited"`` reads it in its enclosing byte
+#: order: after a ``ByteOrderMark``, where the order is only known at runtime.
+type ModelOrder = ByteOrderName | Literal["inherited"]
 
 _SCALAR_NAMES = re.compile(r"^(u|i)\d+(le|be)?$|^(f16|bf16|f32|f64)(le|be)?$")
 
@@ -334,9 +339,10 @@ class _Lowering:
     # -- models ----------------------------------------------------------------
 
     def model(
-        self, cls: type[BinaryModel], byte_order: ByteOrderName | None = None
+        self, cls: type[BinaryModel], byte_order: ModelOrder | None = None
     ) -> str:
-        """The struct for ``cls`` (in ``byte_order`` when it is overridden)."""
+        """The struct for ``cls`` (in ``byte_order`` when it is overridden;
+        in the enclosing byte order when it is ``"inherited"``)."""
         order = byte_order or config_of(cls).byte_order
         key = (cls, order)
         if key in self.names:
@@ -349,12 +355,12 @@ class _Lowering:
         index = len(self.types)
         self.types.append(None)  # reserved: the model may contain itself
         config = config_of(cls)
-        members: list[Json] = [
-            {"byte_order": {"byte_order": order}},
-            {"bit_order": config.bit_order},
-        ]
+        members: list[Json] = [{"bit_order": config.bit_order}]
+        if order != "inherited":
+            members.insert(0, {"byte_order": {"byte_order": order}})
         offsets = {s.offset_target: s for s in self._offset_targets(specs)}
-        outer_order, self._current_order = self._current_order, order
+        outer_order = self._current_order
+        self._current_order = None if order == "inherited" else order
         outer_model, self._model = self._model, cls.__qualname__
         if self.portable and getattr(cls, "__binal_validate__", None) is not None:
             self.note("check", "its __binal_validate__ hook has no schema form")
@@ -363,6 +369,9 @@ class _Lowering:
                 link = offsets.get(spec.name)
                 if link is None:
                     members.append({"field": self.field(cls, spec, specs, offsets)})
+                    if spec.byte_order_mark is not None:
+                        members.append({"byte_order": self.mark_order(spec)})
+                        self._current_order = None
                     continue
                 # Python's Offset: the target is read at the stored position,
                 # and reading continues from the further of where the cursor
@@ -388,6 +397,45 @@ class _Lowering:
         }
         return name
 
+    def mark_order(self, spec: FieldSpec) -> Json:
+        """The byte order a ``ByteOrderMark`` field's value names. The
+        field's check rejects any other value, so the last key needs no
+        test."""
+        assert spec.byte_order_mark is not None
+        *rest, (_, last) = spec.byte_order_mark.orders.items()
+        expr: Json = {"byte_order": last}
+        for key, order in reversed(rest):
+            test = _bin("eq", _name(spec.name), _lit(key, self))
+            expr = {"cond": [test, {"byte_order": order}, expr]}
+        return expr
+
+    def mark_check(self, spec: FieldSpec) -> Json:
+        assert spec.byte_order_mark is not None
+        tests = [
+            _bin("eq", _name(spec.name), _lit(key, self))
+            for key in spec.byte_order_mark.orders
+        ]
+        check = tests[0]
+        for test in tests[1:]:
+            check = _bin("or", check, test)
+        return check
+
+    def order_of(self, override: ByteOrderName | None) -> ModelOrder | None:
+        """The byte order a nested model is lowered in: its field's
+        override, else the enclosing order when a mark made it dynamic."""
+        if override is not None:
+            return override
+        return "inherited" if self._current_order is None else None
+
+    def static_order(self, order: ByteOrderName | None, path: str) -> ByteOrderName:
+        """A byte order Python must know when lowering."""
+        resolved = order or self._current_order
+        if resolved is None:
+            raise SchemaError(
+                f"{path}: after a ByteOrderMark this type needs its own ByteOrder"
+            )
+        return resolved
+
     def storage_root(self, cls: type[BinaryModel], name: str) -> str:
         """A root for a ``BitModel`` with storage: the storage bytes,
         reversed when the bit order and the storage byte order disagree,
@@ -405,10 +453,17 @@ class _Lowering:
         return root
 
     def storage_space(
-        self, cls: type[BinaryModel], name: str, byte_order: ByteOrderName | None = None
+        self, cls: type[BinaryModel], name: str, byte_order: ModelOrder | None = None
     ) -> Json:
         config = config_of(cls)
         assert config.storage_bits is not None
+        if byte_order == "inherited":
+            if config.storage_order is None:
+                raise SchemaError(
+                    f"{cls.__qualname__}: after a ByteOrderMark a storage word "
+                    "needs its own byte order"
+                )
+            byte_order = None
         # A field-level byte order overrides the class's for the storage word.
         storage_order = config.storage_order or byte_order or config.byte_order
         reverse = (config.bit_order == "msb") != (storage_order == "big")
@@ -490,10 +545,11 @@ class _Lowering:
             out["value"] = self.checksum(spec)
         elif spec.offset is not None:
             out["value"] = self.offset_value(spec, specs)
-        if self.portable:
-            checks = self.checks(spec)
-            if checks:
-                out["checks"] = checks
+        checks = self.checks(spec) if self.portable else []
+        if spec.byte_order_mark is not None:
+            checks.append(self.mark_check(spec))
+        if checks:
+            out["checks"] = checks
         return out
 
     def context_field(self, spec: FieldSpec) -> Json:
@@ -664,6 +720,8 @@ class _Lowering:
 
         out: list[Json] = []
         for c in spec.constraints:
+            if isinstance(c, ByteOrderMark):
+                continue  # mark_check states it
             if isinstance(c, Range):
                 out.append(
                     _bin(
@@ -743,10 +801,11 @@ class _Lowering:
                         "count": self.count(count, path),
                     }
                 }
-            case ModelType(cls=cls, frame=frame, byte_order=order, space=space):
-                name = self.model(cls, order)
+            case ModelType(cls=cls, frame=frame, byte_order=override, space=space):
+                model_order = self.order_of(override)
+                name = self.model(cls, model_order)
                 model: Json = (
-                    self.storage_space(cls, name, order)
+                    self.storage_space(cls, name, model_order)
                     if config_of(cls).storage_bits is not None
                     else self.named(cls, name)
                 )
@@ -773,7 +832,7 @@ class _Lowering:
             raise SchemaError(
                 f"{path}: a Ref target must be a model without a storage word"
             )
-        name = self.model(cls, ref.target.byte_order)
+        name = self.model(cls, self.order_of(ref.target.byte_order))
         target = self.named(cls, name)["named"]
         body: dict[str, Json] = {
             "storage": _int(
@@ -1032,10 +1091,14 @@ class _Lowering:
 
     def union(self, tagged: Any, members: tuple[Any, ...], path: str) -> Json:
         models = [m for m in members if m is not type(None)]
+        order = self.order_of(None)
         if tagged is None:
-            return {"either": [self.named(m, self.model(m)) for m in models]}
+            return {"either": [self.named(m, self.model(m, order)) for m in models]}
         arms = [
-            {"pattern": _lit(key, self), "type": self.named(model, self.model(model))}
+            {
+                "pattern": _lit(key, self),
+                "type": self.named(model, self.model(model, order)),
+            }
             for key, model in tagged.variants.items()
         ]
         return {"match": {"selector": _name(tagged.discriminator), "arms": arms}}
@@ -1069,7 +1132,7 @@ class _Lowering:
         """A float format the runtime lacks: its bytes, converted by Python."""
         nbytes = FLOAT_BITS[fmt] // 8
         # Without an override, the byte order is the model's.
-        resolved = order or self._current_order
+        resolved = self.static_order(order, path)
 
         def decode(raw: Any, _s: dict[str, Any]) -> float:
             return unpack_float(bytes(raw), fmt, resolved)
@@ -1094,7 +1157,7 @@ class _Lowering:
             raise SchemaError(
                 f"a {bits}-bit integer that is not whole bytes is not supported by the runtime"
             )
-        resolved = order or self._current_order
+        resolved = self.static_order(order, path)
 
         def decode(raw: Any, _s: dict[str, Any]) -> int:
             return int.from_bytes(bytes(raw), resolved, signed=signed)
@@ -1114,7 +1177,8 @@ class _Lowering:
             }
         }
 
-    _current_order: ByteOrderName = "big"
+    #: The byte order in effect; None after a ``ByteOrderMark``.
+    _current_order: ByteOrderName | None = "big"
 
 
 @dataclass

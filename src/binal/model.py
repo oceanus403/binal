@@ -207,7 +207,13 @@ class BinaryModel:
         start, end = offsets[name]
         btype = unwrap(spec.btype)
         assert isinstance(btype, IntType)
-        order = btype.byte_order or config_of(cls).byte_order
+        # The model's order, as the last ByteOrderMark before the field
+        # changed it, unless the field overrides it.
+        order = config_of(cls).byte_order
+        for earlier in specs[: specs.index(spec)]:
+            if earlier.byte_order_mark is not None:
+                order = earlier.byte_order_mark.orders[getattr(self, earlier.name)]
+        order = btype.byte_order or order
         return int.from_bytes(writer.data[start:end], order, signed=btype.signed)
 
     # -- Encoding / decoding -------------------------------------------------

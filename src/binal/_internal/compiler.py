@@ -39,6 +39,7 @@ from ..fields import (
     Array,
     Bits,
     ByteOrder,
+    ByteOrderMark,
     Const,
     CountOf,
     EnumField,
@@ -93,7 +94,15 @@ from .btype import (
 )
 from .expr import depends_on
 from .generated import BoundedListCodec, TupleCodec
-from .spec import COMPILING, MISSING, DerivedField, FieldSpec, ModelConfig, config_of
+from .spec import (
+    COMPILING,
+    MISSING,
+    Constraint,
+    DerivedField,
+    FieldSpec,
+    ModelConfig,
+    config_of,
+)
 
 if TYPE_CHECKING:
     from ..model import BinaryModel
@@ -162,6 +171,7 @@ class _Markers:
     sized: Sized | None = None
     const: Const | None = None
     byte_order: ByteOrderName | None = None
+    byte_order_mark: ByteOrderMark | None = None
     offset: Offset | None = None
     terminated: Terminated | None = None
     greedy: Greedy | None = None
@@ -174,11 +184,7 @@ class _Markers:
     ref: Ref | None = None
     space: Space | None = None
     raw: tuple[Any, ...] = ()
-    constraints: list[Range | MaxLength | MinLength | Pattern | Custom] = (
-        dataclass_field(
-            default_factory=list[Range | MaxLength | MinLength | Pattern | Custom]
-        )
-    )
+    constraints: list[Constraint] = dataclass_field(default_factory=list[Constraint])
 
 
 def _collect_markers(metadata: tuple[Any, ...]) -> _Markers:
@@ -206,6 +212,10 @@ def _collect_markers(metadata: tuple[Any, ...]) -> _Markers:
             markers.const = meta
         elif isinstance(meta, ByteOrder):
             markers.byte_order = meta.order
+        elif isinstance(meta, ByteOrderMark):
+            # Also a constraint: only a value the mark names is valid.
+            markers.byte_order_mark = meta
+            markers.constraints.append(meta)
         elif isinstance(meta, Offset):
             markers.offset = meta
         elif isinstance(meta, Terminated):
@@ -1520,6 +1530,7 @@ def _make_spec(
         padding=markers.padding,
         checksum=markers.checksum,
         align=markers.align,
+        byte_order_mark=markers.byte_order_mark,
         constraints=tuple(markers.constraints),
         fixed_size=_spec_fixed_size(btype),
         is_derived=is_derived,
@@ -1956,6 +1967,40 @@ def _checked_depends_on(expr: Any, spec_name: str) -> list[str]:
     return checked
 
 
+def _check_byte_order_mark(spec: FieldSpec) -> None:
+    """A mark is an unconditional int, enum, bytes, or str field whose
+    keys are values of that field."""
+    mark = spec.byte_order_mark
+    assert mark is not None
+    name = spec.name
+    if spec.when is not None or spec.is_context:
+        raise SchemaError(
+            f"Field '{name}': a ByteOrderMark field must always be read "
+            "from the input, not conditional or context"
+        )
+    btype = unwrap(spec.btype)
+    expected: type[Any]
+    match btype:
+        case EnumType(enum_cls=enum_cls):
+            expected = enum_cls
+        case IntType():
+            expected = int
+        case BytesType():
+            expected = bytes
+        case StrType():
+            expected = str
+        case _:
+            raise SchemaError(
+                f"Field '{name}': ByteOrderMark applies to int, enum, bytes, "
+                "or str fields"
+            )
+    for key in mark.orders:
+        if type(key) is not expected:
+            raise SchemaError(
+                f"Field '{name}': ByteOrderMark key {key!r} is not a value of the field"
+            )
+
+
 def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     specs_by_name = {s.name: s for s in specs}
     order = {s.name: i for i, s in enumerate(specs)}
@@ -2056,6 +2101,10 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
 
     for name in graph:
         _visit(name, [])
+
+    for spec in specs:
+        if spec.byte_order_mark is not None:
+            _check_byte_order_mark(spec)
 
     # A TaggedUnion marker only makes sense on a union-typed field, and
     # its variants must be models.

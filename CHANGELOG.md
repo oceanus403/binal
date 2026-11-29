@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `ByteOrderMark({b"II": "little", b"MM": "big"})`: a field whose value
+  chooses the byte order of the fields after it, including nested
+  models and referenced objects, as TIFF and ELF headers do. A value
+  the mark does not name fails validation and decoding.
+
 ## [0.5.1] - 2026-11-28
 
 ### Changed

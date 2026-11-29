@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from ..checksum import Checksum
     from ..fields import (
         Align,
+        ByteOrderMark,
         Const,
         CountOf,
         LengthOf,
@@ -39,6 +40,9 @@ if TYPE_CHECKING:
     from .btype import BinaryType
 
 MISSING = object()
+
+#: A check on a field's value (``ByteOrderMark`` checks its value too).
+type Constraint = Range | MaxLength | MinLength | Pattern | Custom | ByteOrderMark
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,7 +181,9 @@ class FieldSpec:
     padding: Padding | None = None
     checksum: Checksum | None = None
     align: Align | None = None
-    constraints: tuple[Range | MaxLength | MinLength | Pattern | Custom, ...] = ()
+    #: The field's value chooses the byte order of the fields after it.
+    byte_order_mark: ByteOrderMark | None = None
+    constraints: tuple[Constraint, ...] = ()
     fixed_size: int | None = None
     is_derived: bool = False
     is_context: bool = False
@@ -191,6 +197,7 @@ __all__ = [
     "COMPILING",
     "MISSING",
     "ClassInfo",
+    "Constraint",
     "DerivedField",
     "FieldSpec",
     "ModelConfig",

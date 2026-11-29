@@ -212,6 +212,27 @@ class Mixed(BinaryModel, byte_order="big"):
 Mixed(a=1, b=2).encode()  # b'\x00\x01\x02\x00\x00\x00'
 ```
 
+### `ByteOrderMark`
+
+`ByteOrderMark({b"II": "little", b"MM": "big"})` makes the field's value choose the byte order of every field after it, as the first bytes of a TIFF file or the data byte of an ELF header do. The keys are values of the field: ints, enum members, bytes, or strings. Nested models, union members, and referenced objects after the mark are read in the same order; a `ByteOrder` marker on a field still overrides it. A value the mapping does not name fails validation and is a `DecodeError`.
+
+```python
+from typing import Annotated
+
+from binal import BinaryModel, ByteOrderMark, Sized, UInt16
+
+
+class Header(BinaryModel):
+    order: Annotated[bytes, Sized(2), ByteOrderMark({b"II": "little", b"MM": "big"})]
+    magic: UInt16
+
+
+Header(order=b"II", magic=42).encode()  # b'II*\x00'
+Header(order=b"MM", magic=42).encode()  # b'MM\x00*'
+```
+
+The mark is an unconditional field. A type whose byte order Python applies itself (a storage word of a `BitModel`, an integer wider than 128 bits, a float format the runtime does not implement) needs its own `ByteOrder` after a mark.
+
 ## Pointers
 
 ### `Offset`
