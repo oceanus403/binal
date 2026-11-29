@@ -281,7 +281,11 @@ def sqlite_index_db() -> None:
         con.executemany(
             "INSERT INTO tag VALUES (?, ?)",
             [
-                (i, f"{(i * 37) % 200:03d}-" + "k" * (i % 7) * (60 if i % 25 == 0 else 1))
+                (
+                    i,
+                    f"{(i * 37) % 200:03d}-"
+                    + "k" * (i % 7) * (60 if i % 25 == 0 else 1),
+                )
                 for i in range(1, 201)
             ],
         )
