@@ -51,7 +51,11 @@ fn type_def(out: &mut String, def: &TypeDef) {
                         let _ = write!(out, "byte_order {}", expr(e));
                     }
                     Member::BitOrder(o) => {
-                        let _ = write!(out, "bit_order {}", if *o == BitOrder::Msb { "msb" } else { "lsb" });
+                        let _ = write!(
+                            out,
+                            "bit_order {}",
+                            if *o == BitOrder::Msb { "msb" } else { "lsb" }
+                        );
                     }
                     Member::Field(f) => field(out, f),
                     Member::Seek(e) => {
@@ -68,7 +72,10 @@ fn type_def(out: &mut String, def: &TypeDef) {
         TypeBody::Enum(e) => {
             let open = if e.open { "open " } else { "" };
             let repr = if e.packed {
-                ty(&Type::Bits { width: Expr::Int(e.repr.bits as i128), signed: e.repr.signed })
+                ty(&Type::Bits {
+                    width: Expr::Int(e.repr.bits as i128),
+                    signed: e.repr.signed,
+                })
             } else {
                 ty(&Type::Int(e.repr))
             };
@@ -114,7 +121,11 @@ pub fn ty(t: &Type) -> String {
             };
             format!("{}{}{order}", if i.signed { "i" } else { "u" }, i.bits)
         }
-        Type::Bits { width, signed } => format!("{}({})", if *signed { "sbits" } else { "bits" }, expr(width)),
+        Type::Bits { width, signed } => format!(
+            "{}({})",
+            if *signed { "sbits" } else { "bits" },
+            expr(width)
+        ),
         Type::Float { format, byte_order } => {
             let name = match format {
                 FloatFormat::Binary16 => "f16",
@@ -156,7 +167,10 @@ pub fn ty(t: &Type) -> String {
             if args.is_empty() {
                 name.clone()
             } else {
-                format!("{name}({})", args.iter().map(expr).collect::<Vec<_>>().join(", "))
+                format!(
+                    "{name}({})",
+                    args.iter().map(expr).collect::<Vec<_>>().join(", ")
+                )
             }
         }
         Type::Match { selector, arms } => {
@@ -169,7 +183,11 @@ pub fn ty(t: &Type) -> String {
                 .collect();
             format!("match {} {{ {} }}", expr(selector), arms.join(", "))
         }
-        Type::Space { codec, inner, gather } => {
+        Type::Space {
+            codec,
+            inner,
+            gather,
+        } => {
             let codec = match codec {
                 None => "",
                 Some(Codec::Deflate) => "(deflate)",
@@ -180,10 +198,19 @@ pub fn ty(t: &Type) -> String {
                 .iter()
                 .map(|p| match p {
                     Piece::Field(f) => f.clone(),
-                    Piece::Follow { field, content, next, chunk } => format!("follow({field}, {content}, {next}, {})", expr(chunk)),
+                    Piece::Follow {
+                        field,
+                        content,
+                        next,
+                        chunk,
+                    } => format!("follow({field}, {content}, {next}, {})", expr(chunk)),
                 })
                 .collect();
-            let gather = if pieces.is_empty() { String::new() } else { format!(" gather({})", pieces.join(", ")) };
+            let gather = if pieces.is_empty() {
+                String::new()
+            } else {
+                format!(" gather({})", pieces.join(", "))
+            };
             format!("space{codec} {}{gather}", ty(inner))
         }
         Type::Ref(r) => {
@@ -206,10 +233,16 @@ pub fn ty(t: &Type) -> String {
             if r.intern {
                 opts.push("intern".into());
             }
-            let target = ty(&Type::Named { name: r.target.clone(), args: r.args.clone() });
+            let target = ty(&Type::Named {
+                name: r.target.clone(),
+                args: r.args.clone(),
+            });
             format!("ref({}) {target}", opts.join(", "))
         }
-        Type::Either(arms) => format!("either({})", arms.iter().map(ty).collect::<Vec<_>>().join(", ")),
+        Type::Either(arms) => format!(
+            "either({})",
+            arms.iter().map(ty).collect::<Vec<_>>().join(", ")
+        ),
         // Host conversions have no text form: they exist only in a
         // binding's schema. Printed as their storage, marked.
         Type::Host { codec, storage } => format!("/* host codec {codec} */ {}", ty(storage)),
@@ -322,7 +355,11 @@ fn expr_at(e: &Expr, min: u8) -> String {
         Expr::Member(base, name) => (format!("{}.{name}", expr_at(base, 11)), 11),
         Expr::Index(base, index) => (format!("{}[{}]", expr_at(base, 11), expr(index)), 11),
         Expr::Call(b, args) => (
-            format!("{}({})", b.name(), args.iter().map(expr).collect::<Vec<_>>().join(", ")),
+            format!(
+                "{}({})",
+                b.name(),
+                args.iter().map(expr).collect::<Vec<_>>().join(", ")
+            ),
             11,
         ),
         Expr::Unary(op, inner) => {
@@ -336,11 +373,17 @@ fn expr_at(e: &Expr, min: u8) -> String {
         Expr::Binary(op, a, b) => {
             let l = level(*op);
             // Left-associative: the right operand needs a tighter context.
-            (format!("{} {} {}", expr_at(a, l), symbol(*op), expr_at(b, l + 1)), l)
+            (
+                format!("{} {} {}", expr_at(a, l), symbol(*op), expr_at(b, l + 1)),
+                l,
+            )
         }
         Expr::Cond(c, a, b) => (format!("{} ? {} : {}", expr_at(c, 1), expr(a), expr(b)), 0),
         Expr::Host { function, args } => (
-            format!("/* host function {function} */ ({})", args.iter().map(expr).collect::<Vec<_>>().join(", ")),
+            format!(
+                "/* host function {function} */ ({})",
+                args.iter().map(expr).collect::<Vec<_>>().join(", ")
+            ),
             11,
         ),
         Expr::Float(v) => (format!("{v:?}"), 11),
@@ -380,7 +423,8 @@ mod tests {
         "#;
         let schema = parse(src).unwrap();
         let printed = super::schema(&schema);
-        let reparsed = parse(&printed).unwrap_or_else(|e| panic!("{}\n{printed}", e.render(&printed)));
+        let reparsed =
+            parse(&printed).unwrap_or_else(|e| panic!("{}\n{printed}", e.render(&printed)));
         assert_eq!(super::schema(&reparsed), printed);
         assert_eq!(reparsed, schema, "{printed}");
     }

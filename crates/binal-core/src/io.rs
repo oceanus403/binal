@@ -259,7 +259,9 @@ impl Writer {
     fn conflict(at: u64) -> Error {
         Error::new(
             Phase::Encode,
-            ErrorKind::Invalid("two values are placed at overlapping bytes with different contents".into()),
+            ErrorKind::Invalid(
+                "two values are placed at overlapping bytes with different contents".into(),
+            ),
         )
         .at(at)
     }
@@ -304,7 +306,10 @@ impl Writer {
             let take = (8 - bit).min(width - done);
             let chunk_mask = ((1u16 << take) - 1) as u8;
             let (chunk, shift) = match self.bit_order {
-                BitOrder::Msb => (((value >> (width - done - take)) as u8) & chunk_mask, 8 - bit - take),
+                BitOrder::Msb => (
+                    ((value >> (width - done - take)) as u8) & chunk_mask,
+                    8 - bit - take,
+                ),
                 BitOrder::Lsb => (((value >> done) as u8) & chunk_mask, bit),
             };
             let mask = chunk_mask << shift;

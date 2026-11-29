@@ -98,17 +98,30 @@ fn lex(src: &str) -> Result<Vec<Token>, SchemaError> {
                 i += 1;
             }
             // A float literal: digits, a point, digits (and an exponent).
-            if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) && !src[start..i].starts_with("0x") {
+            if bytes.get(i) == Some(&b'.')
+                && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())
+                && !src[start..i].starts_with("0x")
+            {
                 i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_' || bytes[i] == b'e' || bytes[i] == b'E'
-                    || ((bytes[i] == b'-' || bytes[i] == b'+') && matches!(bytes[i - 1], b'e' | b'E')))
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_digit()
+                        || bytes[i] == b'_'
+                        || bytes[i] == b'e'
+                        || bytes[i] == b'E'
+                        || ((bytes[i] == b'-' || bytes[i] == b'+')
+                            && matches!(bytes[i - 1], b'e' | b'E')))
                 {
                     i += 1;
                 }
                 let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
                 let span = Span { start, end: i };
-                let v = text.parse::<f64>().map_err(|_| SchemaError::at(span, format!("invalid float literal `{text}`")))?;
-                out.push(Token { tok: Tok::Float(v), span });
+                let v = text.parse::<f64>().map_err(|_| {
+                    SchemaError::at(span, format!("invalid float literal `{text}`"))
+                })?;
+                out.push(Token {
+                    tok: Tok::Float(v),
+                    span,
+                });
                 continue;
             }
             let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
@@ -122,7 +135,12 @@ fn lex(src: &str) -> Result<Vec<Token>, SchemaError> {
             } else {
                 text.parse::<i128>()
             };
-            let value = parsed.map_err(|_| SchemaError::at(span, format!("invalid integer literal `{}`", &src[start..i])))?;
+            let value = parsed.map_err(|_| {
+                SchemaError::at(
+                    span,
+                    format!("invalid integer literal `{}`", &src[start..i]),
+                )
+            })?;
             out.push(Token {
                 tok: Tok::Int(value),
                 span,
@@ -132,8 +150,12 @@ fn lex(src: &str) -> Result<Vec<Token>, SchemaError> {
         if c == b'"' {
             let (text, end) = lex_string(src, i)?;
             let span = Span { start, end };
-            let text = String::from_utf8(text)
-                .map_err(|_| SchemaError::at(span, "string literal is not valid UTF-8; use b\"...\" for bytes"))?;
+            let text = String::from_utf8(text).map_err(|_| {
+                SchemaError::at(
+                    span,
+                    "string literal is not valid UTF-8; use b\"...\" for bytes",
+                )
+            })?;
             out.push(Token {
                 tok: Tok::Str(text),
                 span,
@@ -203,7 +225,9 @@ fn lex_string(src: &str, open: usize) -> Result<(Vec<u8>, usize), SchemaError> {
                     b'\\' => out.push(b'\\'),
                     b'"' => out.push(b'"'),
                     b'x' => {
-                        let hex = src.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+                        let hex = src
+                            .get(i..i + 2)
+                            .and_then(|h| u8::from_str_radix(h, 16).ok());
                         let Some(v) = hex else {
                             return Err(SchemaError::at(
                                 Span {
@@ -338,13 +362,19 @@ impl Parser {
                 self.pos += 1;
                 Ok(s)
             }
-            Tok::Ident(s) => Err(self.error(format!("`{s}` is reserved and cannot be used as {what}"))),
+            Tok::Ident(s) => {
+                Err(self.error(format!("`{s}` is reserved and cannot be used as {what}")))
+            }
             _ => Err(self.error(format!("expected {what}, found {}", self.found()))),
         }
     }
 
     /// Parse comma-separated items until `close`, allowing a trailing comma.
-    fn list<T>(&mut self, close: &str, mut item: impl FnMut(&mut Self) -> Result<T, SchemaError>) -> Result<Vec<T>, SchemaError> {
+    fn list<T>(
+        &mut self,
+        close: &str,
+        mut item: impl FnMut(&mut Self) -> Result<T, SchemaError>,
+    ) -> Result<Vec<T>, SchemaError> {
         let mut items = Vec::new();
         while !self.eat_punct(close) {
             items.push(item(self)?);
@@ -372,7 +402,10 @@ impl Parser {
             let repr_span = self.span();
             let (repr, packed) = match self.ty_primary()? {
                 Type::Int(t) => (t, false),
-                Type::Bits { width: Expr::Int(w), signed } if (1..=128).contains(&w) => (
+                Type::Bits {
+                    width: Expr::Int(w),
+                    signed,
+                } if (1..=128).contains(&w) => (
                     IntType {
                         bits: w as u32,
                         signed,
@@ -380,7 +413,12 @@ impl Parser {
                     },
                     true,
                 ),
-                _ => return Err(SchemaError::at(repr_span, "an enum is backed by an integer type such as `u8`, or a bit field such as `bits(16)`")),
+                _ => {
+                    return Err(SchemaError::at(
+                        repr_span,
+                        "an enum is backed by an integer type such as `u8`, or a bit field such as `bits(16)`",
+                    ));
+                }
             };
             self.expect_punct("{")?;
             let variants = self.list("}", |p| {
@@ -388,7 +426,12 @@ impl Parser {
                 // reserved words are unambiguous here.
                 let name = match p.bump() {
                     Tok::Ident(s) => s,
-                    _ => return Err(SchemaError::at(p.tokens[p.pos - 1].span, "expected a variant name")),
+                    _ => {
+                        return Err(SchemaError::at(
+                            p.tokens[p.pos - 1].span,
+                            "expected a variant name",
+                        ));
+                    }
                 };
                 p.expect_punct("=")?;
                 let negative = p.eat_punct("-");
@@ -397,10 +440,22 @@ impl Parser {
                         name,
                         value: if negative { -v } else { v },
                     }),
-                    _ => Err(SchemaError::at(p.tokens[p.pos - 1].span, "expected an integer variant value")),
+                    _ => Err(SchemaError::at(
+                        p.tokens[p.pos - 1].span,
+                        "expected an integer variant value",
+                    )),
                 }
             })?;
-            (name, Vec::new(), TypeBody::Enum(Enum { repr, packed, open, variants }))
+            (
+                name,
+                Vec::new(),
+                TypeBody::Enum(Enum {
+                    repr,
+                    packed,
+                    open,
+                    variants,
+                }),
+            )
         } else if self.eat_word("type") {
             let name = self.name("a type name")?;
             let params = self.params()?;
@@ -408,7 +463,10 @@ impl Parser {
             let ty = self.ty()?;
             (name, params, TypeBody::Alias(ty))
         } else {
-            return Err(self.error(format!("expected `struct`, `enum`, or `type`, found {}", self.found())));
+            return Err(self.error(format!(
+                "expected `struct`, `enum`, or `type`, found {}",
+                self.found()
+            )));
         };
         Ok(TypeDef {
             name,
@@ -447,7 +505,13 @@ impl Parser {
     }
 
     fn next_is_colon(&self) -> bool {
-        matches!(self.tokens.get(self.pos + 1), Some(Token { tok: Tok::Punct(":"), .. }))
+        matches!(
+            self.tokens.get(self.pos + 1),
+            Some(Token {
+                tok: Tok::Punct(":"),
+                ..
+            })
+        )
     }
 
     fn member(&mut self) -> Result<Member, SchemaError> {
@@ -460,7 +524,10 @@ impl Parser {
             return match self.bump() {
                 Tok::Ident(w) if w == "msb" => Ok(Member::BitOrder(BitOrder::Msb)),
                 Tok::Ident(w) if w == "lsb" => Ok(Member::BitOrder(BitOrder::Lsb)),
-                _ => Err(SchemaError::at(self.tokens[self.pos - 1].span, "bit_order is `msb` or `lsb`")),
+                _ => Err(SchemaError::at(
+                    self.tokens[self.pos - 1].span,
+                    "bit_order is `msb` or `lsb`",
+                )),
             };
         }
         if self.at_word("seek") && !self.next_is_colon() {
@@ -471,7 +538,10 @@ impl Parser {
             self.pos += 1;
             let name = self.name("a binding name")?;
             self.expect_punct("=")?;
-            return Ok(Member::Let { name, value: self.expr()? });
+            return Ok(Member::Let {
+                name,
+                value: self.expr()?,
+            });
         }
         let start = self.span().start;
         let name = self.name("a field name")?;
@@ -494,7 +564,10 @@ impl Parser {
                 break;
             };
             if slot.is_some() {
-                return Err(SchemaError::at(clause_span, "this clause is already given for the field"));
+                return Err(SchemaError::at(
+                    clause_span,
+                    "this clause is already given for the field",
+                ));
             }
             *slot = Some(self.expr()?);
         }
@@ -520,7 +593,12 @@ impl Parser {
                 let pad = if self.eat_word("with") {
                     match self.bump() {
                         Tok::Int(v) if (0..=255).contains(&v) => v as u8,
-                        _ => return Err(SchemaError::at(self.tokens[self.pos - 1].span, "the pad is one byte value, 0 to 255")),
+                        _ => {
+                            return Err(SchemaError::at(
+                                self.tokens[self.pos - 1].span,
+                                "the pad is one byte value, 0 to 255",
+                            ));
+                        }
                     }
                 } else {
                     0
@@ -537,7 +615,10 @@ impl Parser {
         let negative = self.eat_punct("-");
         match self.bump() {
             Tok::Int(v) => Ok(if negative { -v } else { v }),
-            _ => Err(SchemaError::at(self.tokens[self.pos - 1].span, "expected an integer literal")),
+            _ => Err(SchemaError::at(
+                self.tokens[self.pos - 1].span,
+                "expected an integer literal",
+            )),
         }
     }
 
@@ -618,7 +699,14 @@ impl Parser {
                         "deflate" => Codec::Deflate,
                         "zlib" => Codec::Zlib,
                         "reverse" => Codec::Reverse,
-                        _ => return Err(SchemaError::at(span, format!("unknown codec `{name}`; supported: deflate, zlib, reverse"))),
+                        _ => {
+                            return Err(SchemaError::at(
+                                span,
+                                format!(
+                                    "unknown codec `{name}`; supported: deflate, zlib, reverse"
+                                ),
+                            ));
+                        }
                     })
                 } else {
                     None
@@ -629,7 +717,15 @@ impl Parser {
                 if self.eat_word("gather") {
                     self.expect_punct("(")?;
                     gather = self.list(")", |p| {
-                        if p.at_word("follow") && matches!(p.tokens.get(p.pos + 1), Some(Token { tok: Tok::Punct("("), .. })) {
+                        if p.at_word("follow")
+                            && matches!(
+                                p.tokens.get(p.pos + 1),
+                                Some(Token {
+                                    tok: Tok::Punct("("),
+                                    ..
+                                })
+                            )
+                        {
                             p.pos += 2;
                             let field = p.name("a reference field")?;
                             p.expect_punct(",")?;
@@ -639,7 +735,12 @@ impl Parser {
                             p.expect_punct(",")?;
                             let chunk = p.expr()?;
                             p.expect_punct(")")?;
-                            Ok(Piece::Follow { field, content, next, chunk })
+                            Ok(Piece::Follow {
+                                field,
+                                content,
+                                next,
+                                chunk,
+                            })
                         } else {
                             Ok(Piece::Field(p.name("a field")?))
                         }
@@ -648,14 +749,23 @@ impl Parser {
                         return Err(self.error("`gather` needs at least one piece"));
                     }
                 }
-                Ok(Type::Space { codec, inner, gather })
+                Ok(Type::Space {
+                    codec,
+                    inner,
+                    gather,
+                })
             }
             "ref" => {
                 self.expect_punct("(")?;
                 let storage_span = self.span();
                 let storage = match self.ty_primary()? {
                     Type::Int(t) if !t.signed => t,
-                    _ => return Err(SchemaError::at(storage_span, "a reference is stored as an unsigned integer such as `u32`")),
+                    _ => {
+                        return Err(SchemaError::at(
+                            storage_span,
+                            "a reference is stored as an unsigned integer such as `u32`",
+                        ));
+                    }
                 };
                 let mut r = RefType {
                     storage,
@@ -681,9 +791,19 @@ impl Parser {
                     } else if self.eat_word("intern") {
                         r.intern = true;
                     } else if self.eat_word("align") {
-                        r.align = Some(self.int_literal()?.try_into().map_err(|_| SchemaError::at(span, "the alignment is positive"))?);
+                        r.align = Some(
+                            self.int_literal()?
+                                .try_into()
+                                .map_err(|_| SchemaError::at(span, "the alignment is positive"))?,
+                        );
                     } else {
-                        return Err(SchemaError::at(span, format!("expected `base`, `unit`, `null`, `in`, `align`, or `intern`, found {}", self.found())));
+                        return Err(SchemaError::at(
+                            span,
+                            format!(
+                                "expected `base`, `unit`, `null`, `in`, `align`, or `intern`, found {}",
+                                self.found()
+                            ),
+                        ));
                     }
                 }
                 self.expect_punct(")")?;
@@ -693,7 +813,12 @@ impl Parser {
                         r.target = name;
                         r.args = args;
                     }
-                    _ => return Err(SchemaError::at(target_span, "a reference points to a named type; declare `type Name = ...` for other types")),
+                    _ => {
+                        return Err(SchemaError::at(
+                            target_span,
+                            "a reference points to a named type; declare `type Name = ...` for other types",
+                        ));
+                    }
                 }
                 Ok(Type::Ref(Box::new(r)))
             }
@@ -709,15 +834,29 @@ impl Parser {
                 let selector = self.expr()?;
                 self.expect_punct("{")?;
                 let arms = self.list("}", |p| {
-                    let pattern = if p.eat_word("_") { None } else { Some(p.expr()?) };
+                    let pattern = if p.eat_word("_") {
+                        None
+                    } else {
+                        Some(p.expr()?)
+                    };
                     p.expect_punct("=>")?;
-                    Ok(Arm { pattern, ty: p.ty()? })
+                    Ok(Arm {
+                        pattern,
+                        ty: p.ty()?,
+                    })
                 })?;
                 Ok(Type::Match { selector, arms })
             }
-            w if RESERVED.contains(&w) => Err(SchemaError::at(span, format!("expected a type, found `{w}`"))),
+            w if RESERVED.contains(&w) => Err(SchemaError::at(
+                span,
+                format!("expected a type, found `{w}`"),
+            )),
             _ => {
-                let args = if self.eat_punct("(") { self.list(")", |p| p.expr())? } else { Vec::new() };
+                let args = if self.eat_punct("(") {
+                    self.list(")", |p| p.expr())?
+                } else {
+                    Vec::new()
+                };
                 Ok(Type::Named { name: word, args })
             }
         }
@@ -731,7 +870,11 @@ impl Parser {
             let then = self.expr()?;
             self.expect_punct(":")?;
             let otherwise = self.expr()?;
-            return Ok(Expr::Cond(Box::new(cond), Box::new(then), Box::new(otherwise)));
+            return Ok(Expr::Cond(
+                Box::new(cond),
+                Box::new(then),
+                Box::new(otherwise),
+            ));
         }
         Ok(cond)
     }
@@ -749,7 +892,9 @@ impl Parser {
             let rhs = self.binary(level + 1)?;
             // Comparisons do not chain: `a < b < c` is an error, not
             // `(a < b) < c`.
-            if level == COMPARE && matches!(&lhs, Expr::Binary(prev, ..) if binop_level(*prev) == COMPARE) {
+            if level == COMPARE
+                && matches!(&lhs, Expr::Binary(prev, ..) if binop_level(*prev) == COMPARE)
+            {
                 return Err(SchemaError::at(
                     self.tokens[self.pos - 1].span,
                     "comparisons cannot be chained; combine them with `&&`",
@@ -807,7 +952,12 @@ impl Parser {
             if self.eat_punct(".") {
                 let member = match self.bump() {
                     Tok::Ident(s) => s,
-                    _ => return Err(SchemaError::at(self.tokens[self.pos - 1].span, "expected a field name after `.`")),
+                    _ => {
+                        return Err(SchemaError::at(
+                            self.tokens[self.pos - 1].span,
+                            "expected a field name after `.`",
+                        ));
+                    }
                 };
                 e = Expr::Member(Box::new(e), member);
             } else if self.eat_punct("[") {
@@ -839,7 +989,8 @@ impl Parser {
                 "big" => Ok(Expr::ByteOrder(ByteOrder::Big)),
                 "it" => Ok(Expr::Name(w)),
                 _ if self.at_punct("(") => {
-                    let builtin = Builtin::from_name(&w).ok_or_else(|| SchemaError::at(span, format!("unknown function `{w}`")))?;
+                    let builtin = Builtin::from_name(&w)
+                        .ok_or_else(|| SchemaError::at(span, format!("unknown function `{w}`")))?;
                     self.pos += 1;
                     let args = self.list(")", |p| p.expr())?;
                     Ok(Expr::Call(builtin, args))
@@ -945,23 +1096,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(schema.types.len(), 2);
-        let TypeBody::Struct(s) = &schema.get("Packet").unwrap().body else { panic!() };
+        let TypeBody::Struct(s) = &schema.get("Packet").unwrap().body else {
+            panic!()
+        };
         let fields: Vec<_> = s.fields().collect();
         assert_eq!(fields.len(), 4);
         assert!(fields[2].condition.is_some());
         assert_eq!(fields[3].checks.len(), 1);
         assert_eq!(
             fields[3].ty,
-            Type::Int(IntType { bits: 32, signed: false, byte_order: Some(ByteOrder::Little) })
+            Type::Int(IntType {
+                bits: 32,
+                signed: false,
+                byte_order: Some(ByteOrder::Little)
+            })
         );
     }
 
     #[test]
     fn precedence_follows_rust() {
         let schema = parse("struct S { a: u8, b: u8 if a & 1 == 0 }").unwrap();
-        let TypeBody::Struct(s) = &schema.types[0].body else { panic!() };
+        let TypeBody::Struct(s) = &schema.types[0].body else {
+            panic!()
+        };
         let cond = s.fields().nth(1).unwrap().condition.clone().unwrap();
-        let Expr::Binary(BinaryOp::Eq, lhs, _) = cond else { panic!("{cond:?}") };
+        let Expr::Binary(BinaryOp::Eq, lhs, _) = cond else {
+            panic!("{cond:?}")
+        };
         assert!(matches!(*lhs, Expr::Binary(BinaryOp::BitAnd, ..)));
     }
 
@@ -980,9 +1141,16 @@ mod tests {
 
     #[test]
     fn contextual_keywords_name_fields() {
-        let schema = parse("struct Box { size: u32, type: bytes size 4, body: bytes size size - 8 }").unwrap();
-        let TypeBody::Struct(s) = &schema.types[0].body else { panic!() };
-        assert_eq!(s.fields().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["size", "type", "body"]);
+        let schema =
+            parse("struct Box { size: u32, type: bytes size 4, body: bytes size size - 8 }")
+                .unwrap();
+        let TypeBody::Struct(s) = &schema.types[0].body else {
+            panic!()
+        };
+        assert_eq!(
+            s.fields().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["size", "type", "body"]
+        );
     }
 
     #[test]
@@ -992,6 +1160,12 @@ mod tests {
         assert_eq!(scalar_type("u8le"), None);
         assert_eq!(scalar_type("u0"), None);
         assert_eq!(scalar_type("u129"), None);
-        assert!(matches!(scalar_type("f32be"), Some(Type::Float { byte_order: Some(ByteOrder::Big), .. })));
+        assert!(matches!(
+            scalar_type("f32be"),
+            Some(Type::Float {
+                byte_order: Some(ByteOrder::Big),
+                ..
+            })
+        ));
     }
 }

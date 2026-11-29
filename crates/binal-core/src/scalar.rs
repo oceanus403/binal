@@ -41,21 +41,31 @@ pub(crate) fn int_from_raw(raw: u128, bits: u32, signed: bool) -> Value {
 
 /// The `bits`-wide pattern of an integer value, if it fits.
 pub(crate) fn int_to_raw(v: &Value, bits: u32, signed: bool) -> Option<u128> {
-    let fits_signed = |x: i128| bits >= 128 || (-(1i128 << (bits - 1))..(1i128 << (bits - 1))).contains(&x);
+    let fits_signed =
+        |x: i128| bits >= 128 || (-(1i128 << (bits - 1))..(1i128 << (bits - 1))).contains(&x);
     match v {
         Value::Int(x) if signed => fits_signed(*x).then(|| (*x as u128) & mask(bits)),
         Value::Int(x) => (*x >= 0 && (bits >= 127 || *x < (1i128 << bits))).then_some(*x as u128),
         Value::Enum(e) => int_to_raw(&Value::Int(e.value), bits, signed),
         Value::BigInt(b) if !signed && bits == 128 && b.sign() == Sign::Plus => {
             let (_, digits) = b.to_u64_digits();
-            (digits.len() <= 2).then(|| digits.iter().rev().fold(0u128, |acc, &d| (acc << 64) | d as u128))
+            (digits.len() <= 2).then(|| {
+                digits
+                    .iter()
+                    .rev()
+                    .fold(0u128, |acc, &d| (acc << 64) | d as u128)
+            })
         }
         _ => None,
     }
 }
 
 pub(crate) fn mask(bits: u32) -> u128 {
-    if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 }
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
 }
 
 pub(crate) fn int_to_bytes(raw: u128, nbytes: usize, order: ByteOrder) -> Vec<u8> {
@@ -82,7 +92,11 @@ pub(crate) fn float_from_bytes(bytes: &[u8], format: FloatFormat, order: ByteOrd
 
 /// The bytes of a float, or an error when a finite value is out of
 /// the format's range (it would silently become infinity otherwise).
-pub(crate) fn float_to_bytes(v: f64, format: FloatFormat, order: ByteOrder) -> Result<Vec<u8>, String> {
+pub(crate) fn float_to_bytes(
+    v: f64,
+    format: FloatFormat,
+    order: ByteOrder,
+) -> Result<Vec<u8>, String> {
     let (raw, back) = match format {
         FloatFormat::Binary16 => {
             let h = half::f16::from_f64(v);
@@ -99,14 +113,21 @@ pub(crate) fn float_to_bytes(v: f64, format: FloatFormat, order: ByteOrder) -> R
         FloatFormat::Binary64 => (v.to_bits() as u128, v),
     };
     if v.is_finite() && back.is_infinite() {
-        return Err(format!("{v} is out of range for {}-bit floats", format.bits()));
+        return Err(format!(
+            "{v} is out of range for {}-bit floats",
+            format.bits()
+        ));
     }
     Ok(int_to_bytes(raw, format.bits() as usize / 8, order))
 }
 
 /// Decode a varint from the start of `data`; returns the value and the
 /// bytes it used, or `None` if `data` ends first.
-pub(crate) fn varint_decode(data: &[u8], kind: VarIntKind, max_bytes: u32) -> Result<Option<(Value, usize)>, String> {
+pub(crate) fn varint_decode(
+    data: &[u8],
+    kind: VarIntKind,
+    max_bytes: u32,
+) -> Result<Option<(Value, usize)>, String> {
     if kind == VarIntKind::Sqlite {
         let mut raw: u64 = 0;
         for (i, &b) in data.iter().take(9).enumerate() {
@@ -162,11 +183,17 @@ pub(crate) fn varint_decode(data: &[u8], kind: VarIntKind, max_bytes: u32) -> Re
     let value = match kind {
         VarIntKind::Sleb128 if bytes[len - 1] & 0x40 != 0 => value - (BigInt::one() << total_bits),
         VarIntKind::Zigzag { bits } => {
-            let decoded: BigInt = if (&value & BigInt::one()).is_zero() { value >> 1u32 } else { -((value >> 1u32) + BigInt::one()) };
+            let decoded: BigInt = if (&value & BigInt::one()).is_zero() {
+                value >> 1u32
+            } else {
+                -((value >> 1u32) + BigInt::one())
+            };
             if let Some(bits) = bits {
                 let half = BigInt::one() << (bits - 1);
                 if decoded < -half.clone() || decoded >= half {
-                    return Err(format!("the zigzag value {decoded} does not fit {bits} bits"));
+                    return Err(format!(
+                        "the zigzag value {decoded} does not fit {bits} bits"
+                    ));
                 }
             }
             decoded
@@ -184,7 +211,8 @@ pub(crate) fn varint_encode(v: &Value, kind: VarIntKind) -> Result<Vec<u8>, Stri
         other => return Err(format!("a varint needs an integer, not {}", other.kind())),
     };
     if kind == VarIntKind::Sqlite {
-        let raw: i64 = i64::try_from(&value).map_err(|_| format!("{value} does not fit a 64-bit SQLite varint"))?;
+        let raw: i64 = i64::try_from(&value)
+            .map_err(|_| format!("{value} does not fit a 64-bit SQLite varint"))?;
         let raw = raw as u64;
         if raw >> 56 != 0 {
             let mut out = Vec::with_capacity(9);
@@ -211,10 +239,16 @@ pub(crate) fn varint_encode(v: &Value, kind: VarIntKind) -> Result<Vec<u8>, Stri
                     return Err(format!("{value} does not fit a {bits}-bit zigzag varint"));
                 }
             }
-            if value.is_negative() { ((-value) << 1) - 1 } else { value << 1 }
+            if value.is_negative() {
+                ((-value) << 1) - 1
+            } else {
+                value << 1
+            }
         }
         VarIntKind::Sleb128 => value,
-        _ if value.is_negative() => return Err(format!("{value} is negative; this varint is unsigned")),
+        _ if value.is_negative() => {
+            return Err(format!("{value} is negative; this varint is unsigned"));
+        }
         _ => value,
     };
     let mut groups = Vec::new();
@@ -248,11 +282,17 @@ pub(crate) fn decode_text(raw: &[u8], encoding: Encoding) -> Result<String, Stri
         if raw.len() % n == 0 {
             Ok(())
         } else {
-            Err(format!("{} bytes are not a whole number of {n}-byte {} code units", raw.len(), encoding.name()))
+            Err(format!(
+                "{} bytes are not a whole number of {n}-byte {} code units",
+                raw.len(),
+                encoding.name()
+            ))
         }
     };
     match encoding {
-        Encoding::Utf8 => String::from_utf8(raw.to_vec()).map_err(|e| format!("invalid UTF-8: {e}")),
+        Encoding::Utf8 => {
+            String::from_utf8(raw.to_vec()).map_err(|e| format!("invalid UTF-8: {e}"))
+        }
         Encoding::Ascii => match raw.iter().position(|b| !b.is_ascii()) {
             Some(i) => Err(format!("byte 0x{:02x} at {i} is not ASCII", raw[i])),
             None => Ok(raw.iter().map(|&b| b as char).collect()),
@@ -261,17 +301,28 @@ pub(crate) fn decode_text(raw: &[u8], encoding: Encoding) -> Result<String, Stri
         Encoding::Utf16le | Encoding::Utf16be => {
             units(2)?;
             let words = raw.chunks_exact(2).map(|c| {
-                if encoding == Encoding::Utf16le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }
+                if encoding == Encoding::Utf16le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
             });
-            char::decode_utf16(words).collect::<Result<String, _>>().map_err(|e| format!("invalid UTF-16: {e}"))
+            char::decode_utf16(words)
+                .collect::<Result<String, _>>()
+                .map_err(|e| format!("invalid UTF-16: {e}"))
         }
         Encoding::Utf32le | Encoding::Utf32be => {
             units(4)?;
             raw.chunks_exact(4)
                 .map(|c| {
                     let arr = [c[0], c[1], c[2], c[3]];
-                    let code = if encoding == Encoding::Utf32le { u32::from_le_bytes(arr) } else { u32::from_be_bytes(arr) };
-                    char::from_u32(code).ok_or_else(|| format!("invalid UTF-32 code point 0x{code:x}"))
+                    let code = if encoding == Encoding::Utf32le {
+                        u32::from_le_bytes(arr)
+                    } else {
+                        u32::from_be_bytes(arr)
+                    };
+                    char::from_u32(code)
+                        .ok_or_else(|| format!("invalid UTF-32 code point 0x{code:x}"))
                 })
                 .collect()
         }
@@ -293,8 +344,14 @@ pub(crate) fn encode_text(text: &str, encoding: Encoding) -> Result<Vec<u8>, Str
             .collect::<Result<_, _>>()?,
         Encoding::Utf16le => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
         Encoding::Utf16be => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
-        Encoding::Utf32le => text.chars().flat_map(|c| (c as u32).to_le_bytes()).collect(),
-        Encoding::Utf32be => text.chars().flat_map(|c| (c as u32).to_be_bytes()).collect(),
+        Encoding::Utf32le => text
+            .chars()
+            .flat_map(|c| (c as u32).to_le_bytes())
+            .collect(),
+        Encoding::Utf32be => text
+            .chars()
+            .flat_map(|c| (c as u32).to_be_bytes())
+            .collect(),
     })
 }
 
@@ -305,30 +362,67 @@ mod tests {
     fn round_trip(v: i128, kind: VarIntKind) {
         let bytes = varint_encode(&Value::Int(v), kind).unwrap();
         let (back, len) = varint_decode(&bytes, kind, 1024).unwrap().unwrap();
-        assert_eq!((back, len), (Value::Int(v), bytes.len()), "{v} {kind:?} {bytes:x?}");
+        assert_eq!(
+            (back, len),
+            (Value::Int(v), bytes.len()),
+            "{v} {kind:?} {bytes:x?}"
+        );
     }
 
     #[test]
     fn varints() {
-        assert_eq!(varint_encode(&Value::Int(300), VarIntKind::Uleb128).unwrap(), [0xac, 0x02]);
-        assert_eq!(varint_encode(&Value::Int(-123456), VarIntKind::Sleb128).unwrap(), [0xc0, 0xbb, 0x78]);
-        assert_eq!(varint_encode(&Value::Int(0x2000), VarIntKind::Vlq).unwrap(), [0xc0, 0x00]);
-        assert_eq!(varint_encode(&Value::Int(-1), VarIntKind::Zigzag { bits: None }).unwrap(), [0x01]);
-        for v in [0, 1, 127, 128, 240, 2287, 67823, 1 << 40, (1 << 56) - 1, 1 << 56, i64::MAX as i128, -1, i64::MIN as i128] {
+        assert_eq!(
+            varint_encode(&Value::Int(300), VarIntKind::Uleb128).unwrap(),
+            [0xac, 0x02]
+        );
+        assert_eq!(
+            varint_encode(&Value::Int(-123456), VarIntKind::Sleb128).unwrap(),
+            [0xc0, 0xbb, 0x78]
+        );
+        assert_eq!(
+            varint_encode(&Value::Int(0x2000), VarIntKind::Vlq).unwrap(),
+            [0xc0, 0x00]
+        );
+        assert_eq!(
+            varint_encode(&Value::Int(-1), VarIntKind::Zigzag { bits: None }).unwrap(),
+            [0x01]
+        );
+        for v in [
+            0,
+            1,
+            127,
+            128,
+            240,
+            2287,
+            67823,
+            1 << 40,
+            (1 << 56) - 1,
+            1 << 56,
+            i64::MAX as i128,
+            -1,
+            i64::MIN as i128,
+        ] {
             round_trip(v, VarIntKind::Sqlite);
         }
         for v in [0, 1, -1, 63, -64, 64, -65, i64::MIN as i128, i128::MAX] {
             round_trip(v, VarIntKind::Sleb128);
             round_trip(v, VarIntKind::Zigzag { bits: None });
         }
-        assert!(varint_decode(&[0x80, 0x80], VarIntKind::Uleb128, 1024).unwrap().is_none());
+        assert!(
+            varint_decode(&[0x80, 0x80], VarIntKind::Uleb128, 1024)
+                .unwrap()
+                .is_none()
+        );
         assert!(varint_decode(&[0xff; 6], VarIntKind::Zigzag { bits: Some(32) }, 1024).is_err());
     }
 
     #[test]
     fn sqlite_varint_reference_values() {
         // From the SQLite file format documentation.
-        assert_eq!(varint_encode(&Value::Int(240), VarIntKind::Sqlite).unwrap(), [0x81, 0x70]);
+        assert_eq!(
+            varint_encode(&Value::Int(240), VarIntKind::Sqlite).unwrap(),
+            [0x81, 0x70]
+        );
         let nine = varint_encode(&Value::Int(-1), VarIntKind::Sqlite).unwrap();
         assert_eq!(nine, [0xff; 9]);
     }

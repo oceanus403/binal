@@ -21,9 +21,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::compile::{Body, CArg, CCount, CExpr, CFrame, CPiece, FieldPlan, GatherNode, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
+use crate::compile::{
+    Body, CArg, CCount, CExpr, CFrame, CPiece, FieldPlan, GatherNode, MemberPlan, Node, Program,
+    RefNode, SpaceRef, StructPlan, TypeId,
+};
 use crate::error::{Error, ErrorKind, Limits, Phase};
-use crate::eval::{EvalError, EvalResult, Facts, Host, HostScope, eval, to_u64, truth, values_equal};
+use crate::eval::{
+    EvalError, EvalResult, Facts, Host, HostScope, eval, to_u64, truth, values_equal,
+};
 use crate::io::Reader;
 use crate::scalar;
 use crate::schema::{BitOrder, ByteOrder, Codec, VarIntKind};
@@ -100,7 +105,10 @@ pub(crate) struct Args {
 
 impl Args {
     pub fn values(values: Vec<Value>) -> Self {
-        Args { values, spaces: Vec::new() }
+        Args {
+            values,
+            spaces: Vec::new(),
+        }
     }
 }
 
@@ -180,7 +188,15 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
-    fn new(n: usize, args: Args, start: u64, space: usize, space_slots: &[usize], names: Option<Arc<[Arc<str>]>>, param_names: Arc<[Arc<str>]>) -> Self {
+    fn new(
+        n: usize,
+        args: Args,
+        start: u64,
+        space: usize,
+        space_slots: &[usize],
+        names: Option<Arc<[Arc<str>]>>,
+        param_names: Arc<[Arc<str>]>,
+    ) -> Self {
         Frame {
             names,
             param_names,
@@ -189,7 +205,10 @@ impl Frame {
             spans: vec![None; n],
             params: args.values,
             space_params: args.spaces,
-            space_cells: space_slots.iter().map(|&s| (s, Rc::new(Cell::new(None)))).collect(),
+            space_cells: space_slots
+                .iter()
+                .map(|&s| (s, Rc::new(Cell::new(None))))
+                .collect(),
             start,
             space,
             cursor: start,
@@ -199,8 +218,19 @@ impl Frame {
 
     fn space_cell(&self, r: SpaceRef) -> SpaceCell {
         match r {
-            SpaceRef::Field(slot) => self.space_cells.iter().find(|(s, _)| *s == slot).expect("space slots are planned").1.clone(),
-            SpaceRef::Param(i) => self.space_params.get(i).cloned().flatten().expect("space arguments are supplied"),
+            SpaceRef::Field(slot) => self
+                .space_cells
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .expect("space slots are planned")
+                .1
+                .clone(),
+            SpaceRef::Param(i) => self
+                .space_params
+                .get(i)
+                .cloned()
+                .flatten()
+                .expect("space arguments are supplied"),
         }
     }
 }
@@ -263,7 +293,9 @@ impl Facts for Scope<'_> {
     }
     fn bytesof(&self, slot: usize) -> EvalResult<Bytes> {
         let (s, e) = self.span(slot)?;
-        Ok(Bytes::copy_from_slice(&self.input[(s / 8) as usize..e.div_ceil(8) as usize]))
+        Ok(Bytes::copy_from_slice(
+            &self.input[(s / 8) as usize..e.div_ceil(8) as usize],
+        ))
     }
     fn input(&self) -> Option<&[u8]> {
         Some(self.input)
@@ -278,7 +310,9 @@ impl Scope<'_> {
         if slot >= self.frame.reached {
             return Err(EvalError::Unresolved);
         }
-        self.frame.spans[slot].ok_or(EvalError::Failed(ErrorKind::Invalid("the field is absent, so it has no size or position".into())))
+        self.frame.spans[slot].ok_or(EvalError::Failed(ErrorKind::Invalid(
+            "the field is absent, so it has no size or position".into(),
+        )))
     }
 }
 
@@ -396,12 +430,24 @@ impl<'p> Decoder<'p> {
         eval(e, &self.scope(frame, index)).map_err(from_eval)
     }
 
-    fn eval_u64(&self, e: &CExpr, frame: &Frame, index: Option<u64>, what: &str) -> Result<u64, Error> {
+    fn eval_u64(
+        &self,
+        e: &CExpr,
+        frame: &Frame,
+        index: Option<u64>,
+        what: &str,
+    ) -> Result<u64, Error> {
         let v = self.eval(e, frame, index)?;
         to_u64(&v, what).map_err(from_eval)
     }
 
-    fn decode_type(&mut self, id: TypeId, args: Args, r: &mut Reader, order: Order) -> Result<Value, Error> {
+    fn decode_type(
+        &mut self,
+        id: TypeId,
+        args: Args,
+        r: &mut Reader,
+        order: Order,
+    ) -> Result<Value, Error> {
         if self.depth >= self.limits.max_nesting_depth {
             return Err(err(ErrorKind::Limit {
                 limit: "max_nesting_depth",
@@ -414,22 +460,47 @@ impl<'p> Decoder<'p> {
         let prog = self.prog;
         // Nesting is bounded by `max_nesting_depth`, not by the native
         // stack: grow it when a deeply nested input needs more.
-        let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || match &prog.types[id].body {
-            Body::Struct(plan) => self.decode_struct(id, plan, args, r, order),
-            Body::Alias(node) => {
-                let frame = Frame::new(0, args, r.byte_pos(), self.space, &[], None, prog.types[id].param_names.clone());
-                self.decode_node(node, r, &frame, None, order)
+        let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
+            match &prog.types[id].body {
+                Body::Struct(plan) => self.decode_struct(id, plan, args, r, order),
+                Body::Alias(node) => {
+                    let frame = Frame::new(
+                        0,
+                        args,
+                        r.byte_pos(),
+                        self.space,
+                        &[],
+                        None,
+                        prog.types[id].param_names.clone(),
+                    );
+                    self.decode_node(node, r, &frame, None, order)
+                }
+                Body::Enum(_) => unreachable!("enums are decoded as Node::Enum"),
             }
-            Body::Enum(_) => unreachable!("enums are decoded as Node::Enum"),
         });
         self.depth -= 1;
         result
     }
 
-    fn decode_struct(&mut self, id: TypeId, plan: &StructPlan, args: Args, r: &mut Reader, inherited: Order) -> Result<Value, Error> {
+    fn decode_struct(
+        &mut self,
+        id: TypeId,
+        plan: &StructPlan,
+        args: Args,
+        r: &mut Reader,
+        inherited: Order,
+    ) -> Result<Value, Error> {
         let entry_bit_order = r.bit_order;
         let ty = &self.prog.types[id];
-        let mut frame = Frame::new(plan.fields.len(), args, r.byte_pos(), self.space, &plan.space_slots, Some(plan.names.clone()), ty.param_names.clone());
+        let mut frame = Frame::new(
+            plan.fields.len(),
+            args,
+            r.byte_pos(),
+            self.space,
+            &plan.space_slots,
+            Some(plan.names.clone()),
+            ty.param_names.clone(),
+        );
         let mut order = inherited;
         let mut pending = Vec::new();
         for member in &plan.members {
@@ -442,23 +513,31 @@ impl<'p> Decoder<'p> {
                 MemberPlan::Seek(e) => {
                     let at = self.eval_u64(e, &frame, None, "the seek position")?;
                     if at > self.input.len() as u64 {
-                        return Err(invalid(format!("seek position {at} is past the end of the {}-byte input", self.input.len())));
+                        return Err(invalid(format!(
+                            "seek position {at} is past the end of the {}-byte input",
+                            self.input.len()
+                        )));
                     }
                     r.align();
                     r.pos = at * 8;
                 }
                 MemberPlan::Let(slot, e) => {
-                    let v = self.eval(e, &frame, None).map_err(|e| e.within(&plan.fields[*slot].name))?;
+                    let v = self
+                        .eval(e, &frame, None)
+                        .map_err(|e| e.within(&plan.fields[*slot].name))?;
                     frame.values[*slot] = v;
                     frame.reached = slot + 1;
                 }
                 MemberPlan::Field(slot) => {
                     let field = &plan.fields[*slot];
-                    self.decode_field(field, *slot, &mut frame, r, order).map_err(|e| e.within(&field.name))?;
+                    self.decode_field(field, *slot, &mut frame, r, order)
+                        .map_err(|e| e.within(&field.name))?;
                     // Fail as soon as a constant or check is wrong, not at
                     // the end of the struct.
                     if (field.value.is_some() || !field.checks.is_empty())
-                        && !self.try_verify(field, *slot, &frame).map_err(|e| e.within(&field.name))?
+                        && !self
+                            .try_verify(field, *slot, &frame)
+                            .map_err(|e| e.within(&field.name))?
                     {
                         pending.push(*slot);
                     }
@@ -470,10 +549,16 @@ impl<'p> Decoder<'p> {
         frame.reached = plan.fields.len();
         for slot in pending {
             let field = &plan.fields[slot];
-            self.verify_field(field, slot, &frame).map_err(|e| e.within(&field.name))?;
+            self.verify_field(field, slot, &frame)
+                .map_err(|e| e.within(&field.name))?;
         }
         if self.depth == 1 && self.owner == Owner::Root && self.space == 0 {
-            self.root_spans = plan.fields.iter().zip(&frame.spans).filter_map(|(f, s)| s.map(|(a, b)| (f.name.clone(), a, b))).collect();
+            self.root_spans = plan
+                .fields
+                .iter()
+                .zip(&frame.spans)
+                .filter_map(|(f, s)| s.map(|(a, b)| (f.name.clone(), a, b)))
+                .collect();
         }
         let mut out = StructValue::with_capacity(plan.fields.len());
         out.set_type(self.prog.types[id].name.clone());
@@ -485,7 +570,14 @@ impl<'p> Decoder<'p> {
         Ok(Value::Struct(out))
     }
 
-    fn decode_field(&mut self, field: &FieldPlan, slot: usize, frame: &mut Frame, r: &mut Reader, order: Order) -> Result<(), Error> {
+    fn decode_field(
+        &mut self,
+        field: &FieldPlan,
+        slot: usize,
+        frame: &mut Frame,
+        r: &mut Reader,
+        order: Order,
+    ) -> Result<(), Error> {
         self.path.push(Seg::Field(slot as u32));
         let result = self.decode_field_at(field, slot, frame, r, order);
         self.path.pop();
@@ -493,7 +585,14 @@ impl<'p> Decoder<'p> {
         result
     }
 
-    fn decode_field_at(&mut self, field: &FieldPlan, slot: usize, frame: &mut Frame, r: &mut Reader, order: Order) -> Result<(), Error> {
+    fn decode_field_at(
+        &mut self,
+        field: &FieldPlan,
+        slot: usize,
+        frame: &mut Frame,
+        r: &mut Reader,
+        order: Order,
+    ) -> Result<(), Error> {
         if let Some(cond) = &field.condition {
             let present = truth(&self.eval(cond, frame, None)?).map_err(from_eval)?;
             if !present {
@@ -511,11 +610,17 @@ impl<'p> Decoder<'p> {
             Some(pos) => {
                 let at = self.eval_u64(pos, frame, None, "the position")?;
                 if at > self.input.len() as u64 {
-                    return Err(invalid(format!("position {at} is past the end of the {}-byte input", self.input.len())));
+                    return Err(invalid(format!(
+                        "position {at} is past the end of the {}-byte input",
+                        self.input.len()
+                    )));
                 }
                 let key = (field as *const FieldPlan as usize, at);
                 if self.in_flight.contains(&key) {
-                    return Err(invalid(format!("cyclic reference: this field is already being read at position {at}")).at(at));
+                    return Err(invalid(format!(
+                        "cyclic reference: this field is already being read at position {at}"
+                    ))
+                    .at(at));
                 }
                 self.in_flight.push(key);
                 Some(Reader::at(at, self.input.len() as u64, r.bit_order))
@@ -548,7 +653,10 @@ impl<'p> Decoder<'p> {
         }
         let (value, start, end) = result?;
         if cursor.is_some() {
-            self.positions.insert((self.owner, self.path.clone()), (start / 8, end.div_ceil(8) - start / 8));
+            self.positions.insert(
+                (self.owner, self.path.clone()),
+                (start / 8, end.div_ceil(8) - start / 8),
+            );
         }
         if let Some(sid) = self.last_space.take()
             && let Some((_, cell)) = frame.space_cells.iter().find(|(s, _)| *s == slot)
@@ -593,12 +701,23 @@ impl<'p> Decoder<'p> {
         Ok(())
     }
 
-    fn decode_node(&mut self, node: &Node, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
+    fn decode_node(
+        &mut self,
+        node: &Node,
+        r: &mut Reader,
+        frame: &Frame,
+        index: Option<u64>,
+        order: Order,
+    ) -> Result<Value, Error> {
         let at = r.byte_pos();
         Ok(match node {
             Node::Int(t) => {
                 if t.bits % 8 == 0 {
-                    let o = if t.bits == 8 { ByteOrder::Big } else { order.get(t.byte_order)? };
+                    let o = if t.bits == 8 {
+                        ByteOrder::Big
+                    } else {
+                        order.get(t.byte_order)?
+                    };
                     let range = r.take(t.bits as u64 / 8)?;
                     scalar::int_from_bytes(&self.input[range], o, t.signed)
                 } else {
@@ -609,7 +728,9 @@ impl<'p> Decoder<'p> {
             Node::Bits { width, signed } => {
                 let w = self.eval_u64(width, frame, index, "the bit width")?;
                 if !(1..=128).contains(&w) {
-                    return Err(invalid(format!("the bit width {w} is not between 1 and 128")));
+                    return Err(invalid(format!(
+                        "the bit width {w} is not between 1 and 128"
+                    )));
                 }
                 let raw = r.read_bits(&self.input, w as u32)?;
                 scalar::int_from_raw(raw, w as u32, *signed)
@@ -638,13 +759,19 @@ impl<'p> Decoder<'p> {
                 r.align();
                 let start = (r.pos / 8) as usize;
                 let window = &self.input[start..r.end as usize];
-                match scalar::varint_decode(window, *kind, self.limits.max_varint_bytes).map_err(|m| invalid(m).at(at))? {
+                match scalar::varint_decode(window, *kind, self.limits.max_varint_bytes)
+                    .map_err(|m| invalid(m).at(at))?
+                {
                     Some((v, len)) => {
                         r.take(len as u64)?;
                         v
                     }
                     None => {
-                        let needed = if *kind == VarIntKind::Sqlite { 9 } else { window.len() as u64 + 1 };
+                        let needed = if *kind == VarIntKind::Sqlite {
+                            9
+                        } else {
+                            window.len() as u64 + 1
+                        };
                         return Err(if r.framed {
                             invalid("a varint runs past the end of its region").at(at)
                         } else {
@@ -663,22 +790,35 @@ impl<'p> Decoder<'p> {
                 let args = self.eval_args(args, frame, index)?;
                 self.decode_type(*id, args, r, order)?
             }
-            Node::Space { codec, inner } => self.decode_space(*codec, inner, r, frame, index, order)?,
+            Node::Space { codec, inner } => {
+                self.decode_space(*codec, inner, r, frame, index, order)?
+            }
             Node::Ref(node) => self.decode_ref(node, r, frame, index, order)?,
-            Node::Gather(_) => unreachable!("a gathered space is a field's whole type, read by its field"),
+            Node::Gather(_) => {
+                unreachable!("a gathered space is a field's whole type, read by its field")
+            }
             Node::Either(arms) => self.decode_either(arms, r, frame, index, order)?,
             Node::Host { codec, storage } => {
                 let stored = self.decode_node(storage, r, frame, index, order)?;
                 let scope = self.scope(frame, index);
                 let Some((host, hs)) = scope.host() else {
-                    return Err(err(ErrorKind::Unsupported("the schema uses host conversions, and no host was given".into())));
+                    return Err(err(ErrorKind::Unsupported(
+                        "the schema uses host conversions, and no host was given".into(),
+                    )));
                 };
-                host.decode(*codec, stored, &hs).map_err(|m| invalid(m).at(at))?
+                host.decode(*codec, stored, &hs)
+                    .map_err(|m| invalid(m).at(at))?
             }
             Node::Enum { id } => {
-                let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
+                let Body::Enum(plan) = &self.prog.types[*id].body else {
+                    unreachable!()
+                };
                 let raw = if plan.packed {
-                    scalar::int_from_raw(r.read_bits(&self.input, plan.repr.bits)?, plan.repr.bits, plan.repr.signed)
+                    scalar::int_from_raw(
+                        r.read_bits(&self.input, plan.repr.bits)?,
+                        plan.repr.bits,
+                        plan.repr.signed,
+                    )
                 } else {
                     self.decode_node(&Node::Int(plan.repr), r, frame, index, order)?
                 };
@@ -689,30 +829,49 @@ impl<'p> Decoder<'p> {
                         Value::Enum(e)
                     }
                     None => {
-                        return Err(invalid(format!("{raw} is not a value of enum `{}`", self.prog.types[*id].name)).at(at));
+                        return Err(invalid(format!(
+                            "{raw} is not a value of enum `{}`",
+                            self.prog.types[*id].name
+                        ))
+                        .at(at));
                     }
                 }
             }
             Node::Match { selector, arms } => {
                 let key = self.eval(selector, frame, index)?;
-                let arm = arms.iter().find(|(p, _)| p.as_ref().is_none_or(|p| values_equal(p, &key)));
+                let arm = arms
+                    .iter()
+                    .find(|(p, _)| p.as_ref().is_none_or(|p| values_equal(p, &key)));
                 match arm {
                     Some((_, node)) => self.decode_node(node, r, frame, index, order)?,
                     None => return Err(invalid(format!("no match arm for {key}")).at(at)),
                 }
             }
-            Node::Framed { inner, frame: f } => self.decode_framed(inner, f, r, frame, index, order)?,
+            Node::Framed { inner, frame: f } => {
+                self.decode_framed(inner, f, r, frame, index, order)?
+            }
         })
     }
 
     /// Open an address space over the rest of the region and read
     /// `inner` in it.
-    fn decode_space(&mut self, codec: Option<Codec>, inner: &Node, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
+    fn decode_space(
+        &mut self,
+        codec: Option<Codec>,
+        inner: &Node,
+        r: &mut Reader,
+        frame: &Frame,
+        index: Option<u64>,
+        order: Order,
+    ) -> Result<Value, Error> {
         let at = r.byte_pos();
         let raw = self.rest(r)?;
         let data = match codec {
             None => raw,
-            Some(codec) => Bytes::from(crate::codec::decode(codec, &raw, self.limits.max_input_size).map_err(|m| invalid(m).at(at))?),
+            Some(codec) => Bytes::from(
+                crate::codec::decode(codec, &raw, self.limits.max_input_size)
+                    .map_err(|m| invalid(m).at(at))?,
+            ),
         };
         let id = self.spaces.len();
         self.spaces.push(data.clone());
@@ -737,12 +896,22 @@ impl<'p> Decoder<'p> {
     /// Assemble a gathered space from its pieces and read its value.
     /// Chained pieces are read one object at a time, so a chain of any
     /// length does not recurse.
-    fn decode_gather(&mut self, g: &GatherNode, frame: &Frame, r: &Reader, order: Order) -> Result<(Value, u64), Error> {
+    fn decode_gather(
+        &mut self,
+        g: &GatherNode,
+        frame: &Frame,
+        r: &Reader,
+        order: Order,
+    ) -> Result<(Value, u64), Error> {
         let mut data = Vec::new();
         let limit = self.limits.max_input_size;
         let mut push = |bytes: &[u8]| -> Result<(), Error> {
             if (data.len() + bytes.len()) as u64 > limit {
-                return Err(err(ErrorKind::Limit { limit: "max_input_size", max: limit, actual: (data.len() + bytes.len()) as u64 }));
+                return Err(err(ErrorKind::Limit {
+                    limit: "max_input_size",
+                    max: limit,
+                    actual: (data.len() + bytes.len()) as u64,
+                }));
             }
             data.extend_from_slice(bytes);
             Ok(())
@@ -752,9 +921,16 @@ impl<'p> Decoder<'p> {
                 CPiece::Field(slot) => match &frame.values[*slot] {
                     Value::Bytes(b) => push(b)?,
                     Value::None => {}
-                    other => return Err(invalid(format!("a piece is bytes, not {}", other.kind()))),
+                    other => {
+                        return Err(invalid(format!("a piece is bytes, not {}", other.kind())));
+                    }
                 },
-                CPiece::Follow { slot, content, next, .. } => {
+                CPiece::Follow {
+                    slot,
+                    content,
+                    next,
+                    ..
+                } => {
                     let mut link = frame.values[*slot].clone();
                     let mut seen = std::collections::HashSet::new();
                     while let Value::Ref(ObjectId(id)) = link {
@@ -765,7 +941,11 @@ impl<'p> Decoder<'p> {
                         let object = &self.object(id).expect("resolved").value;
                         match object.get(content) {
                             Some(Value::Bytes(b)) => push(b)?,
-                            _ => return Err(invalid(format!("a chained piece has no `{content}` bytes"))),
+                            _ => {
+                                return Err(invalid(format!(
+                                    "a chained piece has no `{content}` bytes"
+                                )));
+                            }
                         }
                         link = object.get(next).cloned().unwrap_or(Value::None);
                     }
@@ -776,7 +956,10 @@ impl<'p> Decoder<'p> {
         let at = r.byte_pos();
         let data = match g.codec {
             None => Bytes::from(data),
-            Some(codec) => Bytes::from(crate::codec::decode(codec, &data, self.limits.max_input_size).map_err(|m| invalid(m).at(at))?),
+            Some(codec) => Bytes::from(
+                crate::codec::decode(codec, &data, self.limits.max_input_size)
+                    .map_err(|m| invalid(m).at(at))?,
+            ),
         };
         let args = self.eval_args(&g.args, frame, None)?;
         let id = self.spaces.len();
@@ -798,7 +981,14 @@ impl<'p> Decoder<'p> {
 
     /// The first alternative that decodes. A failed attempt leaves no
     /// trace: the cursor, objects, and spaces are restored.
-    fn decode_either(&mut self, arms: &[Node], r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
+    fn decode_either(
+        &mut self,
+        arms: &[Node],
+        r: &mut Reader,
+        frame: &Frame,
+        index: Option<u64>,
+        order: Order,
+    ) -> Result<Value, Error> {
         let mut last = None;
         for arm in arms {
             let saved = (*r, self.objects.len(), self.spaces.len());
@@ -816,11 +1006,22 @@ impl<'p> Decoder<'p> {
             }
         }
         let e = last.expect("an either has alternatives");
-        Err(invalid(format!("no alternative decodes; the last failed with: {}", e.reason())).at(r.byte_pos()))
+        Err(invalid(format!(
+            "no alternative decodes; the last failed with: {}",
+            e.reason()
+        ))
+        .at(r.byte_pos()))
     }
 
     /// Read a reference: its object is recorded, to be read later.
-    fn decode_ref(&mut self, node: &RefNode, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
+    fn decode_ref(
+        &mut self,
+        node: &RefNode,
+        r: &mut Reader,
+        frame: &Frame,
+        index: Option<u64>,
+        order: Order,
+    ) -> Result<Value, Error> {
         let at = r.byte_pos();
         let stored = self.decode_node(&Node::Int(node.storage), r, frame, index, order)?;
         let stored = stored.as_int().expect("reference storage fits i128");
@@ -828,15 +1029,22 @@ impl<'p> Decoder<'p> {
             return Ok(Value::None);
         }
         let base = match &node.base {
-            Some(b) => self.eval(b, frame, index)?.as_int().ok_or_else(|| invalid("the base is not an integer"))?,
+            Some(b) => self
+                .eval(b, frame, index)?
+                .as_int()
+                .ok_or_else(|| invalid("the base is not an integer"))?,
             None => 0,
         };
         let unit = match &node.unit {
             Some(u) => self.eval_u64(u, frame, index, "the unit")? as i128,
             None => 1,
         };
-        let address = stored.checked_mul(unit).and_then(|x| x.checked_add(base)).ok_or_else(|| invalid("the address overflows").at(at))?;
-        let address = u64::try_from(address).map_err(|_| invalid(format!("the address {address} is negative")).at(at))?;
+        let address = stored
+            .checked_mul(unit)
+            .and_then(|x| x.checked_add(base))
+            .ok_or_else(|| invalid("the address overflows").at(at))?;
+        let address = u64::try_from(address)
+            .map_err(|_| invalid(format!("the address {address} is negative")).at(at))?;
         let space = match node.space {
             None => Where::Space(self.space),
             Some(s) => Where::Cell(frame.space_cell(s)),
@@ -878,26 +1086,49 @@ impl<'p> Decoder<'p> {
         let Some(Slot::Pending(_)) = self.objects.get(id) else {
             return Ok(id);
         };
-        let Slot::Pending(p) = std::mem::replace(&mut self.objects[id], Slot::Alias(id)) else { unreachable!() };
+        let Slot::Pending(p) = std::mem::replace(&mut self.objects[id], Slot::Alias(id)) else {
+            unreachable!()
+        };
         let space = match &p.space {
             Where::Space(s) => *s,
-            Where::Cell(cell) => cell.get().ok_or_else(|| invalid("a reference points into an address space that is absent"))?,
+            Where::Cell(cell) => cell.get().ok_or_else(|| {
+                invalid("a reference points into an address space that is absent")
+            })?,
         };
         let key = (space, p.target, p.address);
         if let Some(entries) = self.memo.get(&key)
-            && let Some((_, canonical)) = entries.iter().find(|(a, _)| a.len() == p.args.values.len() && a.iter().zip(&p.args.values).all(|(x, y)| values_equal(x, y)))
+            && let Some((_, canonical)) = entries.iter().find(|(a, _)| {
+                a.len() == p.args.values.len()
+                    && a.iter()
+                        .zip(&p.args.values)
+                        .all(|(x, y)| values_equal(x, y))
+            })
         {
             self.objects[id] = Slot::Alias(*canonical);
             return Ok(*canonical);
         }
-        self.memo.entry(key).or_default().push((p.args.values.clone(), id));
+        self.memo
+            .entry(key)
+            .or_default()
+            .push((p.args.values.clone(), id));
         let len = self.spaces[space].len() as u64;
         let type_name = self.prog.types[p.target].name.clone();
         if p.address > len {
-            return Err(invalid(format!("a reference to `{type_name}` points to {}, past the end of its {len}-byte space", p.address)).at(p.address));
+            return Err(invalid(format!(
+                "a reference to `{type_name}` points to {}, past the end of its {len}-byte space",
+                p.address
+            ))
+            .at(p.address));
         }
-        let outer = (std::mem::replace(&mut self.input, self.spaces[space].clone()), self.space, self.depth);
-        let outer_path = (std::mem::replace(&mut self.owner, Owner::Object(id)), std::mem::take(&mut self.path));
+        let outer = (
+            std::mem::replace(&mut self.input, self.spaces[space].clone()),
+            self.space,
+            self.depth,
+        );
+        let outer_path = (
+            std::mem::replace(&mut self.owner, Owner::Object(id)),
+            std::mem::take(&mut self.path),
+        );
         self.space = space;
         self.depth = 0;
         let mut reader = Reader::at(p.address, len, p.bit_order);
@@ -931,10 +1162,13 @@ impl<'p> Decoder<'p> {
 
     /// Every object read so far, by canonical id.
     pub fn objects(&self) -> impl Iterator<Item = (usize, &Object)> {
-        self.objects.iter().enumerate().filter_map(|(i, s)| match s {
-            Slot::Done(o) => Some((i, o)),
-            _ => None,
-        })
+        self.objects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                Slot::Done(o) => Some((i, o)),
+                _ => None,
+            })
     }
 
     pub fn set_object_value(&mut self, id: usize, value: Value) {
@@ -957,7 +1191,12 @@ impl<'p> Decoder<'p> {
         self.expand_inner(value, &mut Vec::new(), &mut budget)
     }
 
-    fn expand_inner(&mut self, value: Value, stack: &mut Vec<usize>, budget: &mut u64) -> Result<Value, Error> {
+    fn expand_inner(
+        &mut self,
+        value: Value,
+        stack: &mut Vec<usize>,
+        budget: &mut u64,
+    ) -> Result<Value, Error> {
         Ok(match value {
             Value::Ref(ObjectId(id)) => {
                 let id = self.resolve(id)?;
@@ -984,7 +1223,12 @@ impl<'p> Decoder<'p> {
                 stack.pop();
                 expanded?
             }
-            Value::Array(items) => Value::Array(items.into_iter().map(|v| self.expand_inner(v, stack, budget)).collect::<Result<_, _>>()?),
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|v| self.expand_inner(v, stack, budget))
+                    .collect::<Result<_, _>>()?,
+            ),
             Value::Struct(s) => {
                 let mut out = StructValue::with_capacity(s.len());
                 let (fields, ty) = s.into_parts();
@@ -1015,7 +1259,15 @@ impl<'p> Decoder<'p> {
         Ok(self.input.slice(range))
     }
 
-    fn decode_framed(&mut self, inner: &Node, f: &CFrame, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
+    fn decode_framed(
+        &mut self,
+        inner: &Node,
+        f: &CFrame,
+        r: &mut Reader,
+        frame: &Frame,
+        index: Option<u64>,
+        order: Order,
+    ) -> Result<Value, Error> {
         let (size, skip) = match f {
             CFrame::Size(e) => (self.eval_u64(e, frame, index, "the size")?, 0),
             CFrame::Padded { size, .. } => (self.eval_u64(size, frame, index, "the size")?, 0),
@@ -1040,8 +1292,11 @@ impl<'p> Decoder<'p> {
                             })
                             .at(r.end)
                         } else {
-                            invalid(format!("no terminator {} before the region ends", Value::bytes(terminator.clone())))
-                                .at(start as u64)
+                            invalid(format!(
+                                "no terminator {} before the region ends",
+                                Value::bytes(terminator.clone())
+                            ))
+                            .at(start as u64)
                         });
                     }
                 }
@@ -1069,7 +1324,11 @@ impl<'p> Decoder<'p> {
         let available = r.end - region_start.min(r.end);
         if size > available {
             return Err(if !r.framed {
-                err(ErrorKind::UnexpectedEnd { needed: size, available }).at(region_start)
+                err(ErrorKind::UnexpectedEnd {
+                    needed: size,
+                    available,
+                })
+                .at(region_start)
             } else {
                 invalid(format!("a {size}-byte region does not fit the {available} bytes left in the enclosing region")).at(region_start)
             });
@@ -1081,7 +1340,9 @@ impl<'p> Decoder<'p> {
                 let keep = raw.iter().rposition(|b| b != pad).map_or(0, |i| i + 1);
                 let raw = raw.slice(..keep);
                 match inner {
-                    Node::Str(enc) => Value::Str(scalar::decode_text(&raw, *enc).map_err(|m| invalid(m).at(region_start))?),
+                    Node::Str(enc) => Value::Str(
+                        scalar::decode_text(&raw, *enc).map_err(|m| invalid(m).at(region_start))?,
+                    ),
                     _ => Value::Bytes(raw),
                 }
             }
@@ -1103,7 +1364,14 @@ impl<'p> Decoder<'p> {
         Ok(value)
     }
 
-    fn decode_array(&mut self, element: &Node, count: &CCount, r: &mut Reader, frame: &Frame, order: Order) -> Result<Value, Error> {
+    fn decode_array(
+        &mut self,
+        element: &Node,
+        count: &CCount,
+        r: &mut Reader,
+        frame: &Frame,
+        order: Order,
+    ) -> Result<Value, Error> {
         let limit = self.limits.max_collection_size;
         let check_count = |n: u64| -> Result<(), Error> {
             if n > limit {
@@ -1131,7 +1399,9 @@ impl<'p> Decoder<'p> {
             items.reserve(n.min(r.remaining() + 1) as usize);
             for i in 0..n {
                 self.path.push(Seg::Index(i));
-                let v = self.decode_node(element, r, frame, Some(i), order).map_err(|e| e.within(&format!("[{i}]")));
+                let v = self
+                    .decode_node(element, r, frame, Some(i), order)
+                    .map_err(|e| e.within(&format!("[{i}]")));
                 self.path.pop();
                 let v = v?;
                 items.push(v);
@@ -1155,11 +1425,16 @@ impl<'p> Decoder<'p> {
             check_count(i + 1)?;
             let before = r.pos;
             self.path.push(Seg::Index(i));
-                let v = self.decode_node(element, r, frame, Some(i), order).map_err(|e| e.within(&format!("[{i}]")));
-                self.path.pop();
-                let v = v?;
+            let v = self
+                .decode_node(element, r, frame, Some(i), order)
+                .map_err(|e| e.within(&format!("[{i}]")));
+            self.path.pop();
+            let v = v?;
             if r.pos == before && !matches!(count, CCount::Until(_)) {
-                return Err(invalid("an array element read no data, so the array would never end").within(&format!("[{i}]")));
+                return Err(
+                    invalid("an array element read no data, so the array would never end")
+                        .within(&format!("[{i}]")),
+                );
             }
             match count {
                 CCount::Until(cond) => {
@@ -1173,7 +1448,10 @@ impl<'p> Decoder<'p> {
                         break;
                     }
                     if r.pos == before {
-                        return Err(invalid("an array element read no data, so the array would never end").within(&format!("[{i}]")));
+                        return Err(invalid(
+                            "an array element read no data, so the array would never end",
+                        )
+                        .within(&format!("[{i}]")));
                     }
                 }
                 CCount::Terminated(sentinel) => {
@@ -1195,7 +1473,9 @@ pub(crate) fn byte_order_value(v: &Value) -> Result<ByteOrder, Error> {
     match v.as_str() {
         Some("little") => Ok(ByteOrder::Little),
         Some("big") => Ok(ByteOrder::Big),
-        _ => Err(invalid(format!("a byte order is `little` or `big`, not {v}"))),
+        _ => Err(invalid(format!(
+            "a byte order is `little` or `big`, not {v}"
+        ))),
     }
 }
 

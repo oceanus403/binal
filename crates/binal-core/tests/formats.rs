@@ -22,12 +22,16 @@ fn schema(name: &str) -> Program {
 fn fixture(name: &str) -> (Vec<u8>, Json) {
     let dir = root().join("fixtures");
     let data = std::fs::read(dir.join(name)).unwrap();
-    let expected = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap()).unwrap();
+    let expected =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap())
+            .unwrap();
     (data, expected)
 }
 
 fn int(v: &Value, path: &str) -> i128 {
-    at(v, path).as_int().unwrap_or_else(|| panic!("{path} is {}", at(v, path)))
+    at(v, path)
+        .as_int()
+        .unwrap_or_else(|| panic!("{path} is {}", at(v, path)))
 }
 
 /// The value at a dotted path, with `[i]` indexing.
@@ -39,10 +43,14 @@ fn at<'a>(v: &'a Value, path: &str) -> &'a Value {
             None => (part, None),
         };
         if !name.is_empty() {
-            cur = cur.get(name).unwrap_or_else(|| panic!("no `{name}` in {path}"));
+            cur = cur
+                .get(name)
+                .unwrap_or_else(|| panic!("no `{name}` in {path}"));
         }
         if let Some(i) = index {
-            cur = &cur.as_array().unwrap_or_else(|| panic!("{path}: not an array"))[i];
+            cur = &cur
+                .as_array()
+                .unwrap_or_else(|| panic!("{path}: not an array"))[i];
         }
     }
     cur
@@ -62,31 +70,68 @@ fn str_of(v: &Value) -> String {
 
 fn round_trips(program: &Program, ty: &str, data: &[u8], value: &Value) {
     let entry = program.entry(ty).unwrap();
-    let encoded = entry.encode(value).unwrap_or_else(|e| panic!("encode {ty}: {e}"));
+    let encoded = entry
+        .encode(value)
+        .unwrap_or_else(|e| panic!("encode {ty}: {e}"));
     if encoded != data {
-        let first = encoded.iter().zip(data).position(|(a, b)| a != b).unwrap_or(encoded.len().min(data.len()));
-        panic!("{ty}: re-encoding differs at byte {first} (lengths {} vs {})", encoded.len(), data.len());
+        let first = encoded
+            .iter()
+            .zip(data)
+            .position(|(a, b)| a != b)
+            .unwrap_or(encoded.len().min(data.len()));
+        panic!(
+            "{ty}: re-encoding differs at byte {first} (lengths {} vs {})",
+            encoded.len(),
+            data.len()
+        );
     }
 }
 
 fn check_elf(file: &str) {
     let p = schema("elf");
     let (data, exp) = fixture(file);
-    let elf = p.entry("Elf").unwrap().decode(data.clone()).unwrap_or_else(|e| panic!("{e}"));
-    let class = if exp["class"] == "ELF64" { "elf64" } else { "elf32" };
+    let elf = p
+        .entry("Elf")
+        .unwrap()
+        .decode(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let class = if exp["class"] == "ELF64" {
+        "elf64"
+    } else {
+        "elf32"
+    };
     assert_eq!(at(&elf, "class").to_string(), class);
-    let data_order = if exp["data"] == "little endian" { "little" } else { "big" };
+    let data_order = if exp["data"] == "little endian" {
+        "little"
+    } else {
+        "big"
+    };
     assert_eq!(at(&elf, "data").to_string(), data_order);
     assert_eq!(int(&elf, "entry"), exp["entry"].as_i64().unwrap() as i128);
-    assert_eq!(int(&elf, "shstrndx"), exp["shstrndx"].as_i64().unwrap() as i128);
+    assert_eq!(
+        int(&elf, "shstrndx"),
+        exp["shstrndx"].as_i64().unwrap() as i128
+    );
     let sections = array(&elf, "sections");
     let names = array(&elf, "names");
     let expected = exp["sections"].as_array().unwrap();
     assert_eq!(sections.len(), expected.len());
     for (i, e) in expected.iter().enumerate() {
-        assert_eq!(str_of(at(&names[i], "value")), e["name"].as_str().unwrap(), "section {i} name");
-        assert_eq!(int(&sections[i], "offset"), e["offset"].as_i64().unwrap() as i128, "section {i} offset");
-        assert_eq!(int(&sections[i], "size"), e["size"].as_i64().unwrap() as i128, "section {i} size");
+        assert_eq!(
+            str_of(at(&names[i], "value")),
+            e["name"].as_str().unwrap(),
+            "section {i} name"
+        );
+        assert_eq!(
+            int(&sections[i], "offset"),
+            e["offset"].as_i64().unwrap() as i128,
+            "section {i} offset"
+        );
+        assert_eq!(
+            int(&sections[i], "size"),
+            e["size"].as_i64().unwrap() as i128,
+            "section {i} size"
+        );
     }
     let segments = array(&elf, "segments");
     let expected = exp["segments"].as_array().unwrap();
@@ -120,8 +165,15 @@ fn elf32_big_endian() {
 fn zip() {
     let p = schema("zip");
     let (data, exp) = fixture("archive.zip");
-    let zip = p.entry("Zip").unwrap().decode(data.clone()).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(str_of(at(&zip, "end.comment")), exp["comment"].as_str().unwrap());
+    let zip = p
+        .entry("Zip")
+        .unwrap()
+        .decode(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        str_of(at(&zip, "end.comment")),
+        exp["comment"].as_str().unwrap()
+    );
     let directory = array(&zip, "directory");
     let expected = exp["files"].as_array().unwrap();
     assert_eq!(directory.len(), expected.len());
@@ -129,7 +181,10 @@ fn zip() {
         assert_eq!(str_of(at(entry, "name")), e["name"].as_str().unwrap());
         assert_eq!(int(entry, "method"), e["method"].as_i64().unwrap() as i128);
         assert_eq!(int(entry, "crc"), e["crc"].as_i64().unwrap() as i128);
-        assert_eq!(int(entry, "compressed_size"), e["compressed_size"].as_i64().unwrap() as i128);
+        assert_eq!(
+            int(entry, "compressed_size"),
+            e["compressed_size"].as_i64().unwrap() as i128
+        );
         assert_eq!(int(entry, "size"), e["size"].as_i64().unwrap() as i128);
         assert_eq!(str_of(at(entry, "file.name")), e["name"].as_str().unwrap());
     }
@@ -140,7 +195,10 @@ fn zip() {
     doc.resolve_all().unwrap();
     let mut offsets: Vec<u64> = doc.objects().map(|(_, o)| o.address).collect();
     offsets.sort();
-    let mut expected_offsets: Vec<u64> = expected.iter().map(|e| e["offset"].as_u64().unwrap()).collect();
+    let mut expected_offsets: Vec<u64> = expected
+        .iter()
+        .map(|e| e["offset"].as_u64().unwrap())
+        .collect();
     expected_offsets.sort();
     assert_eq!(offsets, expected_offsets);
     // The archive is fully described: the document re-encodes exactly.
@@ -163,18 +221,33 @@ fn zip() {
 fn pcapng() {
     let p = schema("pcapng");
     let (data, exp) = fixture("capture.pcapng");
-    let file = p.entry("Pcapng").unwrap().decode(data.clone()).unwrap_or_else(|e| panic!("{e}"));
+    let file = p
+        .entry("Pcapng")
+        .unwrap()
+        .decode(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"));
     let blocks = array(&file, "section.blocks");
     let interface = blocks.iter().find(|b| int(b, "type") == 1).unwrap();
-    assert_eq!(int(interface, "body.link_type"), exp["linktype"].as_i64().unwrap() as i128);
-    assert_eq!(int(interface, "body.snap_length"), exp["snaplen"].as_i64().unwrap() as i128);
+    assert_eq!(
+        int(interface, "body.link_type"),
+        exp["linktype"].as_i64().unwrap() as i128
+    );
+    assert_eq!(
+        int(interface, "body.snap_length"),
+        exp["snaplen"].as_i64().unwrap() as i128
+    );
     let packets: Vec<&Value> = blocks.iter().filter(|b| int(b, "type") == 6).collect();
     let expected = exp["packets"].as_array().unwrap();
     assert_eq!(packets.len(), expected.len());
     for (packet, e) in packets.iter().zip(expected) {
         let micros = (int(packet, "body.timestamp_high") << 32) | int(packet, "body.timestamp_low");
         assert_eq!(micros as f64 / 1e6, e["ts"].as_f64().unwrap());
-        let hex: String = at(packet, "body.data").as_bytes().unwrap().iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = at(packet, "body.data")
+            .as_bytes()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert_eq!(hex, e["data"].as_str().unwrap());
     }
     round_trips(&p, "Pcapng", &data, &file);
@@ -184,23 +257,40 @@ fn pcapng() {
 fn tiff() {
     let p = schema("tiff");
     let (data, exp) = fixture("image.tiff");
-    let tiff = p.entry("Tiff").unwrap().decode_prefix(data.clone()).unwrap_or_else(|e| panic!("{e}")).0;
+    let tiff = p
+        .entry("Tiff")
+        .unwrap()
+        .decode_prefix(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .0;
     let entries = array(&tiff, "ifd.entries");
     let counts = exp["tag_counts"].as_object().unwrap();
     assert_eq!(entries.len(), counts.len());
     for entry in entries {
         let tag = int(entry, "tag").to_string();
-        let expected = counts.get(&tag).unwrap_or_else(|| panic!("unexpected tag {tag}"));
+        let expected = counts
+            .get(&tag)
+            .unwrap_or_else(|| panic!("unexpected tag {tag}"));
         // An ASCII value is one string to Pillow and `count` bytes to TIFF.
         if int(entry, "type") != 2 {
-            assert_eq!(int(entry, "count"), expected.as_i64().unwrap() as i128, "tag {tag}");
+            assert_eq!(
+                int(entry, "count"),
+                expected.as_i64().unwrap() as i128,
+                "tag {tag}"
+            );
         }
     }
     let width = entries.iter().find(|e| int(e, "tag") == 256).unwrap();
     let inline = at(width, "inline").as_bytes().unwrap();
-    assert_eq!(u16::from_le_bytes([inline[0], inline[1]]) as i64, exp["width"].as_i64().unwrap());
+    assert_eq!(
+        u16::from_le_bytes([inline[0], inline[1]]) as i64,
+        exp["width"].as_i64().unwrap()
+    );
     let description = entries.iter().find(|e| int(e, "tag") == 270).unwrap();
-    assert_eq!(str_of(at(description, "data")), format!("{}\0", exp["description"].as_str().unwrap()));
+    assert_eq!(
+        str_of(at(description, "data")),
+        format!("{}\0", exp["description"].as_str().unwrap())
+    );
     assert!(at(&tiff, "ifd.next").is_none());
     // Pixel strips are not modelled: encoding the document over the
     // file keeps them, and every object goes back where it was.
@@ -220,35 +310,64 @@ fn child<'a>(boxes: &'a [Value], kind: &[u8]) -> &'a Value {
 fn mp4() {
     let p = schema("mp4");
     let (data, exp) = fixture("clip.mp4");
-    let mp4 = p.entry("Mp4").unwrap().decode(data.clone()).unwrap_or_else(|e| panic!("{e}"));
+    let mp4 = p
+        .entry("Mp4")
+        .unwrap()
+        .decode(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"));
     let top = array(&mp4, "boxes");
     let moov = array(child(top, b"moov"), "body.boxes");
     let mvhd = at(child(moov, b"mvhd"), "body");
     let duration = int(mvhd, "duration") as f64 / int(mvhd, "timescale") as f64;
-    assert!((duration - exp["duration"].as_f64().unwrap()).abs() < 0.05, "{duration}");
-    let traks: Vec<&Value> = moov.iter().filter(|b| at(b, "type").as_bytes() == Some(b"trak")).collect();
+    assert!(
+        (duration - exp["duration"].as_f64().unwrap()).abs() < 0.05,
+        "{duration}"
+    );
+    let traks: Vec<&Value> = moov
+        .iter()
+        .filter(|b| at(b, "type").as_bytes() == Some(b"trak"))
+        .collect();
     let streams = exp["streams"].as_array().unwrap();
     assert_eq!(traks.len(), streams.len());
     for (trak, stream) in traks.iter().zip(streams) {
         let mdia = array(child(array(trak, "body.boxes"), b"mdia"), "body.boxes");
         let mdhd = at(child(mdia, b"mdhd"), "body");
-        assert_eq!(format!("1/{}", int(mdhd, "timescale")), stream["time_base"].as_str().unwrap());
+        assert_eq!(
+            format!("1/{}", int(mdhd, "timescale")),
+            stream["time_base"].as_str().unwrap()
+        );
         // ffprobe reports the media duration less the edit list's
         // initial skip (AAC encoder priming).
         let skip = array(trak, "body.boxes")
             .iter()
             .find(|b| at(b, "type").as_bytes() == Some(b"edts"))
-            .map_or(0, |edts| int(at(child(array(edts, "body.boxes"), b"elst"), "body"), "entries[0].media_time"));
-        assert_eq!(int(mdhd, "duration") - skip, stream["duration_ts"].as_i64().unwrap() as i128);
-        let handler = at(child(mdia, b"hdlr"), "body.handler_type").as_bytes().unwrap();
+            .map_or(0, |edts| {
+                int(
+                    at(child(array(edts, "body.boxes"), b"elst"), "body"),
+                    "entries[0].media_time",
+                )
+            });
+        assert_eq!(
+            int(mdhd, "duration") - skip,
+            stream["duration_ts"].as_i64().unwrap() as i128
+        );
+        let handler = at(child(mdia, b"hdlr"), "body.handler_type")
+            .as_bytes()
+            .unwrap();
         let kind = match handler {
             b"vide" => "video",
             b"soun" => "audio",
             other => panic!("handler {other:?}"),
         };
         assert_eq!(kind, stream["codec_type"].as_str().unwrap());
-        let stbl = array(child(array(child(mdia, b"minf"), "body.boxes"), b"stbl"), "body.boxes");
-        assert_eq!(int(at(child(stbl, b"stsz"), "body"), "sample_count"), stream["nb_frames"].as_i64().unwrap() as i128);
+        let stbl = array(
+            child(array(child(mdia, b"minf"), "body.boxes"), b"stbl"),
+            "body.boxes",
+        );
+        assert_eq!(
+            int(at(child(stbl, b"stsz"), "body"), "sample_count"),
+            stream["nb_frames"].as_i64().unwrap() as i128
+        );
     }
     round_trips(&p, "Mp4", &data, &mp4);
 }
@@ -277,7 +396,14 @@ fn column(value: &Value, serial_type: i128) -> Json {
             Value::Float(f) => Json::from(*f),
             other => panic!("{other}"),
         },
-        t if t % 2 == 0 => Json::from(value.as_bytes().unwrap().iter().map(|b| format!("{b:02X}")).collect::<String>()),
+        t if t % 2 == 0 => Json::from(
+            value
+                .as_bytes()
+                .unwrap()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>(),
+        ),
         _ => Json::from(value.as_str().unwrap()),
     }
 }
@@ -285,17 +411,32 @@ fn column(value: &Value, serial_type: i128) -> Json {
 fn row(cell: &Value) -> (i128, Vec<Json>) {
     let types = array(cell, "record.serial_types");
     let values = array(cell, "record.values");
-    (int(cell, "rowid"), values.iter().zip(types).map(|(v, t)| column(v, t.as_int().unwrap())).collect())
+    (
+        int(cell, "rowid"),
+        values
+            .iter()
+            .zip(types)
+            .map(|(v, t)| column(v, t.as_int().unwrap()))
+            .collect(),
+    )
 }
 
 #[test]
 fn sqlite() {
     let p = schema("sqlite");
     let (data, exp) = fixture("database.sqlite");
-    let db = p.entry("Database").unwrap().decode_prefix(data.clone()).unwrap_or_else(|e| panic!("{e}")).0;
+    let db = p
+        .entry("Database")
+        .unwrap()
+        .decode_prefix(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .0;
     let page_size = int(&db, "header.page_size");
     assert_eq!(page_size, exp["page_size"].as_i64().unwrap() as i128);
-    assert_eq!(int(&db, "header.page_count"), exp["page_count"].as_i64().unwrap() as i128);
+    assert_eq!(
+        int(&db, "header.page_count"),
+        exp["page_count"].as_i64().unwrap() as i128
+    );
 
     let mut schema_cells = Vec::new();
     leaf_cells(at(&db, "schema"), &mut schema_cells);
@@ -307,10 +448,21 @@ fn sqlite() {
     let table = p
         .entry("Table")
         .unwrap()
-        .with_args(vec![Value::Int(root), Value::Int(page_size), Value::Int(page_size)])
+        .with_args(vec![
+            Value::Int(root),
+            Value::Int(page_size),
+            Value::Int(page_size),
+        ])
         .unwrap();
-    let tree = table.decode_prefix(data.clone()).unwrap_or_else(|e| panic!("{e}")).0;
-    assert_eq!(int(&tree, "root_page.type"), 5, "the fixture's table spans several pages");
+    let tree = table
+        .decode_prefix(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .0;
+    assert_eq!(
+        int(&tree, "root_page.type"),
+        5,
+        "the fixture's table spans several pages"
+    );
     let mut cells = Vec::new();
     leaf_cells(at(&tree, "root_page"), &mut cells);
     let expected = exp["rows"].as_array().unwrap();
@@ -338,7 +490,12 @@ fn sqlite() {
 fn sqlite_overflow_pages() {
     let p = schema("sqlite");
     let (data, exp) = fixture("overflow.sqlite");
-    let db = p.entry("Database").unwrap().decode_prefix(data.clone()).unwrap_or_else(|e| panic!("{e}")).0;
+    let db = p
+        .entry("Database")
+        .unwrap()
+        .decode_prefix(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .0;
     let mut schema_cells = Vec::new();
     leaf_cells(at(&db, "schema"), &mut schema_cells);
     let root = row(schema_cells[0]).1[3].as_i64().unwrap() as i128;
@@ -347,7 +504,10 @@ fn sqlite_overflow_pages() {
         .unwrap()
         .with_args(vec![Value::Int(root), Value::Int(512), Value::Int(512)])
         .unwrap();
-    let tree = table.decode_prefix(data.clone()).unwrap_or_else(|e| panic!("{e}")).0;
+    let tree = table
+        .decode_prefix(data.clone())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .0;
     let mut cells = Vec::new();
     leaf_cells(at(&tree, "root_page"), &mut cells);
     let expected = exp["rows"].as_array().unwrap();
@@ -357,7 +517,14 @@ fn sqlite_overflow_pages() {
         values[0] = Json::from(rowid as i64);
         assert_eq!(&Json::from(values), e, "row {rowid}");
     }
-    assert!(cells.iter().filter(|c| !at(c, "overflow").is_none()).count() >= 6, "most rows overflow");
+    assert!(
+        cells
+            .iter()
+            .filter(|c| !at(c, "overflow").is_none())
+            .count()
+            >= 6,
+        "most rows overflow"
+    );
     // Unchanged, the document re-encodes to the same file: every chain
     // keeps its pages.
     let mut doc = table.open(data.clone()).unwrap();
@@ -374,7 +541,11 @@ fn sqlite_overflow_chains_are_rebuilt_when_a_row_grows() {
     let p = schema("sqlite");
     let (data, _) = fixture("overflow.sqlite");
     // The table's root page, from the schema.
-    let table = p.entry("Table").unwrap().with_args(vec![Value::Int(2), Value::Int(512), Value::Int(512)]).unwrap();
+    let table = p
+        .entry("Table")
+        .unwrap()
+        .with_args(vec![Value::Int(2), Value::Int(512), Value::Int(512)])
+        .unwrap();
     let mut doc = table.open(data.clone()).unwrap();
     doc.resolve_all().unwrap();
     // Find the leaf cell of row 3 and give it a longer body.
@@ -385,12 +556,20 @@ fn sqlite_overflow_chains_are_rebuilt_when_a_row_grows() {
         let o = doc.object(id).unwrap();
         if o.value.get("rowid") == Some(&Value::Int(3)) {
             let mut cell = o.value.clone();
-            let Value::Struct(c) = &mut cell else { panic!() };
-            let Some(Value::Struct(mut record)) = c.get("record").cloned() else { panic!() };
-            let Some(Value::Array(mut values)) = record.get("values").cloned() else { panic!() };
+            let Value::Struct(c) = &mut cell else {
+                panic!()
+            };
+            let Some(Value::Struct(mut record)) = c.get("record").cloned() else {
+                panic!()
+            };
+            let Some(Value::Array(mut values)) = record.get("values").cloned() else {
+                panic!()
+            };
             values[1] = Value::Str(long.clone());
             record.insert("values", Value::Array(values));
-            let Some(Value::Array(mut types)) = record.get("serial_types").cloned() else { panic!() };
+            let Some(Value::Array(mut types)) = record.get("serial_types").cloned() else {
+                panic!()
+            };
             types[1] = Value::Int(long.len() as i128 * 2 + 13);
             record.insert("serial_types", Value::Array(types));
             c.insert("record", Value::Struct(record));
@@ -404,7 +583,9 @@ fn sqlite_overflow_chains_are_rebuilt_when_a_row_grows() {
     let tree = table.decode_prefix(out).unwrap_or_else(|e| panic!("{e}")).0;
     let mut cells = Vec::new();
     leaf_cells(at(&tree, "root_page"), &mut cells);
-    let body = |rowid: i128| -> Json { row(cells.iter().find(|c| int(c, "rowid") == rowid).unwrap()).1[1].clone() };
+    let body = |rowid: i128| -> Json {
+        row(cells.iter().find(|c| int(c, "rowid") == rowid).unwrap()).1[1].clone()
+    };
     assert_eq!(body(3), Json::from(long));
     assert!(body(4).as_str().unwrap().starts_with("<4>"));
 }

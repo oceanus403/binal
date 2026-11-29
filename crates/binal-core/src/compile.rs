@@ -132,25 +132,51 @@ impl EnumPlan {
 #[derive(Debug)]
 pub(crate) enum Node {
     Int(IntType),
-    Bits { width: CExpr, signed: bool },
-    Float { format: FloatFormat, byte_order: Option<ByteOrder> },
+    Bits {
+        width: CExpr,
+        signed: bool,
+    },
+    Float {
+        format: FloatFormat,
+        byte_order: Option<ByteOrder>,
+    },
     Bool,
     Flag,
     VarInt(VarIntKind),
     Bytes,
     Str(Encoding),
-    Array { element: Box<Node>, count: CCount },
+    Array {
+        element: Box<Node>,
+        count: CCount,
+    },
     /// A struct or alias, with arguments for its parameters.
-    Type { id: TypeId, args: Vec<CArg> },
-    Enum { id: TypeId },
-    Match { selector: CExpr, arms: Vec<(Option<Value>, Node)> },
-    Framed { inner: Box<Node>, frame: CFrame },
-    Space { codec: Option<Codec>, inner: Box<Node> },
+    Type {
+        id: TypeId,
+        args: Vec<CArg>,
+    },
+    Enum {
+        id: TypeId,
+    },
+    Match {
+        selector: CExpr,
+        arms: Vec<(Option<Value>, Node)>,
+    },
+    Framed {
+        inner: Box<Node>,
+        frame: CFrame,
+    },
+    Space {
+        codec: Option<Codec>,
+        inner: Box<Node>,
+    },
     Ref(Box<RefNode>),
     /// A gathered space: a field's whole type, occupying no bytes.
     Gather(Box<GatherNode>),
     Either(Vec<Node>),
-    Host { codec: u32, storage: Box<Node> },
+    Host {
+        codec: u32,
+        storage: Box<Node>,
+    },
 }
 
 #[derive(Debug)]
@@ -166,7 +192,12 @@ pub(crate) struct GatherNode {
 #[derive(Debug)]
 pub(crate) enum CPiece {
     Field(usize),
-    Follow { slot: usize, content: Arc<str>, next: Arc<str>, chunk: CExpr },
+    Follow {
+        slot: usize,
+        content: Arc<str>,
+        next: Arc<str>,
+        chunk: CExpr,
+    },
 }
 
 #[derive(Debug)]
@@ -202,8 +233,14 @@ pub(crate) enum CFrame {
     Size(CExpr),
     /// The prefix is an integer or varint node.
     Prefix(Box<Node>),
-    Terminated { terminator: Vec<u8>, unit: usize },
-    Padded { size: CExpr, pad: u8 },
+    Terminated {
+        terminator: Vec<u8>,
+        unit: usize,
+    },
+    Padded {
+        size: CExpr,
+        pad: u8,
+    },
 }
 
 #[derive(Debug)]
@@ -260,10 +297,16 @@ pub fn compile(schema: &Schema) -> Result<Program> {
     let mut by_name = HashMap::new();
     for (id, def) in schema.types.iter().enumerate() {
         if scalar_name(&def.name) {
-            return Err(SchemaError::at(def.span, format!("`{}` is a built-in type name", def.name)));
+            return Err(SchemaError::at(
+                def.span,
+                format!("`{}` is a built-in type name", def.name),
+            ));
         }
         if by_name.insert(def.name.clone(), id).is_some() {
-            return Err(SchemaError::at(def.span, format!("type `{}` is defined more than once", def.name)));
+            return Err(SchemaError::at(
+                def.span,
+                format!("type `{}` is defined more than once", def.name),
+            ));
         }
     }
     let mut compiler = Compiler {
@@ -281,13 +324,18 @@ pub fn compile(schema: &Schema) -> Result<Program> {
     }
     let mut types = Vec::with_capacity(schema.types.len());
     for def in &schema.types {
-        let body = compiler
-            .type_def(def)
-            .map_err(|e| e.or_span(def.span).prefixed(&format!("in type `{}`: ", def.name)))?;
+        let body = compiler.type_def(def).map_err(|e| {
+            e.or_span(def.span)
+                .prefixed(&format!("in type `{}`: ", def.name))
+        })?;
         types.push(CompiledType {
             name: def.name.as_str().into(),
             params: def.params.clone(),
-            param_names: def.params.iter().map(|p| Arc::from(p.name.as_str())).collect(),
+            param_names: def
+                .params
+                .iter()
+                .map(|p| Arc::from(p.name.as_str()))
+                .collect(),
             body,
         });
     }
@@ -299,7 +347,8 @@ pub fn compile(schema: &Schema) -> Result<Program> {
 }
 
 fn scalar_name(name: &str) -> bool {
-    crate::parse::scalar_type(name).is_some() || matches!(name, "str" | "bits" | "sbits" | "match" | "space" | "ref")
+    crate::parse::scalar_type(name).is_some()
+        || matches!(name, "str" | "bits" | "sbits" | "match" | "space" | "ref")
 }
 
 impl SchemaError {
@@ -353,7 +402,10 @@ impl Compiler<'_> {
         let mut seen = Vec::new();
         for p in &def.params {
             if seen.contains(&&p.name) {
-                return Err(SchemaError::new(format!("parameter `{}` is declared twice", p.name)));
+                return Err(SchemaError::new(format!(
+                    "parameter `{}` is declared twice",
+                    p.name
+                )));
             }
             seen.push(&p.name);
         }
@@ -374,7 +426,10 @@ impl Compiler<'_> {
                 let mut variants: Vec<(Arc<str>, i128)> = Vec::new();
                 for v in &e.variants {
                     if variants.iter().any(|(n, _)| **n == *v.name) {
-                        return Err(SchemaError::new(format!("variant `{}` is declared twice", v.name)));
+                        return Err(SchemaError::new(format!(
+                            "variant `{}` is declared twice",
+                            v.name
+                        )));
                     }
                     if let Some((other, _)) = variants.iter().find(|(_, x)| *x == v.value) {
                         return Err(SchemaError::new(format!(
@@ -414,15 +469,22 @@ impl Compiler<'_> {
                 _ => continue,
             };
             if name != "_" && kinds.iter().any(|k| k.name == *name) {
-                return Err(SchemaError::at(span, format!("`{name}` is declared twice")).or_span(span));
+                return Err(
+                    SchemaError::at(span, format!("`{name}` is declared twice")).or_span(span)
+                );
             }
             if params.iter().any(|p| p.name == *name) {
-                return Err(SchemaError::at(span, format!("`{name}` has the same name as a parameter")));
+                return Err(SchemaError::at(
+                    span,
+                    format!("`{name}` has the same name as a parameter"),
+                ));
             }
             let slot = match m {
                 Member::Field(f) => Slot {
                     name: f.name.clone(),
-                    kind: self.type_kind(&f.ty, &mut Vec::new()).map_err(|e| e.or_span(f.span))?,
+                    kind: self
+                        .type_kind(&f.ty, &mut Vec::new())
+                        .map_err(|e| e.or_span(f.span))?,
                     is_let: false,
                     is_space: is_space_type(&f.ty),
                     ref_target: match &f.ty {
@@ -438,7 +500,9 @@ impl Compiler<'_> {
                         it: None,
                         index: false,
                     };
-                    let kind = self.expr_kind(value, &scope).map_err(|e| e.prefixed(&format!("let `{name}`: ")))?;
+                    let kind = self
+                        .expr_kind(value, &scope)
+                        .map_err(|e| e.prefixed(&format!("let `{name}`: ")))?;
                     Slot {
                         name: name.clone(),
                         kind,
@@ -462,11 +526,23 @@ impl Compiler<'_> {
                 index: false,
             };
             match m {
-                Member::ByteOrder(e) => members.push(MemberPlan::ByteOrder(self.expr_of(e, &before, &Kind::Order, "byte_order")?)),
+                Member::ByteOrder(e) => members.push(MemberPlan::ByteOrder(self.expr_of(
+                    e,
+                    &before,
+                    &Kind::Order,
+                    "byte_order",
+                )?)),
                 Member::BitOrder(o) => members.push(MemberPlan::BitOrder(*o)),
-                Member::Seek(e) => members.push(MemberPlan::Seek(self.expr_of(e, &before, &Kind::Int, "the seek position")?)),
+                Member::Seek(e) => members.push(MemberPlan::Seek(self.expr_of(
+                    e,
+                    &before,
+                    &Kind::Int,
+                    "the seek position",
+                )?)),
                 Member::Let { name, value } => {
-                    let expr = self.expr(value, &before).map_err(|e| e.prefixed(&format!("let `{name}`: ")))?;
+                    let expr = self
+                        .expr(value, &before)
+                        .map_err(|e| e.prefixed(&format!("let `{name}`: ")))?;
                     members.push(MemberPlan::Let(fields.len(), expr));
                     // The slot is hidden: never decoded, never in the output.
                     fields.push(FieldPlan {
@@ -485,13 +561,22 @@ impl Compiler<'_> {
                         visible: kinds.len(),
                         ..before.clone()
                     };
-                    let plan = self.field(f, &before, &all, &kinds[fields.len()].kind).map_err(|e| e.or_span(f.span).prefixed(&format!("field `{}`: ", f.name)))?;
+                    let plan = self
+                        .field(f, &before, &all, &kinds[fields.len()].kind)
+                        .map_err(|e| {
+                            e.or_span(f.span).prefixed(&format!("field `{}`: ", f.name))
+                        })?;
                     members.push(MemberPlan::Field(fields.len()));
                     fields.push(plan);
                 }
             }
         }
-        let space_slots = kinds.iter().enumerate().filter(|(_, k)| k.is_space).map(|(i, _)| i).collect();
+        let space_slots = kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.is_space)
+            .map(|(i, _)| i)
+            .collect();
         let mut piece_of: Vec<Option<usize>> = vec![None; fields.len()];
         for (slot, f) in fields.iter().enumerate() {
             if let Node::Gather(g) = &f.node {
@@ -522,25 +607,54 @@ impl Compiler<'_> {
     fn field(&mut self, f: &Field, before: &Scope, all: &Scope, kind: &Kind) -> Result<FieldPlan> {
         let anonymous = f.is_anonymous();
         if anonymous && f.value.is_none() {
-            return Err(SchemaError::new("an anonymous field `_` needs a computed value (`= ...`) so it can be encoded"));
+            return Err(SchemaError::new(
+                "an anonymous field `_` needs a computed value (`= ...`) so it can be encoded",
+            ));
         }
         let node = match &f.ty {
-            Type::Space { codec, inner, gather } if !gather.is_empty() => {
+            Type::Space {
+                codec,
+                inner,
+                gather,
+            } if !gather.is_empty() => {
                 if f.position.is_some() || f.align.is_some() || f.value.is_some() {
-                    return Err(SchemaError::new("a gathered space occupies no bytes, so it takes no `at`, `align`, or `=`"));
+                    return Err(SchemaError::new(
+                        "a gathered space occupies no bytes, so it takes no `at`, `align`, or `=`",
+                    ));
                 }
                 Node::Gather(Box::new(self.gather(*codec, inner, gather, before)?))
             }
             ty => self.node(ty, before)?,
         };
-        let condition = f.condition.as_ref().map(|e| self.expr_of(e, before, &Kind::Bool, "the condition")).transpose()?;
-        let position = f.position.as_ref().map(|e| self.expr_of(e, before, &Kind::Int, "the position")).transpose()?;
-        let align = f.align.as_ref().map(|e| self.expr_of(e, before, &Kind::Int, "the alignment")).transpose()?;
-        let value = f.value.as_ref().map(|e| self.expr_of(e, all, kind, "the computed value")).transpose()?;
+        let condition = f
+            .condition
+            .as_ref()
+            .map(|e| self.expr_of(e, before, &Kind::Bool, "the condition"))
+            .transpose()?;
+        let position = f
+            .position
+            .as_ref()
+            .map(|e| self.expr_of(e, before, &Kind::Int, "the position"))
+            .transpose()?;
+        let align = f
+            .align
+            .as_ref()
+            .map(|e| self.expr_of(e, before, &Kind::Int, "the alignment"))
+            .transpose()?;
+        let value = f
+            .value
+            .as_ref()
+            .map(|e| self.expr_of(e, all, kind, "the computed value"))
+            .transpose()?;
         let checks = f
             .checks
             .iter()
-            .map(|e| Ok((self.expr_of(e, all, &Kind::Bool, "a check")?, crate::print::expr(e))))
+            .map(|e| {
+                Ok((
+                    self.expr_of(e, all, &Kind::Bool, "a check")?,
+                    crate::print::expr(e),
+                ))
+            })
             .collect::<Result<_>>()?;
         Ok(FieldPlan {
             name: f.name.as_str().into(),
@@ -554,14 +668,24 @@ impl Compiler<'_> {
         })
     }
 
-    fn gather(&mut self, codec: Option<Codec>, inner: &Type, pieces: &[Piece], before: &Scope) -> Result<GatherNode> {
+    fn gather(
+        &mut self,
+        codec: Option<Codec>,
+        inner: &Type,
+        pieces: &[Piece],
+        before: &Scope,
+    ) -> Result<GatherNode> {
         let Type::Named { name, args } = inner else {
             return Err(SchemaError::new("a gathered space holds a named type"));
         };
         let target = self.lookup(name)?;
         let def = &self.schema.types[target];
         if args.len() != def.params.len() {
-            return Err(SchemaError::new(format!("type `{name}` takes {} argument(s), {} given", def.params.len(), args.len())));
+            return Err(SchemaError::new(format!(
+                "type `{name}` takes {} argument(s), {} given",
+                def.params.len(),
+                args.len()
+            )));
         }
         let params_only = Scope {
             visible: 0,
@@ -569,11 +693,15 @@ impl Compiler<'_> {
         };
         let args = self
             .args(args, &def.params.clone(), &params_only)
-            .map_err(|e| e.prefixed("the arguments of a gathered space read only parameters and constants: "))?;
+            .map_err(|e| {
+                e.prefixed("the arguments of a gathered space read only parameters and constants: ")
+            })?;
         let field_slot = |name: &str| -> Result<usize> {
             match self.resolve(name, before)? {
                 (CExpr::Field(slot), _) if !before.fields[slot].is_let => Ok(slot),
-                _ => Err(SchemaError::new(format!("a piece is an earlier field of the struct, and `{name}` is not"))),
+                _ => Err(SchemaError::new(format!(
+                    "a piece is an earlier field of the struct, and `{name}` is not"
+                ))),
             }
         };
         let mut out = Vec::new();
@@ -586,19 +714,35 @@ impl Compiler<'_> {
                     }
                     CPiece::Field(slot)
                 }
-                Piece::Follow { field, content, next, chunk } => {
+                Piece::Follow {
+                    field,
+                    content,
+                    next,
+                    chunk,
+                } => {
                     let slot = field_slot(field)?;
                     let target = match &before.fields[slot].ref_target {
                         Some(t) => self.lookup(t)?,
-                        None => return Err(SchemaError::new(format!("piece `{field}` must be a reference"))),
+                        None => {
+                            return Err(SchemaError::new(format!(
+                                "piece `{field}` must be a reference"
+                            )));
+                        }
                     };
                     let TypeBody::Struct(st) = &self.schema.types[target].body else {
-                        return Err(SchemaError::new(format!("`{field}` must refer to a struct with `{content}` and `{next}` fields")));
+                        return Err(SchemaError::new(format!(
+                            "`{field}` must refer to a struct with `{content}` and `{next}` fields"
+                        )));
                     };
                     let member = |n: &str| st.fields().find(|f| f.name == n);
                     match member(content).map(|f| self.type_kind(&f.ty, &mut Vec::new())) {
                         Some(Ok(Kind::Bytes)) => {}
-                        _ => return Err(SchemaError::new(format!("`{}` needs a `bytes` field `{content}`", self.schema.types[target].name))),
+                        _ => {
+                            return Err(SchemaError::new(format!(
+                                "`{}` needs a `bytes` field `{content}`",
+                                self.schema.types[target].name
+                            )));
+                        }
                     }
                     match member(next).map(|f| &f.ty) {
                         Some(Type::Ref(r)) if r.target == self.schema.types[target].name => {}
@@ -618,11 +762,19 @@ impl Compiler<'_> {
                 }
             });
         }
-        Ok(GatherNode { codec, target, args, pieces: out })
+        Ok(GatherNode {
+            codec,
+            target,
+            args,
+            pieces: out,
+        })
     }
 
     fn lookup(&self, name: &str) -> Result<TypeId> {
-        self.by_name.get(name).copied().ok_or_else(|| SchemaError::new(format!("unknown type `{name}`")))
+        self.by_name
+            .get(name)
+            .copied()
+            .ok_or_else(|| SchemaError::new(format!("unknown type `{name}`")))
     }
 
     fn node(&mut self, ty: &Type, scope: &Scope) -> Result<Node> {
@@ -645,7 +797,9 @@ impl Compiler<'_> {
                 if let VarIntKind::Zigzag { bits: Some(b) } = k
                     && !(2..=128).contains(b)
                 {
-                    return Err(SchemaError::new("a zigzag varint is bounded to 2 to 128 bits"));
+                    return Err(SchemaError::new(
+                        "a zigzag varint is bounded to 2 to 128 bits",
+                    ));
                 }
                 Node::VarInt(*k)
             }
@@ -659,21 +813,34 @@ impl Compiler<'_> {
                 let element_node = self.node(element, &element_scope)?;
                 let element_kind = self.type_kind(element, &mut Vec::new())?;
                 let count = match count {
-                    Count::Exact(e) => CCount::Exact(self.expr_of(e, scope, &Kind::Int, "the count")?),
-                    Count::Prefix(t) => CCount::Prefix(Box::new(self.int_node(t, scope, "a count prefix")?)),
+                    Count::Exact(e) => {
+                        CCount::Exact(self.expr_of(e, scope, &Kind::Int, "the count")?)
+                    }
+                    Count::Prefix(t) => {
+                        CCount::Prefix(Box::new(self.int_node(t, scope, "a count prefix")?))
+                    }
                     Count::Rest => CCount::Rest,
                     Count::Until(e) => {
                         let until_scope = Scope {
                             it: Some(element_kind),
                             ..scope.clone()
                         };
-                        CCount::Until(self.expr_of(e, &until_scope, &Kind::Bool, "the `until` condition")?)
+                        CCount::Until(self.expr_of(
+                            e,
+                            &until_scope,
+                            &Kind::Bool,
+                            "the `until` condition",
+                        )?)
                     }
                     Count::Terminated(e) => {
-                        let value = self.constant(e, scope)?.ok_or_else(|| SchemaError::new("an array terminator is a constant value"))?;
+                        let value = self.constant(e, scope)?.ok_or_else(|| {
+                            SchemaError::new("an array terminator is a constant value")
+                        })?;
                         let kind = self.expr_kind(e, scope)?;
                         if !assignable(&kind, &element_kind) {
-                            return Err(SchemaError::new("the array terminator does not have the element type"));
+                            return Err(SchemaError::new(
+                                "the array terminator does not have the element type",
+                            ));
                         }
                         CCount::Terminated(value)
                     }
@@ -688,7 +855,9 @@ impl Compiler<'_> {
                 let def = &self.schema.types[id];
                 if let TypeBody::Enum(_) = def.body {
                     if !args.is_empty() {
-                        return Err(SchemaError::new(format!("enum `{name}` takes no arguments")));
+                        return Err(SchemaError::new(format!(
+                            "enum `{name}` takes no arguments"
+                        )));
                     }
                     return Ok(Node::Enum { id });
                 }
@@ -714,33 +883,56 @@ impl Compiler<'_> {
                     let pattern = match &arm.pattern {
                         None => {
                             if i + 1 != arms.len() {
-                                return Err(SchemaError::new("the default arm `_` must be the last arm"));
+                                return Err(SchemaError::new(
+                                    "the default arm `_` must be the last arm",
+                                ));
                             }
                             None
                         }
                         Some(p) => {
-                            let value = self.constant(p, scope)?.ok_or_else(|| SchemaError::new("a match pattern is a constant: a literal or an enum variant"))?;
+                            let value = self.constant(p, scope)?.ok_or_else(|| {
+                                SchemaError::new(
+                                    "a match pattern is a constant: a literal or an enum variant",
+                                )
+                            })?;
                             let kind = self.expr_kind(p, scope)?;
                             if !comparable(&kind, &selector_kind) {
-                                return Err(SchemaError::new("a match pattern does not have the selector's type"));
+                                return Err(SchemaError::new(
+                                    "a match pattern does not have the selector's type",
+                                ));
                             }
-                            if compiled.iter().any(|(v, _): &(Option<Value>, Node)| v.as_ref().is_some_and(|v| crate::eval::values_equal(v, &value))) {
-                                return Err(SchemaError::new(format!("match pattern `{}` appears twice", crate::print::expr(p))));
+                            if compiled.iter().any(|(v, _): &(Option<Value>, Node)| {
+                                v.as_ref()
+                                    .is_some_and(|v| crate::eval::values_equal(v, &value))
+                            }) {
+                                return Err(SchemaError::new(format!(
+                                    "match pattern `{}` appears twice",
+                                    crate::print::expr(p)
+                                )));
                             }
                             Some(value)
                         }
                     };
                     compiled.push((pattern, self.node(&arm.ty, scope)?));
                 }
-                Node::Match { selector, arms: compiled }
+                Node::Match {
+                    selector,
+                    arms: compiled,
+                }
             }
-            Type::Either(arms) => Node::Either(arms.iter().map(|t| self.node(t, scope)).collect::<Result<_>>()?),
+            Type::Either(arms) => Node::Either(
+                arms.iter()
+                    .map(|t| self.node(t, scope))
+                    .collect::<Result<_>>()?,
+            ),
             Type::Host { codec, storage } => Node::Host {
                 codec: *codec,
                 storage: Box::new(self.node(storage, scope)?),
             },
             Type::Space { gather, .. } if !gather.is_empty() => {
-                return Err(SchemaError::new("a gathered space must be a field's whole type"));
+                return Err(SchemaError::new(
+                    "a gathered space must be a field's whole type",
+                ));
             }
             Type::Space { codec, inner, .. } => Node::Space {
                 codec: *codec,
@@ -750,10 +942,18 @@ impl Compiler<'_> {
                 let target = self.lookup(&r.target)?;
                 let def = &self.schema.types[target];
                 if let TypeBody::Enum(_) = def.body {
-                    return Err(SchemaError::new(format!("a reference points to a struct or type alias, and `{}` is an enum", r.target)));
+                    return Err(SchemaError::new(format!(
+                        "a reference points to a struct or type alias, and `{}` is an enum",
+                        r.target
+                    )));
                 }
                 if r.args.len() != def.params.len() {
-                    return Err(SchemaError::new(format!("type `{}` takes {} argument(s), {} given", r.target, def.params.len(), r.args.len())));
+                    return Err(SchemaError::new(format!(
+                        "type `{}` takes {} argument(s), {} given",
+                        r.target,
+                        def.params.len(),
+                        r.args.len()
+                    )));
                 }
                 if r.align == Some(0) {
                     return Err(SchemaError::new("a reference's alignment is at least 1"));
@@ -761,17 +961,31 @@ impl Compiler<'_> {
                 if let Some(n) = r.null
                     && !int_fits(&r.storage, n)
                 {
-                    return Err(SchemaError::new(format!("the null value {n} does not fit the reference's storage")));
+                    return Err(SchemaError::new(format!(
+                        "the null value {n} does not fit the reference's storage"
+                    )));
                 }
                 check_int(&r.storage)?;
                 Node::Ref(Box::new(RefNode {
                     storage: r.storage,
                     target,
                     args: self.args(&r.args, &def.params.clone(), scope)?,
-                    base: r.base.as_ref().map(|b| self.expr_of(b, scope, &Kind::Int, "the base")).transpose()?,
-                    unit: r.unit.as_ref().map(|u| self.expr_of(u, scope, &Kind::Int, "the unit")).transpose()?,
+                    base: r
+                        .base
+                        .as_ref()
+                        .map(|b| self.expr_of(b, scope, &Kind::Int, "the base"))
+                        .transpose()?,
+                    unit: r
+                        .unit
+                        .as_ref()
+                        .map(|u| self.expr_of(u, scope, &Kind::Int, "the unit"))
+                        .transpose()?,
                     null: r.null,
-                    space: r.space.as_ref().map(|n| self.space_ref(n, scope)).transpose()?,
+                    space: r
+                        .space
+                        .as_ref()
+                        .map(|n| self.space_ref(n, scope))
+                        .transpose()?,
                     align: r.align,
                     intern: r.intern,
                 }))
@@ -779,8 +993,12 @@ impl Compiler<'_> {
             Type::Framed { inner, frame } => {
                 let inner_node = self.node(inner, scope)?;
                 let frame = match frame {
-                    Frame::Size(e) => CFrame::Size(self.expr_of(e, scope, &Kind::Int, "the size")?),
-                    Frame::Prefix(t) => CFrame::Prefix(Box::new(self.int_node(t, scope, "a length prefix")?)),
+                    Frame::Size(e) => {
+                        CFrame::Size(self.expr_of(e, scope, &Kind::Int, "the size")?)
+                    }
+                    Frame::Prefix(t) => {
+                        CFrame::Prefix(Box::new(self.int_node(t, scope, "a length prefix")?))
+                    }
                     Frame::Terminated(bytes) => {
                         if bytes.is_empty() {
                             return Err(SchemaError::new("a terminator cannot be empty"));
@@ -802,12 +1020,16 @@ impl Compiler<'_> {
                     }
                     Frame::Padded { size, pad } => {
                         if !matches!(inner_node, Node::Bytes | Node::Str(_)) {
-                            return Err(SchemaError::new("`padded` applies to `bytes` and `str` only"));
+                            return Err(SchemaError::new(
+                                "`padded` applies to `bytes` and `str` only",
+                            ));
                         }
                         if let Node::Str(e) = inner_node
                             && e.unit() != 1
                         {
-                            return Err(SchemaError::new("`padded` text needs a single-byte encoding; use `size` and strip the padding in a check"));
+                            return Err(SchemaError::new(
+                                "`padded` text needs a single-byte encoding; use `size` and strip the padding in a check",
+                            ));
                         }
                         CFrame::Padded {
                             size: self.expr_of(size, scope, &Kind::Int, "the padded size")?,
@@ -829,11 +1051,19 @@ impl Compiler<'_> {
             .map(|(a, p)| {
                 if p.kind == ValueKind::Space {
                     let Expr::Name(n) = a else {
-                        return Err(SchemaError::new(format!("argument `{}` is an address space: name a `space` field or parameter", p.name)));
+                        return Err(SchemaError::new(format!(
+                            "argument `{}` is an address space: name a `space` field or parameter",
+                            p.name
+                        )));
                     };
                     Ok(CArg::Space(self.space_ref(n, scope)?))
                 } else {
-                    Ok(CArg::Value(self.expr_of(a, scope, &param_kind(p.kind), &format!("argument `{}`", p.name))?))
+                    Ok(CArg::Value(self.expr_of(
+                        a,
+                        scope,
+                        &param_kind(p.kind),
+                        &format!("argument `{}`", p.name),
+                    )?))
                 }
             })
             .collect()
@@ -845,12 +1075,16 @@ impl Compiler<'_> {
             return if scope.params[i].kind == ValueKind::Space {
                 Ok(SpaceRef::Param(i))
             } else {
-                Err(SchemaError::new(format!("parameter `{name}` is not a `space` parameter")))
+                Err(SchemaError::new(format!(
+                    "parameter `{name}` is not a `space` parameter"
+                )))
             };
         }
         match scope.fields.iter().position(|k| k.name == name) {
             Some(i) if scope.fields[i].is_space => Ok(SpaceRef::Field(i)),
-            Some(_) => Err(SchemaError::new(format!("field `{name}` is not an address space; declare it as `space ...`"))),
+            Some(_) => Err(SchemaError::new(format!(
+                "field `{name}` is not an address space; declare it as `space ...`"
+            ))),
             None => Err(SchemaError::new(format!("unknown address space `{name}`"))),
         }
     }
@@ -859,8 +1093,13 @@ impl Compiler<'_> {
     fn int_node(&mut self, ty: &Type, scope: &Scope, what: &str) -> Result<Node> {
         match ty {
             Type::Int(t) if t.signed => Err(SchemaError::new(format!("{what} must be unsigned"))),
-            Type::Int(_) | Type::VarInt(VarIntKind::Uleb128 | VarIntKind::Vlq | VarIntKind::Sqlite) => self.node(ty, scope),
-            _ => Err(SchemaError::new(format!("{what} is an unsigned integer type such as `u16` or `uleb128`"))),
+            Type::Int(_)
+            | Type::VarInt(VarIntKind::Uleb128 | VarIntKind::Vlq | VarIntKind::Sqlite) => {
+                self.node(ty, scope)
+            }
+            _ => Err(SchemaError::new(format!(
+                "{what} is an unsigned integer type such as `u16` or `uleb128`"
+            ))),
         }
     }
 
@@ -872,8 +1111,12 @@ impl Compiler<'_> {
             Type::Bool | Type::Flag => Kind::Bool,
             Type::Bytes => Kind::Bytes,
             Type::Str(_) => Kind::Str,
-            Type::Array { element, .. } => Kind::Array(Box::new(self.type_kind(element, visiting)?)),
-            Type::Framed { inner, .. } | Type::Space { inner, .. } => self.type_kind(inner, visiting)?,
+            Type::Array { element, .. } => {
+                Kind::Array(Box::new(self.type_kind(element, visiting)?))
+            }
+            Type::Framed { inner, .. } | Type::Space { inner, .. } => {
+                self.type_kind(inner, visiting)?
+            }
             Type::Ref(_) => Kind::Ref,
             Type::Either(arms) => {
                 let mut kinds = arms.iter().map(|t| self.type_kind(t, visiting));
@@ -894,7 +1137,9 @@ impl Compiler<'_> {
                     TypeBody::Enum(_) => Kind::Enum(id),
                     TypeBody::Alias(inner) => {
                         if visiting.contains(&id) {
-                            return Err(SchemaError::new(format!("type alias `{name}` refers to itself")));
+                            return Err(SchemaError::new(format!(
+                                "type alias `{name}` refers to itself"
+                            )));
                         }
                         visiting.push(id);
                         let k = self.type_kind(inner, visiting)?;
@@ -935,7 +1180,9 @@ impl Compiler<'_> {
         if name == "it" {
             return match &scope.it {
                 Some(k) => Ok((CExpr::It, k.clone())),
-                None => Err(SchemaError::new("`it` is only available in an array's `until` condition")),
+                None => Err(SchemaError::new(
+                    "`it` is only available in an array's `until` condition",
+                )),
             };
         }
         if let Some(i) = scope.params.iter().position(|p| p.name == name) {
@@ -947,7 +1194,9 @@ impl Compiler<'_> {
             Some(_) => Err(SchemaError::new(format!(
                 "field `{name}` is declared later; only earlier fields are known while this field is read"
             ))),
-            None if self.by_name.contains_key(name) => Err(SchemaError::new(format!("`{name}` is a type, not a value"))),
+            None if self.by_name.contains_key(name) => {
+                Err(SchemaError::new(format!("`{name}` is a type, not a value")))
+            }
             None => Err(SchemaError::new(format!("unknown name `{name}`"))),
         }
     }
@@ -955,13 +1204,17 @@ impl Compiler<'_> {
     fn field_slot(&self, e: &Expr, scope: &Scope, func: &str) -> Result<usize> {
         match e {
             Expr::Name(n) => match self.resolve(n, scope)? {
-                (CExpr::Field(slot), _) if scope.fields[slot].is_let => {
-                    Err(SchemaError::new(format!("`{n}` is a `let` binding, which has no bytes; `{func}` takes fields")))
-                }
+                (CExpr::Field(slot), _) if scope.fields[slot].is_let => Err(SchemaError::new(
+                    format!("`{n}` is a `let` binding, which has no bytes; `{func}` takes fields"),
+                )),
                 (CExpr::Field(slot), _) => Ok(slot),
-                _ => Err(SchemaError::new(format!("`{func}` takes field names of this struct"))),
+                _ => Err(SchemaError::new(format!(
+                    "`{func}` takes field names of this struct"
+                ))),
             },
-            _ => Err(SchemaError::new(format!("`{func}` takes field names of this struct, not expressions"))),
+            _ => Err(SchemaError::new(format!(
+                "`{func}` takes field names of this struct, not expressions"
+            ))),
         }
     }
 
@@ -981,13 +1234,17 @@ impl Compiler<'_> {
                 }),
                 Kind::Enum(id),
             ))),
-            None => Err(SchemaError::new(format!("enum `{ty}` has no variant `{variant}`"))),
+            None => Err(SchemaError::new(format!(
+                "enum `{ty}` has no variant `{variant}`"
+            ))),
         }
     }
 
     fn is_variant_ref(&self, base: &Expr, scope: &Scope) -> Option<String> {
         match base {
-            Expr::Name(n) if self.resolve(n, scope).is_err() && self.by_name.contains_key(n) => Some(n.clone()),
+            Expr::Name(n) if self.resolve(n, scope).is_err() && self.by_name.contains_key(n) => {
+                Some(n.clone())
+            }
             _ => None,
         }
     }
@@ -1024,22 +1281,40 @@ impl Compiler<'_> {
             Expr::ByteOrder(_) => Kind::Order,
             Expr::Name(n) => self.resolve(n, scope)?.1,
             Expr::Variant { ty, variant } => {
-                self.variant(ty, variant)?.ok_or_else(|| SchemaError::new(format!("`{ty}` is not an enum")))?.1
+                self.variant(ty, variant)?
+                    .ok_or_else(|| SchemaError::new(format!("`{ty}` is not an enum")))?
+                    .1
             }
             Expr::Member(base, name) => {
                 if let Some(ty) = self.is_variant_ref(base, scope) {
-                    return self.variant(&ty, name)?.map(|(_, k)| k).ok_or_else(|| SchemaError::new(format!("`{ty}` is not an enum")));
+                    return self
+                        .variant(&ty, name)?
+                        .map(|(_, k)| k)
+                        .ok_or_else(|| SchemaError::new(format!("`{ty}` is not an enum")));
                 }
                 match self.expr_kind(base, scope)? {
                     Kind::Struct(id) => {
-                        let TypeBody::Struct(s) = &self.schema.types[id].body else { unreachable!() };
-                        let field = s.fields().find(|f| f.name == *name && !f.is_anonymous()).ok_or_else(|| {
-                            SchemaError::new(format!("type `{}` has no field `{name}`", self.schema.types[id].name))
-                        })?;
+                        let TypeBody::Struct(s) = &self.schema.types[id].body else {
+                            unreachable!()
+                        };
+                        let field = s
+                            .fields()
+                            .find(|f| f.name == *name && !f.is_anonymous())
+                            .ok_or_else(|| {
+                                SchemaError::new(format!(
+                                    "type `{}` has no field `{name}`",
+                                    self.schema.types[id].name
+                                ))
+                            })?;
                         self.type_kind(&field.ty, &mut Vec::new())?
                     }
                     Kind::Any => Kind::Any,
-                    other => return Err(SchemaError::new(format!("`.{name}` needs a struct, but the value is {}", kind_name(&other)))),
+                    other => {
+                        return Err(SchemaError::new(format!(
+                            "`.{name}` needs a struct, but the value is {}",
+                            kind_name(&other)
+                        )));
+                    }
                 }
             }
             Expr::Index(base, index) => {
@@ -1048,7 +1323,12 @@ impl Compiler<'_> {
                     Kind::Array(k) => *k,
                     Kind::Bytes => Kind::Int,
                     Kind::Any => Kind::Any,
-                    other => return Err(SchemaError::new(format!("indexing needs an array or bytes, but the value is {}", kind_name(&other)))),
+                    other => {
+                        return Err(SchemaError::new(format!(
+                            "indexing needs an array or bytes, but the value is {}",
+                            kind_name(&other)
+                        )));
+                    }
                 }
             }
             Expr::Unary(op, inner) => match op {
@@ -1082,8 +1362,16 @@ impl Compiler<'_> {
                 Lt | Le | Gt | Ge => {
                     let (ka, kb) = (self.expr_kind(a, scope)?, self.expr_kind(b, scope)?);
                     let ordered = |k: &Kind| matches!(k, Kind::Int | Kind::Float | Kind::Any);
-                    if !ordered(&ka) || !ordered(&kb) || (ka == Kind::Float) != (kb == Kind::Float) && ka != Kind::Any && kb != Kind::Any {
-                        return Err(SchemaError::new(format!("`{}` orders values that are not both numbers of one kind", crate::print::expr(e))));
+                    if !ordered(&ka)
+                        || !ordered(&kb)
+                        || (ka == Kind::Float) != (kb == Kind::Float)
+                            && ka != Kind::Any
+                            && kb != Kind::Any
+                    {
+                        return Err(SchemaError::new(format!(
+                            "`{}` orders values that are not both numbers of one kind",
+                            crate::print::expr(e)
+                        )));
                     }
                     Kind::Bool
                 }
@@ -1103,7 +1391,10 @@ impl Compiler<'_> {
                 } else if assignable(&kb, &ka) {
                     ka
                 } else {
-                    return Err(SchemaError::new(format!("the branches of `{}` have different types", crate::print::expr(e))));
+                    return Err(SchemaError::new(format!(
+                        "the branches of `{}` have different types",
+                        crate::print::expr(e)
+                    )));
                 }
             }
             Expr::Call(builtin, args) => self.call_kind(*builtin, args, scope)?,
@@ -1136,7 +1427,12 @@ impl Compiler<'_> {
             if args.len() == n {
                 Ok(())
             } else {
-                Err(SchemaError::new(format!("`{}` takes {n} argument{}, {} given", b.name(), if n == 1 { "" } else { "s" }, args.len())))
+                Err(SchemaError::new(format!(
+                    "`{}` takes {n} argument{}, {} given",
+                    b.name(),
+                    if n == 1 { "" } else { "s" },
+                    args.len()
+                )))
             }
         };
         let what = format!("`{}`", b.name());
@@ -1145,8 +1441,17 @@ impl Compiler<'_> {
                 arity(1)?;
                 match self.expr_kind(&args[0], scope)? {
                     Kind::Array(_) | Kind::Bytes | Kind::Any => Kind::Int,
-                    Kind::Str => return Err(SchemaError::new("`len` of a string is ambiguous; use `sizeof(field)` for its encoded size")),
-                    k => return Err(SchemaError::new(format!("`len` needs an array or bytes, but the value is {}", kind_name(&k)))),
+                    Kind::Str => {
+                        return Err(SchemaError::new(
+                            "`len` of a string is ambiguous; use `sizeof(field)` for its encoded size",
+                        ));
+                    }
+                    k => {
+                        return Err(SchemaError::new(format!(
+                            "`len` needs an array or bytes, but the value is {}",
+                            kind_name(&k)
+                        )));
+                    }
                 }
             }
             Sizeof | Offsetof => {
@@ -1170,7 +1475,9 @@ impl Compiler<'_> {
             Index => {
                 arity(0)?;
                 if !scope.index {
-                    return Err(SchemaError::new("`index()` is only available in an array element's type arguments"));
+                    return Err(SchemaError::new(
+                        "`index()` is only available in an array element's type arguments",
+                    ));
                 }
                 Kind::Int
             }
@@ -1209,29 +1516,68 @@ impl Compiler<'_> {
                 ByteOrder::Big => "big".into(),
             })),
             Expr::Name(n) => self.resolve(n, scope)?.0,
-            Expr::Member(base, name) => CExpr::Member(Box::new(self.expr(base, scope)?), name.as_str().into()),
-            Expr::Index(base, index) => CExpr::Index(Box::new(self.expr(base, scope)?), Box::new(self.expr(index, scope)?)),
-            Expr::Unary(op, inner) => CExpr::Unary(*op, Box::new(self.expr(inner, scope)?)),
-            Expr::Binary(op, a, b) => CExpr::Binary(*op, Box::new(self.expr(a, scope)?), Box::new(self.expr(b, scope)?)),
-            Expr::Cond(c, a, b) => CExpr::Cond(Box::new(self.expr(c, scope)?), Box::new(self.expr(a, scope)?), Box::new(self.expr(b, scope)?)),
-            Expr::Call(Builtin::Sizeof, args) => CExpr::Sizeof(self.field_slot(&args[0], scope, "sizeof")?),
-            Expr::Call(Builtin::Offsetof, args) => CExpr::Offsetof(self.field_slot(&args[0], scope, "offsetof")?),
-            Expr::Call(Builtin::Bytesof, args) => {
-                CExpr::Bytesof(args.iter().map(|a| self.field_slot(a, scope, "bytesof")).collect::<Result<_>>()?)
+            Expr::Member(base, name) => {
+                CExpr::Member(Box::new(self.expr(base, scope)?), name.as_str().into())
             }
-            Expr::Call(b, args) => CExpr::Call(*b, args.iter().map(|a| self.expr(a, scope)).collect::<Result<_>>()?),
-            Expr::Host { function, args } => CExpr::Host(*function, args.iter().map(|a| self.expr(a, scope)).collect::<Result<_>>()?),
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Bytes(_) | Expr::Str(_) | Expr::Variant { .. } => unreachable!("constants are folded above"),
+            Expr::Index(base, index) => CExpr::Index(
+                Box::new(self.expr(base, scope)?),
+                Box::new(self.expr(index, scope)?),
+            ),
+            Expr::Unary(op, inner) => CExpr::Unary(*op, Box::new(self.expr(inner, scope)?)),
+            Expr::Binary(op, a, b) => CExpr::Binary(
+                *op,
+                Box::new(self.expr(a, scope)?),
+                Box::new(self.expr(b, scope)?),
+            ),
+            Expr::Cond(c, a, b) => CExpr::Cond(
+                Box::new(self.expr(c, scope)?),
+                Box::new(self.expr(a, scope)?),
+                Box::new(self.expr(b, scope)?),
+            ),
+            Expr::Call(Builtin::Sizeof, args) => {
+                CExpr::Sizeof(self.field_slot(&args[0], scope, "sizeof")?)
+            }
+            Expr::Call(Builtin::Offsetof, args) => {
+                CExpr::Offsetof(self.field_slot(&args[0], scope, "offsetof")?)
+            }
+            Expr::Call(Builtin::Bytesof, args) => CExpr::Bytesof(
+                args.iter()
+                    .map(|a| self.field_slot(a, scope, "bytesof"))
+                    .collect::<Result<_>>()?,
+            ),
+            Expr::Call(b, args) => CExpr::Call(
+                *b,
+                args.iter()
+                    .map(|a| self.expr(a, scope))
+                    .collect::<Result<_>>()?,
+            ),
+            Expr::Host { function, args } => CExpr::Host(
+                *function,
+                args.iter()
+                    .map(|a| self.expr(a, scope))
+                    .collect::<Result<_>>()?,
+            ),
+            Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Bool(_)
+            | Expr::Bytes(_)
+            | Expr::Str(_)
+            | Expr::Variant { .. } => unreachable!("constants are folded above"),
         })
     }
 }
 
 fn check_int(t: &IntType) -> Result<()> {
     if !(1..=128).contains(&t.bits) {
-        return Err(SchemaError::new(format!("an integer is 1 to 128 bits wide, not {}", t.bits)));
+        return Err(SchemaError::new(format!(
+            "an integer is 1 to 128 bits wide, not {}",
+            t.bits
+        )));
     }
     if t.byte_order.is_some() && (t.bits % 8 != 0 || t.bits == 8) {
-        return Err(SchemaError::new("a byte order applies only to whole-byte integers wider than 8 bits"));
+        return Err(SchemaError::new(
+            "a byte order applies only to whole-byte integers wider than 8 bits",
+        ));
     }
     Ok(())
 }
@@ -1297,7 +1643,9 @@ fn kind_name(k: &Kind) -> String {
         Kind::Struct(_) => "a struct".into(),
         Kind::Array(_) => "an array".into(),
         Kind::Enum(_) => "an enum value".into(),
-        Kind::Ref => "a reference (its object is read later, so expressions cannot look into it)".into(),
+        Kind::Ref => {
+            "a reference (its object is read later, so expressions cannot look into it)".into()
+        }
         Kind::Space => "an address space".into(),
         Kind::Any => "a value".into(),
     }
@@ -1328,7 +1676,10 @@ impl Program {
                 Body::Enum(e) => Some(e.repr.bits as u64),
                 _ => None,
             },
-            Node::Array { element, count: CCount::Exact(n) } => {
+            Node::Array {
+                element,
+                count: CCount::Exact(n),
+            } => {
                 let each = self.fixed_bits_at(element, depth + 1)?;
                 // Elements of a whole number of bytes are laid end to end.
                 if each % 8 != 0 && !self.starts_bit_packed(element) {
@@ -1336,7 +1687,10 @@ impl Program {
                 }
                 Some(each * constant(n)?)
             }
-            Node::Framed { frame: CFrame::Size(n) | CFrame::Padded { size: n, .. }, .. } => constant(n).map(|n| n * 8),
+            Node::Framed {
+                frame: CFrame::Size(n) | CFrame::Padded { size: n, .. },
+                ..
+            } => constant(n).map(|n| n * 8),
             Node::Type { id, .. } => match &self.types[*id].body {
                 Body::Alias(inner) => self.fixed_bits_at(inner, depth + 1),
                 Body::Struct(plan) => {
@@ -1350,7 +1704,10 @@ impl Program {
                                 let f = &plan.fields[*slot];
                                 // Positioned data lies outside the sequence,
                                 // wherever the value puts it.
-                                if f.condition.is_some() || f.align.is_some() || f.position.is_some() {
+                                if f.condition.is_some()
+                                    || f.align.is_some()
+                                    || f.position.is_some()
+                                {
                                     return None;
                                 }
                                 let b = self.fixed_bits_at(&f.node, depth + 1)?;
@@ -1381,13 +1738,19 @@ impl Program {
     pub(crate) fn value_bits(&self, node: &Node, value: &Value) -> Option<u64> {
         match (node, value) {
             (Node::Bytes, Value::Bytes(b)) => Some(b.len() as u64 * 8),
-            (Node::Str(enc), Value::Str(s)) => crate::scalar::encode_text(s, *enc).ok().map(|b| b.len() as u64 * 8),
+            (Node::Str(enc), Value::Str(s)) => crate::scalar::encode_text(s, *enc)
+                .ok()
+                .map(|b| b.len() as u64 * 8),
             (Node::Framed { inner, frame }, _) => match frame {
                 // The value must fill a sized region exactly, so the
                 // region is as large as the value.
                 CFrame::Size(_) => Some(self.value_bits(inner, value)?.div_ceil(8) * 8),
-                CFrame::Prefix(p) => Some(self.fixed_bits(p)? + self.value_bits(inner, value)?.div_ceil(8) * 8),
-                CFrame::Terminated { terminator, .. } => Some(self.value_bits(inner, value)?.div_ceil(8) * 8 + terminator.len() as u64 * 8),
+                CFrame::Prefix(p) => {
+                    Some(self.fixed_bits(p)? + self.value_bits(inner, value)?.div_ceil(8) * 8)
+                }
+                CFrame::Terminated { terminator, .. } => Some(
+                    self.value_bits(inner, value)?.div_ceil(8) * 8 + terminator.len() as u64 * 8,
+                ),
                 _ => self.fixed_bits(node),
             },
             (Node::Array { element, count }, Value::Array(items)) => {
@@ -1417,15 +1780,22 @@ impl Program {
             Node::Int(t) => t.bits % 8 != 0,
             Node::Ref(r) => r.storage.bits % 8 != 0,
             Node::Bits { .. } | Node::Flag => true,
-            Node::Enum { id } => matches!(&self.types[*id].body, Body::Enum(e) if e.packed || e.repr.bits % 8 != 0),
-            Node::Array { element, count } => !matches!(count, CCount::Prefix(_)) && self.starts_bit_packed(element),
+            Node::Enum { id } => {
+                matches!(&self.types[*id].body, Body::Enum(e) if e.packed || e.repr.bits % 8 != 0)
+            }
+            Node::Array { element, count } => {
+                !matches!(count, CCount::Prefix(_)) && self.starts_bit_packed(element)
+            }
             Node::Match { arms, .. } => arms.iter().all(|(_, n)| self.starts_bit_packed(n)),
             Node::Type { id, .. } => match &self.types[*id].body {
                 Body::Alias(inner) => self.starts_bit_packed(inner),
                 Body::Struct(plan) => match plan.members.first() {
                     Some(MemberPlan::Field(slot)) => {
                         let f = &plan.fields[*slot];
-                        f.condition.is_none() && f.position.is_none() && f.align.is_none() && self.starts_bit_packed(&f.node)
+                        f.condition.is_none()
+                            && f.position.is_none()
+                            && f.align.is_none()
+                            && self.starts_bit_packed(&f.node)
                     }
                     _ => false,
                 },

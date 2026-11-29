@@ -24,13 +24,19 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use binal_core::{Entry, Error, ErrorKind, Host, HostScope, HostValue, Limits, Phase, Program, SchemaError, StructValue, Value};
+use binal_core::{
+    Entry, Error, ErrorKind, Host, HostScope, HostValue, Limits, Phase, Program, SchemaError,
+    StructValue, Value,
+};
 use num_bigint::BigInt;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple, PyType};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+    PyType,
+};
 
 /// Python classes bound to schema types.
 #[derive(Default)]
@@ -53,22 +59,45 @@ struct Format {
 
 fn errors_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
     static MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
-    MODULE.get_or_try_init(py, || Ok(py.import("binal.errors")?.unbind())).map(|m| m.bind(py))
+    MODULE
+        .get_or_try_init(py, || Ok(py.import("binal.errors")?.unbind()))
+        .map(|m| m.bind(py))
 }
 
 fn enum_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     static ENUM: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-    ENUM.get_or_try_init(py, || Ok(py.import("enum")?.getattr("Enum")?.cast_into::<PyType>()?.unbind())).map(|t| t.bind(py))
+    ENUM.get_or_try_init(py, || {
+        Ok(py
+            .import("enum")?
+            .getattr("Enum")?
+            .cast_into::<PyType>()?
+            .unbind())
+    })
+    .map(|t| t.bind(py))
 }
 
 fn flag_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     static FLAG: PyOnceLock<Py<PyType>> = PyOnceLock::new();
-    FLAG.get_or_try_init(py, || Ok(py.import("enum")?.getattr("Flag")?.cast_into::<PyType>()?.unbind())).map(|t| t.bind(py))
+    FLAG.get_or_try_init(py, || {
+        Ok(py
+            .import("enum")?
+            .getattr("Flag")?
+            .cast_into::<PyType>()?
+            .unbind())
+    })
+    .map(|t| t.bind(py))
 }
 
 fn object_new(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     static NEW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    NEW.get_or_try_init(py, || Ok(py.import("builtins")?.getattr("object")?.getattr("__new__")?.unbind())).map(|f| f.bind(py))
+    NEW.get_or_try_init(py, || {
+        Ok(py
+            .import("builtins")?
+            .getattr("object")?
+            .getattr("__new__")?
+            .unbind())
+    })
+    .map(|f| f.bind(py))
 }
 
 fn schema_error(py: Python<'_>, e: &SchemaError, source: Option<&str>) -> PyErr {
@@ -76,7 +105,10 @@ fn schema_error(py: Python<'_>, e: &SchemaError, source: Option<&str>) -> PyErr 
         Some(src) => e.render(src),
         None => e.message.clone(),
     };
-    match errors_module(py).and_then(|m| m.getattr("SchemaError")).and_then(|cls| cls.call1((message,))) {
+    match errors_module(py)
+        .and_then(|m| m.getattr("SchemaError"))
+        .and_then(|cls| cls.call1((message,)))
+    {
         Ok(exc) => PyErr::from_value(exc),
         Err(err) => err,
     }
@@ -133,9 +165,13 @@ fn data_error(py: Python<'_>, e: &Error) -> PyErr {
             }
             // The value does not fit the schema: it is invalid.
             // The value has the right shape but breaks a rule: invalid.
-            (Phase::Encode, ErrorKind::Constraint(_) | ErrorKind::RegionMismatch { .. } | ErrorKind::Mismatch { .. } | ErrorKind::CheckFailed(_)) => {
-                "ValidationError"
-            }
+            (
+                Phase::Encode,
+                ErrorKind::Constraint(_)
+                | ErrorKind::RegionMismatch { .. }
+                | ErrorKind::Mismatch { .. }
+                | ErrorKind::CheckFailed(_),
+            ) => "ValidationError",
             // The wrong shape of value, or a failed conversion: it cannot
             // be encoded.
             (Phase::Encode, _) => "EncodeError",
@@ -143,7 +179,11 @@ fn data_error(py: Python<'_>, e: &Error) -> PyErr {
         let message = match &e.kind {
             // Name the limit as `binal.Limits` does.
             ErrorKind::Limit { limit, max, actual } => {
-                let name = if *limit == "max_input_size" { "max_model_size" } else { limit };
+                let name = if *limit == "max_input_size" {
+                    "max_model_size"
+                } else {
+                    limit
+                };
                 format!("{actual} exceeds the limit {name} = {max}")
             }
             _ => e.reason(),
@@ -193,7 +233,12 @@ fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'p
         Value::Enum(e) => match (e.ty.as_deref().and_then(|t| b.classes.get(t)), &e.variant) {
             (Some(cls), Some(_)) => cls.bind(py).call1((e.value,))?,
             // A flag combination names no single variant but is a member.
-            (Some(cls), None) if cls.bind(py).cast::<PyType>().is_ok_and(|t| t.is_subclass(&flag_type(py).expect("enum.Flag")).unwrap_or(false)) => {
+            (Some(cls), None)
+                if cls.bind(py).cast::<PyType>().is_ok_and(|t| {
+                    t.is_subclass(&flag_type(py).expect("enum.Flag"))
+                        .unwrap_or(false)
+                }) =>
+            {
                 cls.bind(py).call1((e.value,))?
             }
             (None, Some(name)) => PyString::new(py, name).into_any(),
@@ -206,7 +251,12 @@ fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'p
         },
         // `decode` replaces references by their objects; documents,
         // which keep them, are not exposed to Python yet.
-        Value::Ref(id) => return Err(PyTypeError::new_err(format!("unexpected reference @{}", id.0))),
+        Value::Ref(id) => {
+            return Err(PyTypeError::new_err(format!(
+                "unexpected reference @{}",
+                id.0
+            )));
+        }
         Value::None => py.None().into_bound(py),
     })
 }
@@ -228,10 +278,21 @@ fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
         let value = from_python(&obj.getattr("value")?, b)?;
         // A member of a bound enum stays a typed enum value, so it comes
         // back as the same member.
-        if let (Some(ty), Some(raw)) = (b.enums.get(&(obj.get_type().as_ptr() as usize)), value.as_int()) {
+        if let (Some(ty), Some(raw)) = (
+            b.enums.get(&(obj.get_type().as_ptr() as usize)),
+            value.as_int(),
+        ) {
             let name = obj.getattr("name")?;
-            let variant = name.cast::<PyString>().ok().map(|n| n.to_str().map(Arc::from)).transpose()?;
-            return Ok(Value::Enum(binal_core::EnumValue { value: raw, variant, ty: Some(ty.clone()) }));
+            let variant = name
+                .cast::<PyString>()
+                .ok()
+                .map(|n| n.to_str().map(Arc::from))
+                .transpose()?;
+            return Ok(Value::Enum(binal_core::EnumValue {
+                value: raw,
+                variant,
+                ty: Some(ty.clone()),
+            }));
         }
         return Ok(value);
     }
@@ -240,7 +301,11 @@ fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
             Ok(i) => Value::Int(i),
             Err(_) => {
                 let text = obj.str()?;
-                Value::from_bigint(text.to_str()?.parse::<BigInt>().map_err(|e| PyTypeError::new_err(e.to_string()))?)
+                Value::from_bigint(
+                    text.to_str()?
+                        .parse::<BigInt>()
+                        .map_err(|e| PyTypeError::new_err(e.to_string()))?,
+                )
             }
         });
     }
@@ -258,12 +323,18 @@ fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
         return Ok(Value::bytes(data));
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        return Ok(Value::Array(list.iter().map(|item| from_python(&item, b)).collect::<PyResult<_>>()?));
+        return Ok(Value::Array(
+            list.iter()
+                .map(|item| from_python(&item, b))
+                .collect::<PyResult<_>>()?,
+        ));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
         let mut s = StructValue::new();
         for (k, v) in dict.iter() {
-            let key = k.cast::<PyString>().map_err(|_| PyTypeError::new_err("struct field names are strings"))?;
+            let key = k
+                .cast::<PyString>()
+                .map_err(|_| PyTypeError::new_err("struct field names are strings"))?;
             s.insert(key.to_str()?, from_python(&v, b)?);
         }
         return Ok(Value::Struct(s));
@@ -298,14 +369,29 @@ struct PyHost {
 
 impl PyHost {
     /// Call the host; `keep` keeps the result as a Python object.
-    fn call(&self, method: &str, keep: bool, build: impl for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>>) -> Result<Value, String> {
+    fn call(
+        &self,
+        method: &str,
+        keep: bool,
+        build: impl for<'py> FnOnce(Python<'py>) -> PyResult<Bound<'py, PyTuple>>,
+    ) -> Result<Value, String> {
         Python::attach(|py| {
-            let result = build(py).and_then(|args| self.obj.bind(py).call_method1(method, args)).and_then(|r| if keep { Ok(host(&r)) } else { from_python(&r, &self.bindings) });
+            let result = build(py)
+                .and_then(|args| self.obj.bind(py).call_method1(method, args))
+                .and_then(|r| {
+                    if keep {
+                        Ok(host(&r))
+                    } else {
+                        from_python(&r, &self.bindings)
+                    }
+                });
             result.map_err(|e| {
                 let message = e.value(py).to_string();
                 // A binal error from the host is re-raised as itself;
                 // anything else becomes the runtime's error, with a path.
-                let binal = errors_module(py).and_then(|m| m.getattr("BinalError")).is_ok_and(|cls| e.is_instance(py, &cls));
+                let binal = errors_module(py)
+                    .and_then(|m| m.getattr("BinalError"))
+                    .is_ok_and(|cls| e.is_instance(py, &cls));
                 *self.raised.lock().unwrap() = Some((e, binal));
                 message
             })
@@ -329,23 +415,54 @@ impl PyHost {
 }
 
 impl Host for PyHost {
-    fn evaluate(&self, function: u32, args: Vec<Value>, scope: &HostScope) -> Result<Value, String> {
+    fn evaluate(
+        &self,
+        function: u32,
+        args: Vec<Value>,
+        scope: &HostScope,
+    ) -> Result<Value, String> {
         self.call("evaluate", false, |py| {
-            let args = PyList::new(py, args.iter().map(|a| to_python(py, a, &self.bindings)).collect::<PyResult<Vec<_>>>()?)?;
-            PyTuple::new(py, [function.into_pyobject(py)?.into_any(), args.into_any(), self.scope(py, scope)?.into_any()])
+            let args = PyList::new(
+                py,
+                args.iter()
+                    .map(|a| to_python(py, a, &self.bindings))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )?;
+            PyTuple::new(
+                py,
+                [
+                    function.into_pyobject(py)?.into_any(),
+                    args.into_any(),
+                    self.scope(py, scope)?.into_any(),
+                ],
+            )
         })
     }
 
     fn decode(&self, codec: u32, stored: Value, scope: &HostScope) -> Result<Value, String> {
         // A decoded host value stays a Python object.
         self.call("decode", true, |py| {
-            PyTuple::new(py, [codec.into_pyobject(py)?.into_any(), to_python(py, &stored, &self.bindings)?, self.scope(py, scope)?.into_any()])
+            PyTuple::new(
+                py,
+                [
+                    codec.into_pyobject(py)?.into_any(),
+                    to_python(py, &stored, &self.bindings)?,
+                    self.scope(py, scope)?.into_any(),
+                ],
+            )
         })
     }
 
     fn encode(&self, codec: u32, value: &Value, scope: &HostScope) -> Result<Value, String> {
         self.call("encode", false, |py| {
-            PyTuple::new(py, [codec.into_pyobject(py)?.into_any(), to_python(py, value, &self.bindings)?, self.scope(py, scope)?.into_any()])
+            PyTuple::new(
+                py,
+                [
+                    codec.into_pyobject(py)?.into_any(),
+                    to_python(py, value, &self.bindings)?,
+                    self.scope(py, scope)?.into_any(),
+                ],
+            )
         })
     }
 }
@@ -375,17 +492,34 @@ fn input(data: &Bound<'_, PyAny>, offset: usize) -> PyResult<bytes::Bytes> {
         bytes::Bytes::from(copied)
     };
     if offset > bytes.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!("offset {offset} is past the end of the {}-byte input", bytes.len())));
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "offset {offset} is past the end of the {}-byte input",
+            bytes.len()
+        )));
     }
     Ok(bytes.slice(offset..))
 }
 
 impl Format {
-    fn entry<'a>(&'a self, py: Python<'_>, type_name: &str, args: &Bound<'_, PyTuple>, limits: Option<&Bound<'_, PyAny>>) -> PyResult<Entry<'a>> {
-        let mut entry = self.program.entry(type_name).map_err(|e| schema_error(py, &e, None))?;
+    fn entry<'a>(
+        &'a self,
+        py: Python<'_>,
+        type_name: &str,
+        args: &Bound<'_, PyTuple>,
+        limits: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Entry<'a>> {
+        let mut entry = self
+            .program
+            .entry(type_name)
+            .map_err(|e| schema_error(py, &e, None))?;
         if !args.is_empty() {
-            let values = args.iter().map(|a| from_python(&a, &self.bindings)).collect::<PyResult<Vec<_>>>()?;
-            entry = entry.with_args(values).map_err(|e| schema_error(py, &e, None))?;
+            let values = args
+                .iter()
+                .map(|a| from_python(&a, &self.bindings))
+                .collect::<PyResult<Vec<_>>>()?;
+            entry = entry
+                .with_args(values)
+                .map_err(|e| schema_error(py, &e, None))?;
         }
         if let Some(h) = &self.host {
             entry = entry.with_host(h.clone());
@@ -413,7 +547,8 @@ impl Format {
     /// Compile `.binal` schema text.
     #[new]
     fn new(py: Python<'_>, source: &str) -> PyResult<Self> {
-        let program = Program::from_source(source).map_err(|e| schema_error(py, &e, Some(source)))?;
+        let program =
+            Program::from_source(source).map_err(|e| schema_error(py, &e, Some(source)))?;
         Ok(Format {
             program: Arc::new(program),
             bindings: Arc::default(),
@@ -427,7 +562,12 @@ impl Format {
     /// evaluates the schema's host functions and conversions.
     #[staticmethod]
     #[pyo3(signature = (json, *, classes = None, host = None))]
-    fn from_json(py: Python<'_>, json: &str, classes: Option<&Bound<'_, PyDict>>, host: Option<Py<PyAny>>) -> PyResult<Self> {
+    fn from_json(
+        py: Python<'_>,
+        json: &str,
+        classes: Option<&Bound<'_, PyDict>>,
+        host: Option<Py<PyAny>>,
+    ) -> PyResult<Self> {
         let program = Program::from_json(json).map_err(|e| schema_error(py, &e, None))?;
         let mut bindings = Bindings::default();
         if let Some(classes) = classes {
@@ -436,10 +576,21 @@ impl Format {
                 if let Ok(pair) = binding.cast::<PyTuple>() {
                     let cls = pair.get_item(0)?;
                     let fields: Vec<String> = pair.get_item(1)?.extract()?;
-                    bindings.models.insert(cls.as_ptr() as usize, (name.clone(), fields.iter().map(|f| PyString::new(py, f).unbind()).collect()));
+                    bindings.models.insert(
+                        cls.as_ptr() as usize,
+                        (
+                            name.clone(),
+                            fields
+                                .iter()
+                                .map(|f| PyString::new(py, f).unbind())
+                                .collect(),
+                        ),
+                    );
                     bindings.classes.insert(name, cls.unbind());
                 } else {
-                    bindings.enums.insert(binding.as_ptr() as usize, Arc::from(name.as_str()));
+                    bindings
+                        .enums
+                        .insert(binding.as_ptr() as usize, Arc::from(name.as_str()));
                     bindings.classes.insert(name, binding.unbind());
                 }
             }
@@ -488,7 +639,9 @@ impl Format {
     ) -> PyResult<Bound<'py, PyAny>> {
         let entry = self.entry(py, type_name, args, limits)?;
         let data = input(data, offset)?;
-        let value = py.detach(|| entry.decode(data)).map_err(|e| self.fail(py, &e))?;
+        let value = py
+            .detach(|| entry.decode(data))
+            .map_err(|e| self.fail(py, &e))?;
         to_python(py, &value, &self.bindings)
     }
 
@@ -506,7 +659,9 @@ impl Format {
     ) -> PyResult<(Bound<'py, PyAny>, u64)> {
         let entry = self.entry(py, type_name, args, limits)?;
         let data = input(data, offset)?;
-        let (value, consumed) = py.detach(|| entry.decode_prefix(data)).map_err(|e| self.fail(py, &e))?;
+        let (value, consumed) = py
+            .detach(|| entry.decode_prefix(data))
+            .map_err(|e| self.fail(py, &e))?;
         Ok((to_python(py, &value, &self.bindings)?, consumed))
     }
 
@@ -524,7 +679,9 @@ impl Format {
     ) -> PyResult<(Bound<'py, PyAny>, u64, Bound<'py, PyDict>)> {
         let entry = self.entry(py, type_name, args, limits)?;
         let data = input(data, offset)?;
-        let (value, consumed, spans) = py.detach(|| entry.decode_prefix_spans(data)).map_err(|e| self.fail(py, &e))?;
+        let (value, consumed, spans) = py
+            .detach(|| entry.decode_prefix_spans(data))
+            .map_err(|e| self.fail(py, &e))?;
         let dict = PyDict::new(py);
         for s in spans {
             dict.set_item(s.path, (s.start_bit, s.end_bit))?;
@@ -544,7 +701,9 @@ impl Format {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let entry = self.entry(py, type_name, args, limits)?;
         let value = from_python(value, &self.bindings)?;
-        let bytes = py.detach(|| entry.encode(&value)).map_err(|e| self.fail(py, &e))?;
+        let bytes = py
+            .detach(|| entry.encode(&value))
+            .map_err(|e| self.fail(py, &e))?;
         Ok(PyBytes::new(py, &bytes))
     }
 
@@ -561,8 +720,16 @@ impl Format {
     ) -> PyResult<(Bound<'py, PyBytes>, Vec<(String, u64, u64)>)> {
         let entry = self.entry(py, type_name, args, limits)?;
         let value = from_python(value, &self.bindings)?;
-        let (bytes, spans) = py.detach(|| entry.encode_with_layout(&value)).map_err(|e| self.fail(py, &e))?;
-        Ok((PyBytes::new(py, &bytes), spans.into_iter().map(|s| (s.path, s.start_bit, s.end_bit)).collect()))
+        let (bytes, spans) = py
+            .detach(|| entry.encode_with_layout(&value))
+            .map_err(|e| self.fail(py, &e))?;
+        Ok((
+            PyBytes::new(py, &bytes),
+            spans
+                .into_iter()
+                .map(|s| (s.path, s.start_bit, s.end_bit))
+                .collect(),
+        ))
     }
 
     /// Encode `value` over `base`: bytes the schema does not describe
@@ -580,13 +747,19 @@ impl Format {
         let entry = self.entry(py, type_name, args, limits)?;
         let base = input(base, 0)?;
         let value = from_python(value, &self.bindings)?;
-        let bytes = py.detach(|| entry.encode_over(&base, &value)).map_err(|e| self.fail(py, &e))?;
+        let bytes = py
+            .detach(|| entry.encode_over(&base, &value))
+            .map_err(|e| self.fail(py, &e))?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     /// The encoded size in bytes if every value of `type_name` has the same size.
     fn fixed_size(&self, py: Python<'_>, type_name: &str) -> PyResult<Option<u64>> {
-        Ok(self.program.entry(type_name).map_err(|e| schema_error(py, &e, None))?.fixed_size())
+        Ok(self
+            .program
+            .entry(type_name)
+            .map_err(|e| schema_error(py, &e, None))?
+            .fixed_size())
     }
 
     fn __repr__(&self) -> String {

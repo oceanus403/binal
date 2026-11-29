@@ -9,12 +9,18 @@ pub(crate) fn decode(codec: Codec, data: &[u8], limit: u64) -> Result<Vec<u8>, S
     let mut out = Vec::new();
     let read = match codec {
         Codec::Reverse => return Ok(data.iter().rev().copied().collect()),
-        Codec::Deflate => flate2::read::DeflateDecoder::new(data).take(limit + 1).read_to_end(&mut out),
-        Codec::Zlib => flate2::read::ZlibDecoder::new(data).take(limit + 1).read_to_end(&mut out),
+        Codec::Deflate => flate2::read::DeflateDecoder::new(data)
+            .take(limit + 1)
+            .read_to_end(&mut out),
+        Codec::Zlib => flate2::read::ZlibDecoder::new(data)
+            .take(limit + 1)
+            .read_to_end(&mut out),
     };
     read.map_err(|e| format!("cannot decompress the space: {e}"))?;
     if out.len() as u64 > limit {
-        return Err(format!("the decompressed space exceeds the limit max_input_size = {limit}"));
+        return Err(format!(
+            "the decompressed space exceeds the limit max_input_size = {limit}"
+        ));
     }
     Ok(out)
 }

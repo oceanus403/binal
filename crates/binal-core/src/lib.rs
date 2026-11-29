@@ -42,11 +42,11 @@ mod value;
 use bytes::Bytes;
 
 pub use compile::{Program, compile};
+pub use decode::Object;
 pub use error::{Error, ErrorKind, Limits, Phase, SchemaError};
+pub use eval::{Host, HostScope};
 pub use parse::parse;
 pub use schema::Schema;
-pub use decode::Object;
-pub use eval::{Host, HostScope};
 pub use value::{EnumValue, HostValue, ObjectId, StructValue, Value};
 
 use compile::TypeId;
@@ -60,7 +60,8 @@ impl Program {
 
     /// Compile a schema in its JSON form.
     pub fn from_json(json: &str) -> Result<Program, SchemaError> {
-        let schema: Schema = serde_json::from_str(json).map_err(|e| SchemaError::new(format!("invalid schema JSON: {e}")))?;
+        let schema: Schema = serde_json::from_str(json)
+            .map_err(|e| SchemaError::new(format!("invalid schema JSON: {e}")))?;
         compile(&schema)
     }
 
@@ -68,10 +69,15 @@ impl Program {
     pub fn entry(&self, name: &str) -> Result<Entry<'_>, SchemaError> {
         let id = self.type_id(name).ok_or_else(|| {
             let known: Vec<&str> = self.type_names().collect();
-            SchemaError::new(format!("the schema has no type `{name}`; it defines: {}", known.join(", ")))
+            SchemaError::new(format!(
+                "the schema has no type `{name}`; it defines: {}",
+                known.join(", ")
+            ))
         })?;
         if let compile::Body::Enum(_) = self.types[id].body {
-            return Err(SchemaError::new(format!("`{name}` is an enum; decode a struct that contains it")));
+            return Err(SchemaError::new(format!(
+                "`{name}` is an enum; decode a struct that contains it"
+            )));
         }
         Ok(Entry {
             program: self,
@@ -132,7 +138,12 @@ impl<'p> Entry<'p> {
                 }
             };
             if !ok {
-                return Err(SchemaError::new(format!("argument `{}` must be {:?}, not {}", param.name, param.kind, arg.kind())));
+                return Err(SchemaError::new(format!(
+                    "argument `{}` must be {:?}, not {}",
+                    param.name,
+                    param.kind,
+                    arg.kind()
+                )));
             }
         }
         self.args = args;
@@ -156,7 +167,11 @@ impl<'p> Entry<'p> {
         if self.args.len() != ty.params.len() {
             return Err(Error::new(
                 phase,
-                ErrorKind::Unsupported(format!("type `{}` needs {} argument(s); supply them with `with_args`", ty.name, ty.params.len())),
+                ErrorKind::Unsupported(format!(
+                    "type `{}` needs {} argument(s); supply them with `with_args`",
+                    ty.name,
+                    ty.params.len()
+                )),
             ));
         }
         Ok(())
@@ -173,7 +188,10 @@ impl<'p> Entry<'p> {
         if consumed != len {
             return Err(Error::new(
                 Phase::Decode,
-                ErrorKind::Invalid(format!("{} bytes follow the end of the value", len - consumed)),
+                ErrorKind::Invalid(format!(
+                    "{} bytes follow the end of the value",
+                    len - consumed
+                )),
             )
             .at(consumed));
         }
@@ -193,7 +211,10 @@ impl<'p> Entry<'p> {
 
     /// Like [`Entry::decode_prefix`], also reporting where each field of
     /// the root struct was read.
-    pub fn decode_prefix_spans(&self, data: impl Into<Bytes>) -> Result<(Value, u64, Vec<FieldSpan>), Error> {
+    pub fn decode_prefix_spans(
+        &self,
+        data: impl Into<Bytes>,
+    ) -> Result<(Value, u64, Vec<FieldSpan>), Error> {
         let mut doc = self.open(data)?;
         let root = std::mem::replace(&mut doc.root, Value::None);
         let value = doc.decoder.expand(root)?;
@@ -202,7 +223,11 @@ impl<'p> Entry<'p> {
             .decoder
             .root_spans
             .iter()
-            .map(|(name, start_bit, end_bit)| FieldSpan { path: name.to_string(), start_bit: *start_bit, end_bit: *end_bit })
+            .map(|(name, start_bit, end_bit)| FieldSpan {
+                path: name.to_string(),
+                start_bit: *start_bit,
+                end_bit: *end_bit,
+            })
             .collect();
         Ok((value, doc.decoder.extent(), spans))
     }
@@ -211,7 +236,8 @@ impl<'p> Entry<'p> {
     /// when asked for, through the [`Document`].
     pub fn open(&self, data: impl Into<Bytes>) -> Result<Document<'p>, Error> {
         self.check_args(Phase::Decode)?;
-        let mut decoder = decode::Decoder::new(self.program, data.into(), self.limits).with_host(self.host.clone());
+        let mut decoder = decode::Decoder::new(self.program, data.into(), self.limits)
+            .with_host(self.host.clone());
         let root = decoder.decode_root(self.id, self.args.clone())?;
         Ok(Document { decoder, root })
     }
@@ -220,7 +246,8 @@ impl<'p> Entry<'p> {
     /// allocated; equal objects of one type in one space are stored once.
     pub fn encode(&self, value: &Value) -> Result<Vec<u8>, Error> {
         self.check_args(Phase::Encode)?;
-        let mut encoder = encode::Encoder::new(self.program, self.limits).with_host(self.host.clone());
+        let mut encoder =
+            encode::Encoder::new(self.program, self.limits).with_host(self.host.clone());
         encoder.encode_root(self.id, self.args.clone(), value)?;
         Ok(encoder.into_bytes())
     }
@@ -231,7 +258,8 @@ impl<'p> Entry<'p> {
     /// always agrees with the bytes.
     pub fn encode_with_layout(&self, value: &Value) -> Result<(Vec<u8>, Vec<FieldSpan>), Error> {
         self.check_args(Phase::Encode)?;
-        let mut encoder = encode::Encoder::new(self.program, self.limits).with_host(self.host.clone());
+        let mut encoder =
+            encode::Encoder::new(self.program, self.limits).with_host(self.host.clone());
         encoder.layout = Some(Vec::new());
         encoder.encode_root(self.id, self.args.clone(), value)?;
         let spans = encoder
@@ -239,7 +267,11 @@ impl<'p> Entry<'p> {
             .take()
             .unwrap_or_default()
             .into_iter()
-            .map(|(path, start_bit, end_bit)| FieldSpan { path, start_bit, end_bit })
+            .map(|(path, start_bit, end_bit)| FieldSpan {
+                path,
+                start_bit,
+                end_bit,
+            })
             .collect();
         Ok((encoder.into_bytes(), spans))
     }
@@ -260,10 +292,15 @@ impl<'p> Entry<'p> {
         document.resolve_all()?;
         let d = &document.decoder;
         let objects = (0..d.object_count())
-            .map(|i| d.object(i).map(|o| (o.value.clone(), (o.space, o.address, o.size))))
+            .map(|i| {
+                d.object(i)
+                    .map(|o| (o.value.clone(), (o.space, o.address, o.size)))
+            })
             .collect();
         let canonical = (0..d.object_count()).map(|i| d.canonical(i)).collect();
-        let spaces = (0..d.space_count()).map(|i| (d.space_key(i).clone(), i)).collect();
+        let spaces = (0..d.space_count())
+            .map(|i| (d.space_key(i).clone(), i))
+            .collect();
         let contents = (0..d.space_count())
             .map(|i| {
                 let (content, stored) = d.space_bytes(i);
@@ -271,8 +308,16 @@ impl<'p> Entry<'p> {
             })
             .collect();
         let positions = d.positions().clone();
-        let document_objects = encode::DocumentObjects { objects, canonical, spaces, positions, contents };
-        let mut encoder = encode::Encoder::new(self.program, self.limits).with_host(self.host.clone()).with_document(document_objects);
+        let document_objects = encode::DocumentObjects {
+            objects,
+            canonical,
+            spaces,
+            positions,
+            contents,
+        };
+        let mut encoder = encode::Encoder::new(self.program, self.limits)
+            .with_host(self.host.clone())
+            .with_document(document_objects);
         encoder.encode_root(self.id, self.args.clone(), &document.root)?;
         Ok(encoder.into_bytes())
     }
@@ -285,7 +330,8 @@ impl<'p> Entry<'p> {
     pub fn encode_over(&self, base: &[u8], value: &Value) -> Result<Vec<u8>, Error> {
         self.check_args(Phase::Encode)?;
         let writer = io::Writer::over(base.to_vec(), self.limits.max_input_size);
-        let mut encoder = encode::Encoder::with_writer(self.program, self.limits, writer).with_host(self.host.clone());
+        let mut encoder = encode::Encoder::with_writer(self.program, self.limits, writer)
+            .with_host(self.host.clone());
         encoder.encode_root(self.id, self.args.clone(), value)?;
         Ok(encoder.into_bytes())
     }
@@ -350,7 +396,10 @@ impl Document<'_> {
 
     fn object_id(&mut self, id: ObjectId) -> Result<usize, Error> {
         if id.0 >= self.decoder.object_count() {
-            return Err(Error::new(Phase::Decode, ErrorKind::Invalid(format!("@{} is not an object of this document", id.0))));
+            return Err(Error::new(
+                Phase::Decode,
+                ErrorKind::Invalid(format!("@{} is not an object of this document", id.0)),
+            ));
         }
         self.decoder.resolve(id.0)
     }

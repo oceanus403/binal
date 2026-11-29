@@ -111,7 +111,10 @@ pub enum Member {
     BitOrder(BitOrder),
     /// A named value computed from earlier fields: zero bytes, not part
     /// of the decoded value, and readable by later expressions.
-    Let { name: String, value: Expr },
+    Let {
+        name: String,
+        value: Expr,
+    },
     /// Move the cursor to this absolute position; the fields that
     /// follow are read from there. When encoding, a position that is not
     /// known yet leaves the cursor where it is, and whatever computes
@@ -205,7 +208,10 @@ pub struct IntType {
 pub enum Type {
     Int(IntType),
     /// A bit field whose width is computed.
-    Bits { width: Expr, signed: bool },
+    Bits {
+        width: Expr,
+        signed: bool,
+    },
     Float {
         format: FloatFormat,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,9 +237,15 @@ pub enum Type {
         args: Vec<Expr>,
     },
     /// The type is selected by a value.
-    Match { selector: Expr, arms: Vec<Arm> },
+    Match {
+        selector: Expr,
+        arms: Vec<Arm>,
+    },
     /// The inner type is decoded within a byte region.
-    Framed { inner: Box<Type>, frame: Frame },
+    Framed {
+        inner: Box<Type>,
+        frame: Frame,
+    },
     /// The bytes of the enclosing region, passed through `codec` when one
     /// is given, form a new address space in which `inner` is read:
     /// positions and references inside are relative to it.
@@ -255,7 +267,10 @@ pub enum Type {
     /// A value the host (a language binding) converts to and from its
     /// `storage` type: a host object such as a `uuid.UUID`. A schema
     /// with host conversions is not portable.
-    Host { codec: u32, storage: Box<Type> },
+    Host {
+        codec: u32,
+        storage: Box<Type>,
+    },
 }
 
 /// A reference to an object of a named type.
@@ -309,7 +324,12 @@ pub enum Piece {
     /// each contributes its `content` bytes, and its `next` reference
     /// points to the following one (null ends the chain). Encoding fills
     /// the chain in pieces of `chunk` bytes.
-    Follow { field: String, content: String, next: String, chunk: Expr },
+    Follow {
+        field: String,
+        content: String,
+        next: String,
+        chunk: Expr,
+    },
 }
 
 /// A reversible transformation of a space's bytes.
@@ -506,7 +526,10 @@ pub enum Expr {
     /// A field, parameter, or (inside `until`) the element `it`.
     Name(String),
     /// `Enum.variant`.
-    Variant { ty: String, variant: String },
+    Variant {
+        ty: String,
+        variant: String,
+    },
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Unary(UnaryOp, Box<Expr>),
@@ -516,7 +539,10 @@ pub enum Expr {
     Call(Builtin, Vec<Expr>),
     /// A function the host (a language binding) evaluates with these
     /// arguments, the fields read so far, and the parameters. Not portable.
-    Host { function: u32, args: Vec<Expr> },
+    Host {
+        function: u32,
+        args: Vec<Expr>,
+    },
     Float(f64),
 }
 
@@ -632,7 +658,11 @@ impl Builtin {
     }
 
     pub fn name(self) -> &'static str {
-        Self::ALL.iter().find(|(_, b)| *b == self).map(|(n, _)| *n).unwrap()
+        Self::ALL
+            .iter()
+            .find(|(_, b)| *b == self)
+            .map(|(n, _)| *n)
+            .unwrap()
     }
 }
 

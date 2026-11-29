@@ -33,10 +33,15 @@ impl SchemaError {
         };
         let start = span.start.min(source.len());
         let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = source[start..].find('\n').map_or(source.len(), |i| start + i);
+        let line_end = source[start..]
+            .find('\n')
+            .map_or(source.len(), |i| start + i);
         let line_no = source[..start].matches('\n').count() + 1;
         let col = source[line_start..start].chars().count() + 1;
-        let width = source[start..span.end.clamp(start, line_end)].chars().count().max(1);
+        let width = source[start..span.end.clamp(start, line_end)]
+            .chars()
+            .count()
+            .max(1);
         format!(
             "error: {}\n  --> {line_no}:{col}\n   |\n   | {}\n   | {}{}",
             self.message,
@@ -79,7 +84,11 @@ pub enum ErrorKind {
     /// A `where` condition is false.
     CheckFailed(String),
     /// A resource limit was exceeded.
-    Limit { limit: &'static str, max: u64, actual: u64 },
+    Limit {
+        limit: &'static str,
+        max: u64,
+        actual: u64,
+    },
     /// The value given to the encoder is not of the shape the schema
     /// needs: the wrong kind of value, an unknown field, the wrong
     /// alternative.
@@ -134,15 +143,23 @@ impl Error {
     pub fn reason(&self) -> String {
         match &self.kind {
             ErrorKind::UnexpectedEnd { needed, available } => {
-                format!("input ends too early: {needed} bytes are needed here and {available} remain")
+                format!(
+                    "input ends too early: {needed} bytes are needed here and {available} remain"
+                )
             }
             ErrorKind::RegionMismatch { expected, actual } => {
                 format!("the value covers {actual} bytes of its {expected}-byte region")
             }
-            ErrorKind::Invalid(message) | ErrorKind::WrongValue(message) | ErrorKind::Constraint(message) => message.clone(),
-            ErrorKind::Mismatch { expected, actual } => format!("expected {expected}, found {actual}"),
+            ErrorKind::Invalid(message)
+            | ErrorKind::WrongValue(message)
+            | ErrorKind::Constraint(message) => message.clone(),
+            ErrorKind::Mismatch { expected, actual } => {
+                format!("expected {expected}, found {actual}")
+            }
             ErrorKind::CheckFailed(condition) => format!("check `{condition}` failed"),
-            ErrorKind::Limit { limit, max, actual } => format!("{actual} exceeds the limit {limit} = {max}"),
+            ErrorKind::Limit { limit, max, actual } => {
+                format!("{actual} exceeds the limit {limit} = {max}")
+            }
             ErrorKind::Unsupported(message) => format!("unsupported: {message}"),
         }
     }

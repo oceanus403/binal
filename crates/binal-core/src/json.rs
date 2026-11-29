@@ -32,16 +32,28 @@ impl Value {
         match self {
             Value::Int(v) => number(&v.to_string()),
             Value::BigInt(v) => number(&v.to_string()),
-            Value::Float(f) if f.is_finite() => Number::from_f64(*f).map_or(Json::Null, Json::Number),
+            Value::Float(f) if f.is_finite() => {
+                Number::from_f64(*f).map_or(Json::Null, Json::Number)
+            }
             Value::Float(f) => {
-                let text = if f.is_nan() { "nan" } else if *f > 0.0 { "inf" } else { "-inf" };
+                let text = if f.is_nan() {
+                    "nan"
+                } else if *f > 0.0 {
+                    "inf"
+                } else {
+                    "-inf"
+                };
                 tagged("$float", text.into())
             }
             Value::Bool(b) => Json::Bool(*b),
             Value::Bytes(b) => tagged("$hex", b.iter().map(|x| format!("{x:02x}")).collect()),
             Value::Str(s) => Json::String(s.clone()),
             Value::Array(items) => Json::Array(items.iter().map(Value::to_json).collect()),
-            Value::Struct(s) => Json::Object(s.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect()),
+            Value::Struct(s) => Json::Object(
+                s.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_json()))
+                    .collect(),
+            ),
             Value::Enum(e) => match &e.variant {
                 Some(name) => Json::String(name.to_string()),
                 None => number(&e.value.to_string()),
@@ -70,11 +82,18 @@ impl Value {
                 if text.contains(['.', 'e', 'E']) {
                     Value::Float(text.parse().map_err(|_| format!("invalid number {text}"))?)
                 } else {
-                    Value::from_bigint(BigInt::from_str(&text).map_err(|_| format!("invalid integer {text}"))?)
+                    Value::from_bigint(
+                        BigInt::from_str(&text).map_err(|_| format!("invalid integer {text}"))?,
+                    )
                 }
             }
             Json::String(s) => Value::Str(s.clone()),
-            Json::Array(items) => Value::Array(items.iter().map(Value::from_json).collect::<Result<_, _>>()?),
+            Json::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(Value::from_json)
+                    .collect::<Result<_, _>>()?,
+            ),
             Json::Object(map) => {
                 if let Some(hex) = single(map, "$hex") {
                     let hex = hex.as_str().ok_or("`$hex` takes a string")?;
@@ -93,7 +112,9 @@ impl Value {
                     }));
                 }
                 if let Some(key) = map.keys().find(|k| k.starts_with('$')) {
-                    return Err(format!("unknown tag `{key}`; field names cannot start with `$`"));
+                    return Err(format!(
+                        "unknown tag `{key}`; field names cannot start with `$`"
+                    ));
                 }
                 let mut s = StructValue::new();
                 for (k, v) in map {
