@@ -279,12 +279,16 @@ evaluated by walking a tree, are where further gains are.
 - **One engine.** Bindings convert values and never reimplement
   layout. `BinaryModel` is lowered to the schema and runs on the Rust
   runtime; the Python interpreter is gone.
-- **Host functions are explicit and not portable.** Expressions are a
-  small, typed language. A binding may add host functions and host
-  conversions (Python callables, codecs, context objects), which the
-  schema marks as such: the printed schema shows them, and lowering a
-  model with `portable=True` refuses them. The core never calls a host
-  it was not given.
+- **Host extensions are explicit.** Expressions are a small, typed
+  language. A binding may add host functions, `host(n, args...)`, and
+  host conversions, `host(n, storage)`; they are written as such in
+  every form of the schema, `Schema::host_parts` lists them, and a
+  schema without any is portable. A conversion only changes how a
+  value is presented, so `binal.export_schema` can keep its storage
+  type; a function changes what bytes mean, so export refuses it. The
+  core never calls a host it was not given.
+- **Schemas are versioned.** A schema states its format version, and a
+  reader refuses a version it does not know.
 - **Positioned data does not move the cursor**, and what a decode
   consumed is the furthest byte any read reached. This keeps
   sequential layout and positioned data independent.
@@ -302,8 +306,6 @@ These are stated plainly so the documentation matches the code.
 - **Python documents.** The binding expands references; `open`,
   documents, and their identity are not exposed to Python yet, and
   neither are references or spaces as Python model markers.
-- **Portable export from Python.** Lowering with `portable=True`
-  exists (`binal._internal.lower`) but has no public API.
 - **Formats the runtime lacks:** 8-bit, x87, and binary128 floats,
   BID/DPD decimals, and text encodings beyond UTF-8/16/32, ASCII, and
   Latin-1. Python models still use them, as host conversions.

@@ -593,7 +593,10 @@ class _Lowering:
 
         return {
             "host": {
-                "function": self.function(call, f"{spec.name}: When(callable)"),
+                "function": self.function(
+                    call,
+                    f"{spec.name}: a Python callable decides whether it is present",
+                ),
                 "args": [],
             }
         }
@@ -616,7 +619,12 @@ class _Lowering:
             return value
 
         return {
-            "host": {"function": self.function(call, f"{what}(callable)"), "args": []}
+            "host": {
+                "function": self.function(
+                    call, f"{what} is computed by a Python callable"
+                ),
+                "args": [],
+            }
         }
 
     def checksum(self, spec: FieldSpec) -> Json:
@@ -906,7 +914,8 @@ class _Lowering:
                         "until": {
                             "host": {
                                 "function": self.function(
-                                    call, f"{path}: Terminated(callable)"
+                                    call,
+                                    f"{path}: a Python callable decides where the array ends",
                                 ),
                                 "args": [],
                             }
