@@ -30,6 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with index keys that spill into overflow pages, checked against
   sqlite3.
 
+### Fixed
+
+- A size, check, or position resolved only once the whole input is
+  written (`bytes size input_size() - here() - 8`) read `here()` at the
+  end of the struct instead of where the field starts, so encoding
+  failed.
+
 ## [0.5.1] - 2026-11-28
 
 ### Changed

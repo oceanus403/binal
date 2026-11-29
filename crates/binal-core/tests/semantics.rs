@@ -987,3 +987,17 @@ fn a_field_cannot_be_read_by_way_of_itself() {
         );
     }
 }
+
+#[test]
+fn a_size_known_once_the_whole_input_is_written_reads_here_where_the_field_starts() {
+    // A body that runs to a fixed-size trailer, as gzip's does.
+    let p = program(
+        "struct F { byte_order little, tag: u8, body: bytes size input_size() - here() - 2, tail: u16 }",
+    );
+    let value = Value::Struct(
+        s().with("tag", Value::Int(7))
+            .with("body", b(b"abc"))
+            .with("tail", Value::Int(0x0201)),
+    );
+    round_trip(&p, "F", value, b"\x07abc\x01\x02");
+}

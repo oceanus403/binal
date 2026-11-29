@@ -253,6 +253,9 @@ struct Deferred<'p> {
     actual: Value,
     what: &'static str,
     path: String,
+    /// The frame's cursor when the value was deferred: what `here()`
+    /// reads when it is verified.
+    cursor: u64,
 }
 
 pub(crate) struct Encoder<'p> {
@@ -747,6 +750,7 @@ impl<'p> Encoder<'p> {
                         actual: Value::Bool(true),
                         what: "check",
                         path: self.path_with(&field.name),
+                        cursor: frame.borrow().cursor,
                     }),
                     Err(e) => return Err(from_eval(e).within(&field.name)),
                 }
@@ -951,6 +955,7 @@ impl<'p> Encoder<'p> {
             actual,
             what,
             path: self.path.iter().map(|s| &**s).collect::<Vec<_>>().join("."),
+            cursor: frame.borrow().cursor,
         });
     }
 
@@ -2097,6 +2102,7 @@ impl<'p> Encoder<'p> {
                 actual: Value::Int(actual as i128),
                 what: "position",
                 path: field.name.to_string(),
+                cursor: frame.borrow().cursor,
             });
         }
         // Every placement is done; ones queued while placing these were
@@ -2188,9 +2194,10 @@ impl<'p> Encoder<'p> {
 
     fn verify_deferred(&mut self) -> Result<(), Error> {
         for d in &self.cur.deferred {
-            let v = self
-                .eval(d.expr, &d.frame, None)
-                .map_err(|e| from_eval(e).within_path(&d.path))?;
+            let end = std::mem::replace(&mut d.frame.borrow_mut().cursor, d.cursor);
+            let v = self.eval(d.expr, &d.frame, None);
+            d.frame.borrow_mut().cursor = end;
+            let v = v.map_err(|e| from_eval(e).within_path(&d.path))?;
             if !values_equal(&v, &d.actual) {
                 let kind = if d.what == "check" {
                     ErrorKind::CheckFailed(String::from("a `where` condition"))
