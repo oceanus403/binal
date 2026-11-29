@@ -20,6 +20,7 @@ the runtime executes it, and what is not done yet.
 | Compiler | `compile` | Resolves every name (fields to slots, types to ids, variants to constants), type checks every expression, and reports schema errors with source positions before any data is read. |
 | Runtime | `decode`, `encode`, `eval`, `io` | One decoder and one encoder dispatching on the compiled program. No per-language engines. |
 | Bindings | `binal-python`, `binal-cli` | Convert values at the boundary; no format logic. |
+| Python front end | `binal._internal.lower`, `.runtime` | Lowers each `BinaryModel` class to the schema once, and runs it on `binal._native`. |
 
 ## 2. The semantic core
 
@@ -36,7 +37,9 @@ does one job, and each composes with all the others.
 | `Name(args)` | A struct, enum, or alias, with arguments for its parameters. |
 | `match e { p => T, … }` | The type is selected by a value. |
 | `T size n` / `prefix u16` / `terminated b"\0"` / `padded n` | A **frame** bounds any type to a byte region, which the value must fill. |
-| `space(codec) T` | The region's bytes, optionally decompressed, form a new **address space**. |
+| `either(A, B, …)` | The first alternative that reads; on encode, the one the value's type names. |
+| `space(codec) T` | The region's bytes, optionally transformed (`deflate`, `zlib`, `reverse`), form a new **address space**. |
+| `space(codec) T gather(…)` | A space whose bytes are stored in scattered **pieces**: earlier bytes fields and chains of references. |
 | `ref(u32, …) Name` | A **reference**: an address of an object stored elsewhere. |
 
 **Fields**: where a typed value goes in a struct.
@@ -50,15 +53,15 @@ does one job, and each composes with all the others.
 | `where cond` | A check the value must satisfy. |
 
 **Struct members**: `byte_order e` and `bit_order` directives, which
-apply to the fields after them and to the types those fields contain,
-and `let name = e`, a named value computed from earlier fields with no
-bytes.
+apply to the fields after them and to the types those fields contain;
+`let name = e`, a named value computed from earlier fields with no
+bytes; and `seek e`, which moves the cursor to an absolute position.
 
 **Expressions** are pure and typed. They cover arithmetic (floor
 division), comparisons, and `? :`, plus layout facts (`sizeof`,
-`offsetof`, `bytesof`, `start`, `index`, `input_size`), integrity
-(`crc8` … `crc64`, `adler32`), and transforms (`inflate`, `zeros`,
-`rfind`). An expression that decides *how to read* a field sees only
+`offsetof`, `bytesof`, `start`, `here`, `index`, `input_size`),
+integrity (`crc8` … `crc64`, `adler32`), transforms (`inflate`,
+`zeros`, `rfind`), and `min`/`max`. An expression that decides *how to read* a field sees only
 earlier fields. Computed values and checks may read any field, because
 they run once the struct is complete.
 
@@ -92,14 +95,29 @@ unit` in the current space, or in the space `s` names. If `k` equals
   them, one at a time and never recursively. A chain or cycle can
   therefore be any length, and reading is naturally lazy.
 - **Writing.** On encode, objects are allocated: appended to their
-  space, aligned to `align` and to whole `unit`s from `base`. Equal
-  objects of one type in one space are stored once, which is
-  interning. The storage integer is backpatched once the object is
-  placed.
+  space, aligned to `align` and to whole `unit`s from `base`. The
+  storage integer is backpatched once the object is placed.
+- **Identity is not equality.** Two equal values are two objects
+  unless the reference says `intern`; then equal objects of one type
+  in one space are stored once (string tables). References to one
+  object read from a document stay one object.
 
 `unit` handles page- and block-numbered formats (SQLite pages, FAT
 clusters, ext2 blocks). `in s` with `s` a `space bytes` field gives
 pools: a string table is just references allocated into one.
+
+**Gathered spaces.** `space(codec) T gather(local, follow(next_ref,
+content, next, chunk))` reads a space from pieces: earlier bytes
+fields, then a chain of referenced objects, each contributing its
+`content` field and pointing to the `next`. On encode, the encoded
+space is distributed over the pieces, `chunk` bytes per link, building
+the chain as needed; an unchanged chain keeps its objects. SQLite
+overflow pages are this.
+
+**Spaces have stable identity.** A space is identified by its owner
+(the root or an object) and the value path to the field that holds it,
+not by the order in which it was read. Re-encoding matches each space
+to the one it came from, however the encoder orders its work.
 
 ## 3. Derived structures
 
@@ -123,6 +141,8 @@ core, and `crates/binal-core/tests/abstractions.rs` or
 | String table, pool, arena | `ref(…, in pool) Name` into `pool: space bytes` | `a_string_table_is_built_and_interned_on_encode` |
 | Address space, embedded format | `space T` | `a_space_has_its_own_positions` |
 | Transformed substructure | `space(zlib) T` | `a_compressed_substructure` |
+| Scattered storage, chained blocks | `space T gather(field, follow(ref, content, next, chunk))` | SQLite overflow pages |
+| Untagged alternatives | `either(A, B)` | `either_decodes_the_first_alternative…` |
 | Overlay, union of views | several fields `at` the same position; the encoder requires them to agree | `overlays_are_views_of_the_same_bytes` |
 | Cross-structure dependency | parameters (`Header(class == 2)`), `let`, and member paths in expressions | ELF, SQLite |
 | Dual byte order | `byte_order` computed from data | ELF, TIFF, PCAPNG |
@@ -161,7 +181,8 @@ core, and `crates/binal-core/tests/abstractions.rs` or
 - `same(a, b)` tells whether two references name one object.
 - `decode` is `open`, then expanding every reference into its object.
   Shared objects are copied, and a cycle is an error that points to
-  documents.
+  documents. The expansion moves objects rather than copying them, so
+  it costs no more than reading the document.
 
 ### Encoding: automatic layout resolution
 
@@ -191,16 +212,19 @@ one; the encoder never overrides a given value silently.
 
 ### Structural mutation
 
-Edit a document's root (`set_root`) and call `encode_document`:
+Edit a document (`set_root`, `set_object`) and call
+`encode_document`. Re-encoding is lossless:
 
+- Every space, the input included, is written over its original
+  contents, so bytes the schema does not describe (free space, padding,
+  unmodelled image data) are kept.
 - References to one object stay shared, and cycles are kept.
-- Objects that were read from the input go back to their old address
-  if they still fit there.
-- An object that grew, or a new object, is placed after them. Every
-  reference to it, every size, and every count is recomputed.
-
-`encode_document_over(original, doc)` also keeps the bytes the schema
-does not describe (free space, unmodelled image data).
+- Objects and positioned fields go back to the address they were read
+  from while they still fit there. An object that grew, or a new
+  object, is placed after them, and every reference to it, every size,
+  and every count is recomputed.
+- An unchanged compressed space keeps its original stored bytes, so a
+  different compressor's output is not rewritten.
 
 ## 5. Validation
 
@@ -216,14 +240,51 @@ does not describe (free space, unmodelled image data).
 `formats/fixtures/generate.py` regenerates every fixture and its
 expected values.
 
-## 6. Decisions
+## 6. Performance
+
+Measured on one machine; `cargo bench -p binal-core` and
+`benchmarks/bench_encode.py` reproduce them.
+
+| Engine (Rust, no binding) | Decode | Encode |
+|---|---|---|
+| 2-field record (`Packet`) | 0.57 µs | 0.70 µs |
+| 256 × u16 array | 3.1 µs | 2.7 µs |
+| ELF, 14 KB | 107 µs | 103 µs |
+| SQLite table, 300 rows over 11 KB | 2.0 ms | 2.0 ms |
+
+| Python `BinaryModel`, ops/s | Old Python engine decode / encode | Rust engine decode / encode |
+|---|---|---|
+| `packet` | 102k / 99k | 165k / 164k |
+| `flat` (7 scalars) | 53k / 45k | 128k / 119k |
+| `message` (nested, enum, UUID, list) | 5.5k / 4.0k | 8.8k / 8.3k |
+| `samples` (256 × u16) | 96k / 34k | 87k / 33k |
+
+What made the difference, found by profiling (callgrind):
+
+- Arrays share their elements (`Arc<[Value]>`), so the encoder's
+  frames and expressions that read fields do not copy them.
+- Expressions resolve fields, members, and elements by reference.
+- Arrays of whole-byte scalars are read and written in one pass.
+- Expansion of references moves objects instead of copying them.
+- Python validates a model whose checks are only per-field without its
+  general walk, and asks for field spans only to place an error.
+- Machine-word integers cross the binding directly.
+
+The remaining cost per field is the interpreter itself (frames,
+argument vectors, a 64-byte `Value`). A large `Value`, and expressions
+evaluated by walking a tree, are where further gains are.
+
+## 7. Decisions
 
 - **One engine.** Bindings convert values and never reimplement
-  layout. The Python package's existing interpreter is still the
-  engine behind `BinaryModel` today; section 7 explains the migration.
-- **No host callbacks in schemas.** Expressions are a small, typed
-  language. Arbitrary callbacks would make a schema unportable and its
-  dependencies unknowable to the compiler.
+  layout. `BinaryModel` is lowered to the schema and runs on the Rust
+  runtime; the Python interpreter is gone.
+- **Host functions are explicit and not portable.** Expressions are a
+  small, typed language. A binding may add host functions and host
+  conversions (Python callables, codecs, context objects), which the
+  schema marks as such: the printed schema shows them, and lowering a
+  model with `portable=True` refuses them. The core never calls a host
+  it was not given.
 - **Positioned data does not move the cursor**, and what a decode
   consumed is the furthest byte any read reached. This keeps
   sequential layout and positioned data independent.
@@ -234,43 +295,24 @@ expected values.
   sign, in every language.
 - **Spans are metadata**: they never make two schemas unequal.
 
-## 7. Not done yet
+## 8. Not done yet
 
 These are stated plainly so the documentation matches the code.
 
-- **Python front end.** `binal._native.Format` exposes the runtime.
-  `BinaryModel` still runs on the original Python interpreter.
-  - **Plan:** lower `BinaryModel` declarations to the schema and run
-    them on the Rust engine, replacing the interpreter, with
-    differential tests against it during the transition.
-  - **API changes this requires:**
-    - typed expressions replace callables and the `depends_on` hint;
-    - `When(field, equals=)` / `When(callable)`,
-      `Array(count=, count_prefix=)`, and the overloaded `Offset`
-      become single-purpose markers;
-    - the `encoding=` duplicated across frame markers moves to the
-      string type;
-    - `NullTerminated` folds into `Terminated`;
-    - `Checksum` takes a named algorithm and requires its fields;
-    - `BinaryReader` and `BinaryWriter` stop inheriting internal
-      classes.
-- **Python documents.** The binding expands references; `open` and
-  documents are not exposed to Python yet.
+- **Python documents.** The binding expands references; `open`,
+  documents, and their identity are not exposed to Python yet, and
+  neither are references or spaces as Python model markers.
+- **Portable export from Python.** Lowering with `portable=True`
+  exists (`binal._internal.lower`) but has no public API.
 - **Formats the runtime lacks:** 8-bit, x87, and binary128 floats,
-  and BID/DPD decimals. The Python package has these as codecs. Text
-  encodings are limited to UTF-8/16/32, ASCII, and Latin-1.
-- **Scattered data.** A space assembled from several regions (SQLite
-  overflow pages, FAT cluster chains) needs a gather primitive. SQLite
-  index b-trees are not modelled; checks reject them rather than
-  misread them.
-- **Preferred addresses in nested spaces.** On re-encoding, objects
-  are matched to their old addresses by position in the space they
-  were read from. That is exact for the root space and for spaces
-  written in the same order they were read.
-- **Performance work.** There is no fused fast path, no batch API, and
-  no Python value builder that skips intermediate values yet.
-  Benchmarks (criterion and Python) should come before any
-  optimization.
+  BID/DPD decimals, and text encodings beyond UTF-8/16/32, ASCII, and
+  Latin-1. Python models still use them, as host conversions.
+- **SQLite invariants.** A database re-encoded after a row grew is
+  exact by the schema, but sqlite3 rejects it: the page count, the
+  freelist, and fragmentation are not modelled. Index b-trees are not
+  modelled; checks reject them rather than misread them.
 - **Code generation** for other languages from the schema (it is
-  already language-independent JSON). Fuzzing (`cargo-fuzz` targets on
-  each format schema) and a Rust CI job are also still to do.
+  already language-independent JSON).
+- **Property and fuzz tests.** The core is tested by example and by
+  the real-format fixtures; property tests of round trips and
+  `cargo-fuzz` targets per format schema are still to do.
