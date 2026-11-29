@@ -1238,11 +1238,11 @@ impl Compiler<'_> {
         };
         match e.variants.iter().find(|v| v.name == variant) {
             Some(v) => Ok(Some((
-                Value::Enum(EnumValue {
+                Value::Enum(Box::new(EnumValue {
                     value: v.value,
                     variant: Some(v.name.as_str().into()),
                     ty: Some(ty.into()),
-                }),
+                })),
                 Kind::Enum(id),
             ))),
             None => Err(SchemaError::new(format!(
@@ -1267,7 +1267,7 @@ impl Compiler<'_> {
             Expr::Float(v) => Some(Value::Float(*v)),
             Expr::Bool(b) => Some(Value::Bool(*b)),
             Expr::Bytes(b) => Some(Value::bytes(b.clone())),
-            Expr::Str(s) => Some(Value::Str(s.clone())),
+            Expr::Str(s) => Some(Value::str(s.as_str())),
             Expr::Unary(UnaryOp::Neg, inner) => match **inner {
                 Expr::Int(v) => Some(Value::Int(-v)),
                 _ => None,

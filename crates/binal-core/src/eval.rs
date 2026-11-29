@@ -168,7 +168,7 @@ pub(crate) fn eval(e: &CExpr, f: &dyn Facts) -> EvalResult<Value> {
         CExpr::Offsetof(slot) => Value::Int(f.offsetof(*slot)? as i128),
         CExpr::Bytesof(slots) => {
             if let [slot] = slots.as_slice() {
-                Value::Bytes(f.bytesof(*slot)?)
+                Value::bytes(f.bytesof(*slot)?)
             } else {
                 let mut out = Vec::new();
                 for slot in slots {
@@ -231,7 +231,7 @@ fn call(b: Builtin, args: &[CExpr], f: &dyn Facts) -> EvalResult<Value> {
                 None => {
                     return Err(invalid(format!(
                         "`rfind` found no {}",
-                        Value::Bytes(needle)
+                        Value::bytes(needle)
                     )));
                 }
             }

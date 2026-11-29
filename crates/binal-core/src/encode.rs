@@ -618,7 +618,7 @@ impl<'p> Encoder<'p> {
             unreachable!("Node::Enum names an enum")
         };
         match plan.variants.iter().find(|(n, _)| &**n == name) {
-            Some((_, raw)) => Value::Enum(plan.value(*raw).expect("a variant")),
+            Some((_, raw)) => Value::Enum(Box::new(plan.value(*raw).expect("a variant"))),
             None => Value::Str(name.into()),
         }
     }
@@ -1087,7 +1087,7 @@ impl<'p> Encoder<'p> {
                         e.value
                     }
                     Value::Int(v) => *v,
-                    Value::Str(name) => match plan.variants.iter().find(|(n, _)| &**n == name) {
+                    Value::Str(name) => match plan.variants.iter().find(|(n, _)| **n == **name) {
                         Some((_, v)) => *v,
                         None => {
                             return Err(wrong(format!(

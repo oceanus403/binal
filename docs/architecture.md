@@ -282,6 +282,8 @@ interprets nothing and checks nothing.
 
 What made the difference, found by profiling (callgrind):
 
+- A value is 48 bytes: structs and enums are boxed, text is shared,
+  and bytes share the input buffer.
 - Arrays share their elements (`Arc<[Value]>`), so the encoder's
   frames and expressions that read fields do not copy them.
 - Expressions resolve fields, members, and elements by reference.

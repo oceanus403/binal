@@ -47,7 +47,7 @@ impl Value {
             }
             Value::Bool(b) => Json::Bool(*b),
             Value::Bytes(b) => tagged("$hex", b.iter().map(|x| format!("{x:02x}")).collect()),
-            Value::Str(s) => Json::String(s.clone()),
+            Value::Str(s) => Json::String(s.to_string()),
             Value::Array(items) => Json::Array(items.iter().map(Value::to_json).collect()),
             Value::Struct(s) => Json::Object(
                 s.iter()
@@ -87,7 +87,7 @@ impl Value {
                     )
                 }
             }
-            Json::String(s) => Value::Str(s.clone()),
+            Json::String(s) => Value::str(s.as_str()),
             Json::Array(items) => Value::Array(
                 items
                     .iter()
@@ -120,7 +120,7 @@ impl Value {
                 for (k, v) in map {
                     s.insert(k, Value::from_json(v)?);
                 }
-                Value::Struct(s)
+                Value::from(s)
             }
         })
     }

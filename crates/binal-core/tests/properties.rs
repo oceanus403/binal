@@ -14,7 +14,7 @@ fn program(src: &str) -> Program {
 
 /// A one-field struct `S { v: <ty> }` holding `v`.
 fn one(v: Value) -> Value {
-    Value::Struct(StructValue::new().with("v", v))
+    Value::from(StructValue::new().with("v", v))
 }
 
 /// An integer type and a value in its range.
@@ -113,9 +113,9 @@ proptest! {
         src += "}";
         let p = program(&src);
         let entry = p.entry("S").unwrap();
-        let bytes = entry.encode(&Value::Struct(value.clone())).unwrap();
+        let bytes = entry.encode(&Value::from(value.clone())).unwrap();
         prop_assert_eq!(bytes.len() as u32, (total + pad) / 8);
-        prop_assert_eq!(entry.decode(bytes).unwrap(), Value::Struct(value));
+        prop_assert_eq!(entry.decode(bytes).unwrap(), Value::from(value));
     }
 
     /// Prefixed and terminated bytes round-trip; a terminator inside

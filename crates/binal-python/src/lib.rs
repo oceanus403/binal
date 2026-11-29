@@ -430,11 +430,11 @@ fn from_python_in(
                 .ok()
                 .map(|n| n.to_str().map(Arc::from))
                 .transpose()?;
-            return Ok(Value::Enum(binal_core::EnumValue {
+            return Ok(Value::Enum(Box::new(binal_core::EnumValue {
                 value: raw,
                 variant,
                 ty: Some(ty.clone()),
-            }));
+            })));
         }
         return Ok(value);
     }
@@ -445,7 +445,7 @@ fn from_python_in(
         return Ok(Value::Float(f.value()));
     }
     if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(Value::Str(s.to_str()?.to_owned()));
+        return Ok(Value::str(s.to_str()?));
     }
     if let Ok(x) = obj.cast::<PyBytes>() {
         return Ok(Value::bytes(x.as_bytes().to_vec()));
@@ -478,7 +478,7 @@ fn from_python_in(
                 .map_err(|_| PyTypeError::new_err("struct field names are strings"))?;
             s.insert(key.to_str()?, from_python_in(&v, b, doc)?);
         }
-        return Ok(Value::Struct(s));
+        return Ok(Value::from(s));
     }
     if let Some((name, fields)) = b.models.get(&(obj.get_type().as_ptr() as usize)) {
         let dict = obj.getattr("__dict__")?.cast_into::<PyDict>()?;
@@ -488,7 +488,7 @@ fn from_python_in(
                 s.insert(field.bind(py).to_str()?, from_python_in(&v, b, doc)?);
             }
         }
-        return Ok(Value::Struct(s));
+        return Ok(Value::from(s));
     }
     if let Ok(r) = obj.cast::<Reference>() {
         let r = r.get();

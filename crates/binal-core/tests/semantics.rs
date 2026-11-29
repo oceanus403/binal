@@ -994,7 +994,7 @@ fn a_size_known_once_the_whole_input_is_written_reads_here_where_the_field_start
     let p = program(
         "struct F { byte_order little, tag: u8, body: bytes size input_size() - here() - 2, tail: u16 }",
     );
-    let value = Value::Struct(
+    let value = Value::from(
         s().with("tag", Value::Int(7))
             .with("body", b(b"abc"))
             .with("tail", Value::Int(0x0201)),

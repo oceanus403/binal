@@ -62,7 +62,7 @@ fn array<'a>(v: &'a Value, path: &str) -> &'a [Value] {
 
 fn str_of(v: &Value) -> String {
     match v {
-        Value::Str(s) => s.clone(),
+        Value::Str(s) => s.to_string(),
         Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
         other => panic!("not text: {other}"),
     }
@@ -636,7 +636,7 @@ fn sqlite_overflow_chains_are_rebuilt_when_a_row_grows() {
                 .and_then(Value::as_array)
                 .unwrap()
                 .to_vec();
-            values[1] = Value::Str(long.clone());
+            values[1] = Value::str(long.as_str());
             record.insert("values", Value::from(values));
             let mut types = record
                 .get("serial_types")

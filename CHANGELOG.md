@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `octal(bytes)` in schema expressions: the number written in ASCII
   octal digits, as tar headers store sizes.
 
+### Changed
+
+- Engine values are 48 bytes instead of 64: struct and enum values are
+  boxed and text is shared (`Value::Str` holds an `Arc<str>`). Build
+  them with `Value::from` and `Value::str`.
+
 ### Fixed
 
 - A size, check, or position resolved only once the whole input is

@@ -11,6 +11,9 @@ use num_bigint::BigInt;
 /// Integers are `Int` whenever they fit an `i128` and `BigInt`
 /// otherwise (an unsigned 128-bit value above `i128::MAX`, or a wide
 /// varint); the two never overlap, so equal integers compare equal.
+///
+/// A value is 48 bytes: structs and enums are boxed and text is shared,
+/// so no payload is larger than decoded bytes, which share the input.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Int(i128),
@@ -19,11 +22,11 @@ pub enum Value {
     Bool(bool),
     /// Bytes share the input buffer when decoded: no copy is made.
     Bytes(Bytes),
-    Str(String),
+    Str(Arc<str>),
     /// Elements are shared: cloning an array does not copy them.
     Array(Arc<[Value]>),
-    Struct(StructValue),
-    Enum(EnumValue),
+    Struct(Box<StructValue>),
+    Enum(Box<EnumValue>),
     /// A reference to an object of a [`crate::Document`].
     Ref(ObjectId),
     /// An object of the host language, produced by a host conversion.
@@ -64,6 +67,10 @@ impl Value {
 
     pub fn bytes(data: impl Into<Bytes>) -> Value {
         Value::Bytes(data.into())
+    }
+
+    pub fn str(text: impl Into<Arc<str>>) -> Value {
+        Value::Str(text.into())
     }
 
     /// The integer value of an `Int`, or of an `Enum`'s raw value.
@@ -175,13 +182,13 @@ impl From<f64> for Value {
 
 impl From<&str> for Value {
     fn from(v: &str) -> Value {
-        Value::Str(v.to_string())
+        Value::Str(v.into())
     }
 }
 
 impl From<String> for Value {
     fn from(v: String) -> Value {
-        Value::Str(v)
+        Value::Str(v.into())
     }
 }
 
@@ -191,9 +198,15 @@ impl From<Vec<Value>> for Value {
     }
 }
 
+impl From<Box<StructValue>> for Value {
+    fn from(v: Box<StructValue>) -> Value {
+        Value::Struct(v)
+    }
+}
+
 impl From<StructValue> for Value {
     fn from(v: StructValue) -> Value {
-        Value::Struct(v)
+        Value::Struct(Box::new(v))
     }
 }
 
@@ -362,5 +375,13 @@ impl fmt::Display for Value {
             Value::Host(_) => f.write_str("<host object>"),
             Value::None => f.write_str("none"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_value_is_48_bytes() {
+        assert_eq!(std::mem::size_of::<super::Value>(), 48);
     }
 }

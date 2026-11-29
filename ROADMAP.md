@@ -12,8 +12,6 @@ correctness first, then completeness, then performance.
 
 ## Runtime and performance
 
-- **Compact values.** Reduce the size of the engine's value
-  representation to lower per-field cost.
 - **Compiled expressions.** Evaluate expressions without walking a
   tree at runtime.
 - **Arrays of records.** Build Python model instances for record arrays

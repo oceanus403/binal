@@ -582,7 +582,7 @@ impl<'p> Decoder<'p> {
                 out.push(field.name.clone(), value);
             }
         }
-        Ok(Value::Struct(out))
+        Ok(Value::from(out))
     }
 
     fn decode_field(
@@ -795,10 +795,10 @@ impl<'p> Decoder<'p> {
                     }
                 }
             }
-            Node::Bytes => Value::Bytes(self.rest(r)?),
+            Node::Bytes => Value::bytes(self.rest(r)?),
             Node::Str(enc) => {
                 let raw = self.rest(r)?;
-                Value::Str(scalar::decode_text(&raw, *enc).map_err(|m| invalid(m).at(at))?)
+                Value::str(scalar::decode_text(&raw, *enc).map_err(|m| invalid(m).at(at))?)
             }
             Node::Array { element, count } => self.decode_array(element, count, r, frame, order)?,
             Node::Type { id, args } => {
@@ -841,7 +841,7 @@ impl<'p> Decoder<'p> {
                 match plan.value(raw) {
                     Some(mut e) => {
                         e.ty = Some(self.prog.types[*id].name.clone());
-                        Value::Enum(e)
+                        Value::Enum(Box::new(e))
                     }
                     None => {
                         return Err(invalid(format!(
@@ -1392,10 +1392,10 @@ impl<'p> Decoder<'p> {
                 let keep = raw.iter().rposition(|b| b != pad).map_or(0, |i| i + 1);
                 let raw = raw.slice(..keep);
                 match inner {
-                    Node::Str(enc) => Value::Str(
+                    Node::Str(enc) => Value::str(
                         scalar::decode_text(&raw, *enc).map_err(|m| invalid(m).at(region_start))?,
                     ),
-                    _ => Value::Bytes(raw),
+                    _ => Value::bytes(raw),
                 }
             }
             _ => self.decode_node(inner, &mut sub, frame, index, order)?,
