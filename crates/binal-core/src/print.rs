@@ -243,9 +243,7 @@ pub fn ty(t: &Type) -> String {
             "either({})",
             arms.iter().map(ty).collect::<Vec<_>>().join(", ")
         ),
-        // Host conversions have no text form: they exist only in a
-        // binding's schema. Printed as their storage, marked.
-        Type::Host { codec, storage } => format!("/* host codec {codec} */ {}", ty(storage)),
+        Type::Host { codec, storage } => format!("host({codec}, {})", ty(storage)),
         Type::Framed { inner, frame } => {
             // A frame binds to the type before it; a match or framed
             // prefix type is parenthesis-free because frames only
@@ -381,8 +379,10 @@ fn expr_at(e: &Expr, min: u8) -> String {
         Expr::Cond(c, a, b) => (format!("{} ? {} : {}", expr_at(c, 1), expr(a), expr(b)), 0),
         Expr::Host { function, args } => (
             format!(
-                "/* host function {function} */ ({})",
-                args.iter().map(expr).collect::<Vec<_>>().join(", ")
+                "host({function}{})",
+                args.iter()
+                    .map(|a| format!(", {}", expr(a)))
+                    .collect::<String>()
             ),
             11,
         ),
@@ -419,6 +419,8 @@ mod tests {
                 pool: space(zlib) bytes size 4,
                 g: space(zlib) Kind gather(pad, follow(p, a, b, len * 2)),
                 p: ref(u32, base start(), unit 4, null 0, in pool, align 2, intern) Word(true),
+                h: host(3, bytes size 16) size 20,
+                hn: u8 = host(0) + host(1, len, x * 2),
             }
         "#;
         let schema = parse(src).unwrap();

@@ -46,7 +46,7 @@ pub use decode::Object;
 pub use error::{Error, ErrorKind, Limits, Phase, SchemaError};
 pub use eval::{Host, HostScope};
 pub use parse::parse;
-pub use schema::Schema;
+pub use schema::{HostKind, HostPart, SCHEMA_VERSION, Schema};
 pub use value::{EnumValue, HostValue, ObjectId, StructValue, Value};
 
 use compile::TypeId;

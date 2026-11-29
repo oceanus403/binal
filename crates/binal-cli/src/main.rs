@@ -132,6 +132,16 @@ fn run(cli: Cli) -> Result<()> {
                     None => out.push_str(&format!("{name}\n")),
                 }
             }
+            // Host parts only run with the binding that defined them.
+            let host = program.schema().host_parts();
+            if host.is_empty() {
+                out.push_str("portable\n");
+            } else {
+                out.push_str("not portable: it uses\n");
+                for part in host {
+                    out.push_str(&format!("  {part}\n"));
+                }
+            }
             emit(&out)?;
         }
         Command::Fmt { schema } => emit(&binal_core::print::schema(load(&schema)?.schema()))?,

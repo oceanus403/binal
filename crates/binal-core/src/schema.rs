@@ -21,13 +21,108 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The version of the schema format this library reads and writes.
+/// A schema states the version it was written in; a reader refuses a
+/// version it does not know rather than guess at its meaning.
+pub const SCHEMA_VERSION: u32 = 1;
+
+fn current_version() -> u32 {
+    SCHEMA_VERSION
+}
+
 /// A complete format definition: a list of named types.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Schema {
+    /// The schema format version. Absent in JSON means version 1.
+    #[serde(default = "current_version")]
+    pub version: u32,
     pub types: Vec<TypeDef>,
 }
 
+/// A part of a schema that only a language binding can run: a host
+/// function or conversion. A schema without any is **portable**: it
+/// means the same in every language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostPart {
+    /// The type the part is in.
+    pub type_name: String,
+    /// The field (or `let`) it is in, empty for a type's own body.
+    pub field: String,
+    pub kind: HostKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKind {
+    /// `host(n, args...)`: a function the host evaluates.
+    Function(u32),
+    /// `host(n, storage)`: a value the host converts.
+    Conversion(u32),
+}
+
+impl std::fmt::Display for HostPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.kind {
+            HostKind::Function(n) => format!("host function {n}"),
+            HostKind::Conversion(n) => format!("host conversion {n}"),
+        };
+        if self.field.is_empty() {
+            write!(f, "{}: {what}", self.type_name)
+        } else {
+            write!(f, "{}.{}: {what}", self.type_name, self.field)
+        }
+    }
+}
+
 impl Schema {
+    /// Every host function and conversion, in declaration order.
+    pub fn host_parts(&self) -> Vec<HostPart> {
+        let mut out = Vec::new();
+        for def in &self.types {
+            let mut walk = HostWalk {
+                type_name: &def.name,
+                field: "",
+                out: &mut out,
+            };
+            match &def.body {
+                TypeBody::Struct(s) => {
+                    for member in &s.members {
+                        match member {
+                            Member::Field(f) => {
+                                walk.field = &f.name;
+                                walk.ty(&f.ty);
+                                for e in [&f.condition, &f.position, &f.align, &f.value]
+                                    .into_iter()
+                                    .flatten()
+                                    .chain(&f.checks)
+                                {
+                                    walk.expr(e);
+                                }
+                            }
+                            Member::Let { name, value } => {
+                                walk.field = name;
+                                walk.expr(value);
+                            }
+                            Member::ByteOrder(e) | Member::Seek(e) => {
+                                walk.field = "";
+                                walk.expr(e);
+                            }
+                            Member::BitOrder(_) => {}
+                        }
+                    }
+                }
+                TypeBody::Alias(t) => walk.ty(t),
+                TypeBody::Enum(_) => {}
+            }
+        }
+        out
+    }
+
+    /// Whether the schema has no host parts, so that it means the same
+    /// in every language.
+    pub fn is_portable(&self) -> bool {
+        self.host_parts().is_empty()
+    }
+
     /// The schema in its JSON form.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("a schema always serializes")
@@ -687,3 +782,98 @@ impl PartialEq for Span {
 }
 
 impl Eq for Span {}
+
+struct HostWalk<'a> {
+    type_name: &'a str,
+    field: &'a str,
+    out: &'a mut Vec<HostPart>,
+}
+
+impl HostWalk<'_> {
+    fn part(&mut self, kind: HostKind) {
+        self.out.push(HostPart {
+            type_name: self.type_name.to_string(),
+            field: self.field.to_string(),
+            kind,
+        });
+    }
+
+    fn ty(&mut self, t: &Type) {
+        match t {
+            Type::Int(_)
+            | Type::Float { .. }
+            | Type::Bool
+            | Type::Flag
+            | Type::VarInt(_)
+            | Type::Bytes
+            | Type::Str(_) => {}
+            Type::Bits { width, .. } => self.expr(width),
+            Type::Array { element, count } => {
+                self.ty(element);
+                match count {
+                    Count::Exact(e) | Count::Until(e) | Count::Terminated(e) => self.expr(e),
+                    Count::Prefix(p) => self.ty(p),
+                    Count::Rest => {}
+                }
+            }
+            Type::Named { args, .. } => args.iter().for_each(|a| self.expr(a)),
+            Type::Match { selector, arms } => {
+                self.expr(selector);
+                for arm in arms {
+                    if let Some(p) = &arm.pattern {
+                        self.expr(p);
+                    }
+                    self.ty(&arm.ty);
+                }
+            }
+            Type::Framed { inner, frame } => {
+                self.ty(inner);
+                match frame {
+                    Frame::Size(e) | Frame::Padded { size: e, .. } => self.expr(e),
+                    Frame::Prefix(p) => self.ty(p),
+                    Frame::Terminated(_) => {}
+                }
+            }
+            Type::Space { inner, gather, .. } => {
+                self.ty(inner);
+                for piece in gather {
+                    if let Piece::Follow { chunk, .. } = piece {
+                        self.expr(chunk);
+                    }
+                }
+            }
+            Type::Ref(r) => {
+                r.args.iter().for_each(|a| self.expr(a));
+                for e in [&r.base, &r.unit].into_iter().flatten() {
+                    self.expr(e);
+                }
+            }
+            Type::Either(types) => types.iter().for_each(|t| self.ty(t)),
+            Type::Host { codec, storage } => {
+                self.part(HostKind::Conversion(*codec));
+                self.ty(storage);
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Host { function, args } => {
+                self.part(HostKind::Function(*function));
+                args.iter().for_each(|a| self.expr(a));
+            }
+            Expr::Member(base, _) | Expr::Unary(_, base) => self.expr(base),
+            Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::Cond(a, b, c) => {
+                self.expr(a);
+                self.expr(b);
+                self.expr(c);
+            }
+            Expr::Call(_, args) => args.iter().for_each(|a| self.expr(a)),
+            _ => {}
+        }
+    }
+}

@@ -294,6 +294,13 @@ enum Kind {
 
 /// Compile a schema, checking it completely.
 pub fn compile(schema: &Schema) -> Result<Program> {
+    if schema.version != crate::schema::SCHEMA_VERSION {
+        return Err(SchemaError::new(format!(
+            "this is a version {} schema; this library reads version {}",
+            schema.version,
+            crate::schema::SCHEMA_VERSION
+        )));
+    }
     let mut by_name = HashMap::new();
     for (id, def) in schema.types.iter().enumerate() {
         if scalar_name(&def.name) {

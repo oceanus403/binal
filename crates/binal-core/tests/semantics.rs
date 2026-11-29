@@ -871,3 +871,53 @@ fn host_functions_and_conversions() {
             .is_err()
     );
 }
+
+// -- Portability ---------------------------------------------------------
+
+#[test]
+fn host_parts_are_listed_where_they_are() {
+    let p = program(
+        "struct S {
+            a: host(0, bytes size 4),
+            n: u8 = host(1, a),
+            let m = host(2),
+            b: bytes size m,
+        }
+        type T = [host(3, u8); 2]
+        struct Plain { x: u8, y: [u16be; x] }",
+    );
+    let parts: Vec<String> = p
+        .schema()
+        .host_parts()
+        .iter()
+        .map(|h| h.to_string())
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            "S.a: host conversion 0",
+            "S.n: host function 1",
+            "S.m: host function 2",
+            "T: host conversion 3",
+        ]
+    );
+    assert!(!p.schema().is_portable());
+    assert!(
+        program("struct Plain { x: u8, y: [u16be; x] }")
+            .schema()
+            .is_portable()
+    );
+}
+
+#[test]
+fn a_schema_states_its_version() {
+    let p = program("struct S { x: u8 }");
+    let json: serde_json::Value = serde_json::from_str(&p.schema().to_json()).unwrap();
+    assert_eq!(json["version"], 1);
+    // Without a version, a schema is version 1.
+    let unversioned = r#"{"types": [{"name": "S", "body": {"struct": {"members": []}}}]}"#;
+    assert!(Program::from_json(unversioned).is_ok());
+    let future = r#"{"version": 2, "types": []}"#;
+    let err = Program::from_json(future).unwrap_err();
+    assert!(err.to_string().contains("version 2"), "{err}");
+}

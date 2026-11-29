@@ -30,7 +30,10 @@ pub fn parse(source: &str) -> Result<Schema, SchemaError> {
     while !parser.at(&Tok::Eof) {
         types.push(parser.item()?);
     }
-    Ok(Schema { types })
+    Ok(Schema {
+        version: crate::schema::SCHEMA_VERSION,
+        types,
+    })
 }
 
 // -- Lexer ------------------------------------------------------------------
@@ -611,6 +614,17 @@ impl Parser {
         }
     }
 
+    /// The number of a host function or conversion.
+    fn host_index(&mut self) -> Result<u32, SchemaError> {
+        match self.bump() {
+            Tok::Int(v) if (0..=u32::MAX as i128).contains(&v) => Ok(v as u32),
+            _ => Err(SchemaError::at(
+                self.tokens[self.pos - 1].span,
+                "expected the host's number for this function or conversion",
+            )),
+        }
+    }
+
     fn int_literal(&mut self) -> Result<i128, SchemaError> {
         let negative = self.eat_punct("-");
         match self.bump() {
@@ -822,6 +836,19 @@ impl Parser {
                 }
                 Ok(Type::Ref(Box::new(r)))
             }
+            // `host(n, storage)`: the binding's conversion `n`, stored as
+            // `storage`. Not portable.
+            "host" => {
+                self.expect_punct("(")?;
+                let codec = self.host_index()?;
+                self.expect_punct(",")?;
+                let storage = self.ty()?;
+                self.expect_punct(")")?;
+                Ok(Type::Host {
+                    codec,
+                    storage: Box::new(storage),
+                })
+            }
             "either" => {
                 self.expect_punct("(")?;
                 let arms = self.list(")", |p| p.ty())?;
@@ -985,6 +1012,18 @@ impl Parser {
                 "little" => Ok(Expr::ByteOrder(ByteOrder::Little)),
                 "big" => Ok(Expr::ByteOrder(ByteOrder::Big)),
                 "it" => Ok(Expr::Name(w)),
+                // `host(n, args...)`: the binding's function `n`. Not portable.
+                "host" if self.at_punct("(") => {
+                    self.pos += 1;
+                    let function = self.host_index()?;
+                    let mut args = Vec::new();
+                    if self.eat_punct(",") {
+                        args = self.list(")", |p| p.expr())?;
+                    } else {
+                        self.expect_punct(")")?;
+                    }
+                    Ok(Expr::Host { function, args })
+                }
                 _ if self.at_punct("(") => {
                     let builtin = Builtin::from_name(&w)
                         .ok_or_else(|| SchemaError::at(span, format!("unknown function `{w}`")))?;
