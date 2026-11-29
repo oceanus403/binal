@@ -3,6 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::decode::{STACK_GROWTH, STACK_RED_ZONE};
+
 use bytes::Bytes;
 use num_bigint::BigInt;
 
@@ -220,10 +222,28 @@ pub(crate) type Fields = Vec<(Arc<str>, Value)>;
 /// The type name is where the value came from (or, given to the
 /// encoder, which alternative of an `either` it is); like a source
 /// position, it does not take part in equality.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct StructValue {
     fields: Fields,
     ty: Option<Arc<str>>,
+}
+
+// Cloning and dropping recurse once per level of nesting, which input
+// decides: they grow the stack, as the decoder and encoder do.
+impl Clone for StructValue {
+    fn clone(&self) -> Self {
+        stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || StructValue {
+            fields: self.fields.clone(),
+            ty: self.ty.clone(),
+        })
+    }
+}
+
+impl Drop for StructValue {
+    fn drop(&mut self) {
+        let fields = std::mem::take(&mut self.fields);
+        stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || drop(fields));
+    }
 }
 
 impl PartialEq for StructValue {

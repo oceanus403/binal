@@ -127,6 +127,7 @@ dependencies = [
  "num-bigint",
  "pyo3",
  "self_cell",
+ "stacker",
 ]
 
 [[package]]

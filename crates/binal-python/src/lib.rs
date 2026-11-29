@@ -242,6 +242,17 @@ fn to_python_in<'py>(
     b: &Bindings,
     refs: Refs<'_>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
+        to_python_at(py, v, b, refs)
+    })
+}
+
+fn to_python_at<'py>(
+    py: Python<'py>,
+    v: &Value,
+    b: &Bindings,
+    refs: Refs<'_>,
+) -> PyResult<Bound<'py, PyAny>> {
     Ok(match v {
         Value::Int(i) => int_to_python(py, *i)?,
         // Beyond 128 bits: through decimal text, which `int` parses exactly.
@@ -368,6 +379,11 @@ fn int_from_python(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     })
 }
 
+/// Below this much free stack, a conversion continues on a new segment
+/// of `STACK_GROWTH` bytes.
+const STACK_RED_ZONE: usize = 128 * 1024;
+const STACK_GROWTH: usize = 4 * 1024 * 1024;
+
 fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
     from_python_in(obj, b, None)
 }
@@ -418,6 +434,16 @@ impl Drop for Visit {
 /// A Python value as a value; within a document, a [`Reference`] to one
 /// of its objects is that reference.
 fn from_python_in(
+    obj: &Bound<'_, PyAny>,
+    b: &Bindings,
+    doc: Option<&Bound<'_, Document>>,
+) -> PyResult<Value> {
+    // Nesting is as deep as the caller's objects: grow the stack rather
+    // than overflow it. The encoder bounds the depth afterwards.
+    stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || from_python_at(obj, b, doc))
+}
+
+fn from_python_at(
     obj: &Bound<'_, PyAny>,
     b: &Bindings,
     doc: Option<&Bound<'_, Document>>,

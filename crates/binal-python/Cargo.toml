@@ -19,3 +19,4 @@ bytes = "1.12"
 num-bigint = "0.5"
 pyo3 = { version = "0.30", features = ["abi3-py313"] }
 self_cell = "1.2"
+stacker = "0.1"
