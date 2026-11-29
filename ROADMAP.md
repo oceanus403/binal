@@ -12,8 +12,6 @@ correctness first, then completeness, then performance.
 
 ## Runtime and performance
 
-- **Arrays of records.** Build Python model instances for record arrays
-  in one pass, closing the gap with hand-written parsers.
 - **Batch APIs.** Decode and encode sequences of records in a single
   call.
 

@@ -291,7 +291,11 @@ What made the difference, found by profiling (callgrind):
 - Arrays of whole-byte scalars are read and written in one pass.
 - Expansion of references moves objects instead of copying them.
 - Python validates a model whose checks are only per-field without its
-  general walk, and asks for field spans only to place an error.
+  general walk, nested models included, and asks for field spans only
+  to place an error.
+- A decoded model whose every rule the decoder enforced is not
+  validated again in Python.
+- Field names cross the binding once per model, not once per element.
 - Machine-word integers cross the binding directly.
 
 The remaining cost per field is the interpreter itself (frames,

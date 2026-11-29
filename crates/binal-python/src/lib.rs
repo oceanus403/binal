@@ -262,9 +262,28 @@ fn to_python_in<'py>(
             Some(cls) => {
                 let cls = cls.bind(py);
                 let obj = object_new(py)?.call1((cls,))?;
-                let dict = obj.getattr("__dict__")?.cast_into::<PyDict>()?;
+                let dict = obj
+                    .getattr(pyo3::intern!(py, "__dict__"))?
+                    .cast_into::<PyDict>()?;
+                // The model's field names, already Python strings: an array
+                // of records does not create its names again per element.
+                let keys = b
+                    .models
+                    .get(&(cls.as_ptr() as usize))
+                    .map_or(&[][..], |(_, keys)| &keys[..]);
+                let mut next = 0;
                 for (name, value) in s.iter() {
-                    dict.set_item(name, to_python_in(py, value, b, refs)?)?;
+                    let value = to_python_in(py, value, b, refs)?;
+                    let at = (next..keys.len())
+                        .chain(0..next)
+                        .find(|&i| keys[i].bind(py).to_str().is_ok_and(|k| k == name));
+                    match at {
+                        Some(i) => {
+                            dict.set_item(keys[i].bind(py), value)?;
+                            next = i + 1;
+                        }
+                        None => dict.set_item(name, value)?,
+                    }
                 }
                 obj
             }

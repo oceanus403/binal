@@ -233,6 +233,20 @@ def _btype_has_model(btype: BinaryType) -> bool:
             return False
 
 
+def _model_classes(btype: BinaryType) -> list[type[BinaryModel]]:
+    """The model classes a type holds directly: in lists and references,
+    not inside those models."""
+    if isinstance(btype, ConstrainedType):
+        return _model_classes(btype.inner)
+    match unwrap(btype):
+        case ModelType(cls=cls):
+            return [cls]
+        case RefType(target=target) | ListType(element=target):
+            return _model_classes(target)
+        case _:
+            return []
+
+
 # -- Type checks ---------------------------------------------------------------
 
 
@@ -927,6 +941,37 @@ def _plan_of(cls: type[BinaryModel]) -> _ModelPlan:
     return plan
 
 
+_DECODE_TRUSTED: dict[type[Any], tuple[tuple[FieldSpec, ...], bool]] = {}
+
+
+def _decode_trusted(cls: type[BinaryModel]) -> bool:
+    """Whether everything validation checks of a decoded ``cls`` the
+    decoder has already enforced: every field's type is one the decoder
+    guarantees and has no Python-only constraint, there is no context
+    field or ``__binal_validate__`` hook, and the same holds for every
+    model it nests. Derived fields and conditions need no check: the
+    decoder verified them against the bytes."""
+    specs = specs_of(cls)
+    cached = _DECODE_TRUSTED.get(cls)
+    if cached is not None and cached[0] is specs:
+        return cached[1]
+    # A model that contains itself is trusted unless something else in
+    # it is not.
+    _DECODE_TRUSTED[cls] = (specs, True)
+    plan = _plan_of(cls)
+    trusted = (
+        getattr(cls, "__binal_validate__", None) is None
+        and not plan.context_fields
+        and all(
+            fp.decode_check is None
+            and all(_decode_trusted(c) for c in _model_classes(fp.spec.btype))
+            for fp in plan.fields
+        )
+    )
+    _DECODE_TRUSTED[cls] = (specs, trusted)
+    return trusted
+
+
 def _flat_valid(
     instance: BinaryModel,
     flat: tuple[tuple[str, Check | None, Check | None], ...],
@@ -946,6 +991,18 @@ def _flat_valid(
                 return False
         except Exception:  # noqa: BLE001 - diagnosed by the full walk
             return False
+    return True
+
+
+def _flat_passes(
+    instance: BinaryModel, phase: Literal["construct", "encode", "decode"]
+) -> bool:
+    """Whether a model whose validation is only its fields' own checks
+    passes them; it is then marked validated without a walk."""
+    flat = _plan_of(type(instance)).flat
+    if flat is None or not _flat_valid(instance, flat, decode=phase == "decode"):
+        return False
+    object.__setattr__(instance, "_binal_validated", True)
     return True
 
 
@@ -1222,6 +1279,9 @@ def validate_model(
     visible to ``When`` predicates and codecs during validation.
     """
     ctx: Mapping[str, Any] = context if context is not None else {}
+    if phase == "decode" and not ctx and _decode_trusted(type(instance)):
+        object.__setattr__(instance, "_binal_validated", True)
+        return
     flat = _plan_of(type(instance)).flat
     if (
         flat is not None
@@ -1254,6 +1314,8 @@ def validate_model(
             field_path = frame.field_path(fp.spec)
             nested = [(n, i) for n, i in nested if id(n) not in visited]
             visited.update(id(n) for n, _ in nested)
+            if not ctx:
+                nested = [(n, i) for n, i in nested if not _flat_passes(n, phase)]
             if not nested:
                 continue
             for nested_instance, indices in reversed(nested):

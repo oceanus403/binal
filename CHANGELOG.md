@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Expressions are compiled once into closures instead of being
   interpreted from their tree on every evaluation: decoding real
   formats is up to 10% faster.
+- Decoding arrays of records is about 5x faster, encoding them about
+  1.7x: a decoded model whose every rule the decoder already enforced is
+  not walked again, nested models whose checks are only per field are
+  checked without the validation walk, and field names are not created
+  again for every element.
 
 ### Fixed
 
