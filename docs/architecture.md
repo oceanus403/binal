@@ -286,7 +286,8 @@ What made the difference, found by profiling (callgrind):
   and bytes share the input buffer.
 - Arrays share their elements (`Arc<[Value]>`), so the encoder's
   frames and expressions that read fields do not copy them.
-- Expressions resolve fields, members, and elements by reference.
+- Expressions are compiled once, into one closure per node, and
+  resolve fields, members, and elements by reference.
 - Arrays of whole-byte scalars are read and written in one pass.
 - Expansion of references moves objects instead of copying them.
 - Python validates a model whose checks are only per-field without its

@@ -252,23 +252,43 @@ pub(crate) enum CCount {
     Terminated(Value),
 }
 
-/// A compiled expression: names resolved, types checked.
+/// An expression's tree: names resolved, types checked.
 #[derive(Debug)]
-pub(crate) enum CExpr {
+pub(crate) enum Tree {
     Const(Value),
     Field(usize),
     Param(usize),
     It,
-    Member(Box<CExpr>, Arc<str>),
-    Index(Box<CExpr>, Box<CExpr>),
-    Unary(UnaryOp, Box<CExpr>),
-    Binary(BinaryOp, Box<CExpr>, Box<CExpr>),
-    Cond(Box<CExpr>, Box<CExpr>, Box<CExpr>),
+    Member(Box<Tree>, Arc<str>),
+    Index(Box<Tree>, Box<Tree>),
+    Unary(UnaryOp, Box<Tree>),
+    Binary(BinaryOp, Box<Tree>, Box<Tree>),
+    Cond(Box<Tree>, Box<Tree>, Box<Tree>),
     Sizeof(usize),
     Offsetof(usize),
     Bytesof(Vec<usize>),
-    Call(Builtin, Vec<CExpr>),
-    Host(u32, Vec<CExpr>),
+    Call(Builtin, Vec<Tree>),
+    Host(u32, Vec<Tree>),
+}
+
+/// A compiled expression: its tree, and the closure that evaluates it,
+/// built once so that evaluation does not walk the tree.
+pub(crate) struct CExpr {
+    pub(crate) tree: Tree,
+    pub(crate) run: crate::eval::Run,
+}
+
+impl CExpr {
+    pub(crate) fn new(tree: Tree) -> CExpr {
+        let run = crate::eval::compile(&tree);
+        CExpr { tree, run }
+    }
+}
+
+impl std::fmt::Debug for CExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.tree.fmt(f)
+    }
 }
 
 /// The static kind of an expression's value.
@@ -705,7 +725,7 @@ impl Compiler<'_> {
             })?;
         let field_slot = |name: &str| -> Result<usize> {
             match self.resolve(name, before)? {
-                (CExpr::Field(slot), _) if !before.fields[slot].is_let => Ok(slot),
+                (Tree::Field(slot), _) if !before.fields[slot].is_let => Ok(slot),
                 _ => Err(SchemaError::new(format!(
                     "a piece is an earlier field of the struct, and `{name}` is not"
                 ))),
@@ -1183,21 +1203,21 @@ impl Compiler<'_> {
     }
 
     /// Resolve a name: field, parameter, or `it`.
-    fn resolve(&self, name: &str, scope: &Scope) -> Result<(CExpr, Kind)> {
+    fn resolve(&self, name: &str, scope: &Scope) -> Result<(Tree, Kind)> {
         if name == "it" {
             return match &scope.it {
-                Some(k) => Ok((CExpr::It, k.clone())),
+                Some(k) => Ok((Tree::It, k.clone())),
                 None => Err(SchemaError::new(
                     "`it` is only available in an array's `until` condition",
                 )),
             };
         }
         if let Some(i) = scope.params.iter().position(|p| p.name == name) {
-            return Ok((CExpr::Param(i), param_kind(scope.params[i].kind)));
+            return Ok((Tree::Param(i), param_kind(scope.params[i].kind)));
         }
         let slot = scope.fields.iter().position(|k| k.name == name);
         match slot {
-            Some(i) if i < scope.visible => Ok((CExpr::Field(i), scope.fields[i].kind.clone())),
+            Some(i) if i < scope.visible => Ok((Tree::Field(i), scope.fields[i].kind.clone())),
             // The current field is the first one not visible.
             Some(i) if i == scope.visible => Err(SchemaError::new(format!(
                 "how field `{name}` is read cannot depend on `{name}` itself"
@@ -1215,10 +1235,10 @@ impl Compiler<'_> {
     fn field_slot(&self, e: &Expr, scope: &Scope, func: &str) -> Result<usize> {
         match e {
             Expr::Name(n) => match self.resolve(n, scope)? {
-                (CExpr::Field(slot), _) if scope.fields[slot].is_let => Err(SchemaError::new(
+                (Tree::Field(slot), _) if scope.fields[slot].is_let => Err(SchemaError::new(
                     format!("`{n}` is a `let` binding, which has no bytes; `{func}` takes fields"),
                 )),
-                (CExpr::Field(slot), _) => Ok(slot),
+                (Tree::Field(slot), _) => Ok(slot),
                 _ => Err(SchemaError::new(format!(
                     "`{func}` takes field names of this struct"
                 ))),
@@ -1516,56 +1536,61 @@ impl Compiler<'_> {
         })
     }
 
-    /// Lower a type-checked expression.
+    /// Lower a type-checked expression and compile it.
     fn expr(&self, e: &Expr, scope: &Scope) -> Result<CExpr> {
+        self.tree(e, scope).map(CExpr::new)
+    }
+
+    /// Lower a type-checked expression to its tree.
+    fn tree(&self, e: &Expr, scope: &Scope) -> Result<Tree> {
         if let Some(v) = self.constant(e, scope)? {
-            return Ok(CExpr::Const(v));
+            return Ok(Tree::Const(v));
         }
         Ok(match e {
-            Expr::ByteOrder(o) => CExpr::Const(Value::Str(match o {
+            Expr::ByteOrder(o) => Tree::Const(Value::Str(match o {
                 ByteOrder::Little => "little".into(),
                 ByteOrder::Big => "big".into(),
             })),
             Expr::Name(n) => self.resolve(n, scope)?.0,
             Expr::Member(base, name) => {
-                CExpr::Member(Box::new(self.expr(base, scope)?), name.as_str().into())
+                Tree::Member(Box::new(self.tree(base, scope)?), name.as_str().into())
             }
-            Expr::Index(base, index) => CExpr::Index(
-                Box::new(self.expr(base, scope)?),
-                Box::new(self.expr(index, scope)?),
+            Expr::Index(base, index) => Tree::Index(
+                Box::new(self.tree(base, scope)?),
+                Box::new(self.tree(index, scope)?),
             ),
-            Expr::Unary(op, inner) => CExpr::Unary(*op, Box::new(self.expr(inner, scope)?)),
-            Expr::Binary(op, a, b) => CExpr::Binary(
+            Expr::Unary(op, inner) => Tree::Unary(*op, Box::new(self.tree(inner, scope)?)),
+            Expr::Binary(op, a, b) => Tree::Binary(
                 *op,
-                Box::new(self.expr(a, scope)?),
-                Box::new(self.expr(b, scope)?),
+                Box::new(self.tree(a, scope)?),
+                Box::new(self.tree(b, scope)?),
             ),
-            Expr::Cond(c, a, b) => CExpr::Cond(
-                Box::new(self.expr(c, scope)?),
-                Box::new(self.expr(a, scope)?),
-                Box::new(self.expr(b, scope)?),
+            Expr::Cond(c, a, b) => Tree::Cond(
+                Box::new(self.tree(c, scope)?),
+                Box::new(self.tree(a, scope)?),
+                Box::new(self.tree(b, scope)?),
             ),
             Expr::Call(Builtin::Sizeof, args) => {
-                CExpr::Sizeof(self.field_slot(&args[0], scope, "sizeof")?)
+                Tree::Sizeof(self.field_slot(&args[0], scope, "sizeof")?)
             }
             Expr::Call(Builtin::Offsetof, args) => {
-                CExpr::Offsetof(self.field_slot(&args[0], scope, "offsetof")?)
+                Tree::Offsetof(self.field_slot(&args[0], scope, "offsetof")?)
             }
-            Expr::Call(Builtin::Bytesof, args) => CExpr::Bytesof(
+            Expr::Call(Builtin::Bytesof, args) => Tree::Bytesof(
                 args.iter()
                     .map(|a| self.field_slot(a, scope, "bytesof"))
                     .collect::<Result<_>>()?,
             ),
-            Expr::Call(b, args) => CExpr::Call(
+            Expr::Call(b, args) => Tree::Call(
                 *b,
                 args.iter()
-                    .map(|a| self.expr(a, scope))
+                    .map(|a| self.tree(a, scope))
                     .collect::<Result<_>>()?,
             ),
-            Expr::Host { function, args } => CExpr::Host(
+            Expr::Host { function, args } => Tree::Host(
                 *function,
                 args.iter()
-                    .map(|a| self.expr(a, scope))
+                    .map(|a| self.tree(a, scope))
                     .collect::<Result<_>>()?,
             ),
             Expr::Int(_)
@@ -1672,8 +1697,8 @@ impl Program {
         if depth > 64 {
             return None;
         }
-        let constant = |e: &CExpr| match e {
-            CExpr::Const(Value::Int(n)) if *n >= 0 => Some(*n as u64),
+        let constant = |e: &CExpr| match &e.tree {
+            Tree::Const(Value::Int(n)) if *n >= 0 => Some(*n as u64),
             _ => None,
         };
         match node {

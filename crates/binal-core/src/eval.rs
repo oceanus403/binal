@@ -14,7 +14,7 @@ use bytes::Bytes;
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 
-use crate::compile::CExpr;
+use crate::compile::{CExpr, Tree};
 use crate::error::ErrorKind;
 use crate::schema::{BinaryOp, Builtin, UnaryOp};
 use crate::value::Value;
@@ -77,28 +77,50 @@ pub(crate) trait Facts {
     }
 }
 
-/// The value a place expression -- a field, parameter, `it`, or a
-/// member or element of one -- names, borrowed rather than copied:
-/// reading `header.page_size` does not copy `header`. `None` for an
-/// expression that computes a new value.
-fn place<'f>(e: &CExpr, f: &'f dyn Facts) -> EvalResult<Option<&'f Value>> {
-    Ok(Some(match e {
-        CExpr::Field(slot) => f.field(*slot)?,
-        CExpr::Param(i) => f.param(*i),
-        CExpr::It => f.it().ok_or_else(|| invalid("`it` has no value here"))?,
-        CExpr::Member(base, name) => match place(base, f)? {
-            Some(base) => member(base, name)?,
-            None => return Ok(None),
-        },
-        CExpr::Index(base, index) => match place(base, f)? {
-            Some(base @ Value::Array(_)) => {
-                let i = to_index(&eval(index, f)?)?;
-                element(base, i)?
-            }
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
-    }))
+/// A compiled expression: evaluates against what the decoder or encoder
+/// knows.
+pub(crate) type Run = Box<dyn Fn(&dyn Facts) -> EvalResult<Value> + Send + Sync>;
+
+/// A compiled place expression -- a field, parameter, `it`, or a member
+/// or element of one -- that borrows the value it names rather than
+/// copying it: reading `header.page_size` does not copy `header`. It
+/// gives `None` when the value has to be computed instead (an element
+/// of bytes).
+type Place = Box<dyn for<'f> Fn(&'f dyn Facts) -> EvalResult<Option<&'f Value>> + Send + Sync>;
+
+fn place(t: &Tree) -> Option<Place> {
+    Some(match t {
+        Tree::Field(slot) => {
+            let slot = *slot;
+            Box::new(move |f| f.field(slot).map(Some))
+        }
+        Tree::Param(i) => {
+            let i = *i;
+            Box::new(move |f| Ok(Some(f.param(i))))
+        }
+        Tree::It => Box::new(|f| {
+            f.it()
+                .map(Some)
+                .ok_or_else(|| invalid("`it` has no value here"))
+        }),
+        Tree::Member(base, name) => {
+            let base = place(base)?;
+            let name = name.clone();
+            Box::new(move |f| match base(f)? {
+                Some(base) => member(base, &name).map(Some),
+                None => Ok(None),
+            })
+        }
+        Tree::Index(base, index) => {
+            let base = place(base)?;
+            let index = compile(index);
+            Box::new(move |f| match base(f)? {
+                Some(base @ Value::Array(_)) => element(base, to_index(&index(f)?)?).map(Some),
+                _ => Ok(None),
+            })
+        }
+        _ => return None,
+    })
 }
 
 fn member<'v>(base: &'v Value, name: &str) -> EvalResult<&'v Value> {
@@ -124,79 +146,133 @@ fn element(base: &Value, i: usize) -> EvalResult<&Value> {
 }
 
 pub(crate) fn eval(e: &CExpr, f: &dyn Facts) -> EvalResult<Value> {
-    if let Some(v) = place(e, f)? {
-        return Ok(v.clone());
+    (e.run)(f)
+}
+
+/// Compile an expression's tree into one closure per node, so that
+/// evaluating it dispatches on nothing: every choice the tree makes
+/// statically (the operator, a constant, a slot) is made here, once.
+pub(crate) fn compile(t: &Tree) -> Run {
+    let Some(place) = place(t) else {
+        return computed(t).expect("an expression that is not a place computes its value");
+    };
+    match computed(t) {
+        Some(computed) => Box::new(move |f| match place(f)? {
+            Some(v) => Ok(v.clone()),
+            None => computed(f),
+        }),
+        // A field, a parameter, or `it` always names a value.
+        None => Box::new(move |f| Ok(place(f)?.cloned().unwrap_or(Value::None))),
     }
-    Ok(match e {
-        CExpr::Const(v) => v.clone(),
-        CExpr::Field(_) | CExpr::Param(_) | CExpr::It => unreachable!("places"),
-        CExpr::Member(base, name) => member(&eval(base, f)?, name)?.clone(),
-        CExpr::Index(base, index) => {
-            let base = eval(base, f)?;
-            let i = to_index(&eval(index, f)?)?;
-            match &base {
-                Value::Bytes(b) => Value::Int(*b.get(i).ok_or_else(|| {
-                    invalid(format!("index {i} is out of range for {} bytes", b.len()))
-                })? as i128),
-                other => element(other, i)?.clone(),
-            }
+}
+
+/// The closure computing a value that is not borrowed from a place:
+/// `None` for a field, a parameter, and `it`, which are only places.
+fn computed(t: &Tree) -> Option<Run> {
+    Some(match t {
+        Tree::Field(_) | Tree::Param(_) | Tree::It => return None,
+        Tree::Const(v) => {
+            let v = v.clone();
+            Box::new(move |_| Ok(v.clone()))
         }
-        CExpr::Unary(op, inner) => {
-            let v = eval(inner, f)?;
+        Tree::Member(base, name) => {
+            let base = compile(base);
+            let name = name.clone();
+            Box::new(move |f| Ok(member(&base(f)?, &name)?.clone()))
+        }
+        Tree::Index(base, index) => {
+            let (base, index) = (compile(base), compile(index));
+            Box::new(move |f| {
+                let base = base(f)?;
+                let i = to_index(&index(f)?)?;
+                Ok(match &base {
+                    Value::Bytes(b) => Value::Int(*b.get(i).ok_or_else(|| {
+                        invalid(format!("index {i} is out of range for {} bytes", b.len()))
+                    })? as i128),
+                    other => element(other, i)?.clone(),
+                })
+            })
+        }
+        Tree::Unary(op, inner) => {
+            let inner = compile(inner);
             match op {
-                UnaryOp::Not => Value::Bool(!truth(&v)?),
-                UnaryOp::Neg => int_op(&Value::Int(0), &v, BinaryOp::Sub)?,
-                UnaryOp::BitNot => match v {
-                    Value::Int(i) => Value::Int(!i),
-                    other => Value::from_bigint(!to_big(&other)?),
-                },
-            }
-        }
-        CExpr::Binary(op, a, b) => match op {
-            BinaryOp::And => Value::Bool(truth(&eval(a, f)?)? && truth(&eval(b, f)?)?),
-            BinaryOp::Or => Value::Bool(truth(&eval(a, f)?)? || truth(&eval(b, f)?)?),
-            _ => binary(*op, &eval(a, f)?, &eval(b, f)?)?,
-        },
-        CExpr::Cond(c, a, b) => {
-            if truth(&eval(c, f)?)? {
-                eval(a, f)?
-            } else {
-                eval(b, f)?
-            }
-        }
-        CExpr::Sizeof(slot) => Value::Int(f.sizeof(*slot)? as i128),
-        CExpr::Offsetof(slot) => Value::Int(f.offsetof(*slot)? as i128),
-        CExpr::Bytesof(slots) => {
-            if let [slot] = slots.as_slice() {
-                Value::bytes(f.bytesof(*slot)?)
-            } else {
-                let mut out = Vec::new();
-                for slot in slots {
-                    out.extend_from_slice(&f.bytesof(*slot)?);
+                UnaryOp::Not => Box::new(move |f| Ok(Value::Bool(!truth(&inner(f)?)?))),
+                UnaryOp::Neg => {
+                    Box::new(move |f| int_op(&Value::Int(0), &inner(f)?, BinaryOp::Sub))
                 }
-                Value::bytes(out)
+                UnaryOp::BitNot => Box::new(move |f| {
+                    Ok(match inner(f)? {
+                        Value::Int(i) => Value::Int(!i),
+                        other => Value::from_bigint(!to_big(&other)?),
+                    })
+                }),
             }
         }
-        CExpr::Call(builtin, args) => call(*builtin, args, f)?,
-        CExpr::Host(function, args) => {
-            let args = args
-                .iter()
-                .map(|a| eval(a, f))
-                .collect::<EvalResult<Vec<_>>>()?;
-            let Some((host, mut scope)) = f.host() else {
-                return Err(EvalError::Failed(ErrorKind::Unsupported(
-                    "the schema uses host functions, and no host was given".into(),
-                )));
-            };
-            scope.it = f.it().cloned();
-            host.evaluate(*function, args, &scope).map_err(invalid)?
+        Tree::Binary(op, a, b) => {
+            let (op, a, b) = (*op, compile(a), compile(b));
+            match op {
+                BinaryOp::And => {
+                    Box::new(move |f| Ok(Value::Bool(truth(&a(f)?)? && truth(&b(f)?)?)))
+                }
+                BinaryOp::Or => {
+                    Box::new(move |f| Ok(Value::Bool(truth(&a(f)?)? || truth(&b(f)?)?)))
+                }
+                _ => Box::new(move |f| binary(op, &a(f)?, &b(f)?)),
+            }
+        }
+        Tree::Cond(c, a, b) => {
+            let (c, a, b) = (compile(c), compile(a), compile(b));
+            Box::new(move |f| if truth(&c(f)?)? { a(f) } else { b(f) })
+        }
+        Tree::Sizeof(slot) => {
+            let slot = *slot;
+            Box::new(move |f| Ok(Value::Int(f.sizeof(slot)? as i128)))
+        }
+        Tree::Offsetof(slot) => {
+            let slot = *slot;
+            Box::new(move |f| Ok(Value::Int(f.offsetof(slot)? as i128)))
+        }
+        Tree::Bytesof(slots) => match slots.as_slice() {
+            [slot] => {
+                let slot = *slot;
+                Box::new(move |f| Ok(Value::bytes(f.bytesof(slot)?)))
+            }
+            _ => {
+                let slots = slots.clone();
+                Box::new(move |f| {
+                    let mut out = Vec::new();
+                    for slot in &slots {
+                        out.extend_from_slice(&f.bytesof(*slot)?);
+                    }
+                    Ok(Value::bytes(out))
+                })
+            }
+        },
+        Tree::Call(builtin, args) => {
+            let builtin = *builtin;
+            let args: Vec<Run> = args.iter().map(compile).collect();
+            Box::new(move |f| call(builtin, &args, f))
+        }
+        Tree::Host(function, args) => {
+            let function = *function;
+            let args: Vec<Run> = args.iter().map(compile).collect();
+            Box::new(move |f| {
+                let args = args.iter().map(|a| a(f)).collect::<EvalResult<Vec<_>>>()?;
+                let Some((host, mut scope)) = f.host() else {
+                    return Err(EvalError::Failed(ErrorKind::Unsupported(
+                        "the schema uses host functions, and no host was given".into(),
+                    )));
+                };
+                scope.it = f.it().cloned();
+                host.evaluate(function, args, &scope).map_err(invalid)
+            })
         }
     })
 }
 
-fn call(b: Builtin, args: &[CExpr], f: &dyn Facts) -> EvalResult<Value> {
+fn call(b: Builtin, args: &[Run], f: &dyn Facts) -> EvalResult<Value> {
     use Builtin::*;
-    let arg = |i: usize| eval(&args[i], f);
+    let arg = |i: usize| args[i](f);
     let bytes_arg = |i: usize| -> EvalResult<Bytes> {
         match arg(i)? {
             Value::Bytes(b) => Ok(b),
