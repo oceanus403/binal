@@ -162,6 +162,16 @@ impl<'p> Entry<'p> {
         self
     }
 
+    /// The arguments for the type's parameters.
+    pub fn args(&self) -> &[Value] {
+        &self.args
+    }
+
+    /// The bounds applied to input.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
     fn check_args(&self, phase: Phase) -> Result<(), Error> {
         let ty = &self.program.types[self.id];
         if self.args.len() != ty.params.len() {
@@ -387,6 +397,13 @@ impl Document<'_> {
         let canonical = self.object_id(id)?;
         self.decoder.set_object_value(canonical, value);
         Ok(())
+    }
+
+    /// The object a reference names, as one id for every reference to
+    /// it (reading it if needed): two references name the same object
+    /// exactly when their identities are equal.
+    pub fn identity(&mut self, id: ObjectId) -> Result<ObjectId, Error> {
+        self.object_id(id).map(ObjectId)
     }
 
     /// Whether two references name the same object (reading both).

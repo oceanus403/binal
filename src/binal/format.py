@@ -1,0 +1,132 @@
+"""Formats defined as schemas: ``.binal`` text or portable JSON.
+
+A :class:`Format` is a compiled schema. It decodes and encodes any of
+its types with plain Python values -- structs are ``dict``s, enum
+values their variant names, arrays ``list``s -- and opens files as
+:class:`Document`\\ s, which keep references and their identity::
+
+    tiff = Format.load("formats/tiff.binal")
+    doc = tiff.open("Tiff", data)
+    ifd = doc.root["first"]            # a Reference
+    doc[ifd]["count"]                  # the IFD, read when first asked for
+    doc[ifd] = {...}                   # edit it
+    doc.encode()                       # lossless: the rest is kept
+
+A schema with host parts (see :mod:`binal.portable`) cannot run here:
+only the model it was lowered from supplies them.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from . import _native
+from ._native import Document, Reference
+from .errors import SchemaError
+
+if TYPE_CHECKING:
+    from .limits import Limits
+
+__all__ = ["Document", "Format", "Reference"]
+
+
+class Format:
+    """A compiled schema: decode, encode, and open any of its types."""
+
+    __slots__ = ("_native",)
+
+    def __init__(self, source: str) -> None:
+        """Compile ``.binal`` schema text."""
+        self._native = _native.Format(source)
+        self._refuse_host_parts()
+
+    @classmethod
+    def from_json(cls, text: str) -> Format:
+        """Compile a schema in its JSON form."""
+        fmt = cls.__new__(cls)
+        fmt._native = _native.Format.from_json(text)
+        fmt._refuse_host_parts()
+        return fmt
+
+    @classmethod
+    def load(cls, path: str | Path) -> Format:
+        """Compile the schema file at ``path``: JSON if it ends in
+        ``.json``, ``.binal`` text otherwise."""
+        path = Path(path)
+        text = path.read_text(encoding="utf-8")
+        return cls.from_json(text) if path.suffix == ".json" else cls(text)
+
+    def _refuse_host_parts(self) -> None:
+        parts = self._native.host_parts()
+        if parts:
+            listed = ", ".join(
+                f"{ty}.{field}" if field else ty for ty, field, _kind, _n in parts
+            )
+            raise SchemaError(
+                "the schema uses host functions or conversions, which only the "
+                f"model it was lowered from can run: {listed}"
+            )
+
+    @property
+    def types(self) -> tuple[str, ...]:
+        """The names of the schema's types."""
+        return tuple(self._native.types)
+
+    def decode(
+        self,
+        type_name: str,
+        data: bytes | bytearray | memoryview,
+        *args: object,
+        limits: Limits | None = None,
+    ) -> Any:
+        """Decode all of ``data`` as ``type_name``, every reference
+        replaced by its object. ``args`` are the type's parameters."""
+        return self._native.decode(type_name, data, *args, limits=limits)
+
+    def decode_prefix(
+        self,
+        type_name: str,
+        data: bytes | bytearray | memoryview,
+        *args: object,
+        limits: Limits | None = None,
+    ) -> tuple[Any, int]:
+        """Decode one ``type_name`` from the start of ``data``; returns
+        it and how many bytes it extends over."""
+        return self._native.decode_prefix(type_name, data, *args, limits=limits)
+
+    def encode(
+        self,
+        type_name: str,
+        value: object,
+        *args: object,
+        limits: Limits | None = None,
+    ) -> bytes:
+        """Encode ``value`` as ``type_name``. Computed fields may be left
+        out; objects behind references are allocated."""
+        return self._native.encode(type_name, value, *args, limits=limits)
+
+    def open(
+        self,
+        type_name: str,
+        data: bytes | bytearray | memoryview,
+        *args: object,
+        limits: Limits | None = None,
+    ) -> Document:
+        """Open ``data`` as a :class:`Document` of ``type_name``."""
+        return self._native.open(type_name, data, *args, limits=limits)
+
+    def fixed_size(self, type_name: str) -> int | None:
+        """The size in bytes of every ``type_name``, if they all have one."""
+        return self._native.fixed_size(type_name)
+
+    def to_source(self) -> str:
+        """The schema in canonical ``.binal`` text."""
+        return self._native.to_source()
+
+    def to_json(self) -> str:
+        """The schema in its JSON form."""
+        return self._native.to_json()
+
+    def __repr__(self) -> str:
+        return f"Format(types={list(self.types)!r})"

@@ -74,6 +74,7 @@ from .fields import (
     Terminated,
     When,
 )
+from .format import Document, Format, Reference
 from .io import BinaryReader, BinaryWriter
 from .layout import FieldLayout, ModelLayout
 from .limits import Limits
@@ -184,6 +185,7 @@ __all__ = [
     "DecimalFixed",
     "DecimalFloat",
     "DecodeError",
+    "Document",
     "Duration",
     "EncodeError",
     "EnumField",
@@ -199,6 +201,7 @@ __all__ = [
     "Float64",
     "Float80",
     "Float128",
+    "Format",
     "Greedy",
     "HostPart",
     "HostPartKind",
@@ -232,6 +235,7 @@ __all__ = [
     "Q",
     "Range",
     "Rational",
+    "Reference",
     "Schema",
     "SchemaError",
     "Sized",

@@ -1,0 +1,61 @@
+---
+title: Formats and Documents
+description: Run .binal schemas from Python, and edit files losslessly
+---
+
+A `Format` is a compiled schema, written in `.binal` text or portable
+JSON. It works with plain values: structs are `dict`s, enum values their
+variant names, arrays `list`s.
+
+```python
+from binal import Format
+
+fmt = Format("""
+struct List { head: ref(u8, null 0) Node }
+struct Node { value: u8, next: ref(u8, null 0) Node }
+""")
+
+fmt.encode("List", {"head": {"value": 5, "next": None}})   # b"\x01\x05\x00"
+fmt.decode("List", b"\x01\x05\x00")                      # {"head": {"value": 5, "next": None}}
+```
+
+`decode` replaces every reference by its object. `Format.load(path)`
+reads a schema file, and `export_schema(Model).format()` gives the
+format of a model.
+
+## Documents
+
+`open` keeps references as references:
+
+```python
+doc = fmt.open("List", bytes([1, 10, 3, 20, 1]))   # a cycle
+head = doc.root["head"]          # a Reference
+doc[head]                        # {"value": 10, "next": <Reference>}, read now
+second = doc[head]["next"]
+doc[second]["next"] == head      # True: the same object
+```
+
+- **Lazy.** An object is read the first time it is asked for;
+  `resolve_all()` reads everything reachable.
+- **Identity is not equality.** Two references are equal when they
+  name the same object. Two objects with equal values at different
+  addresses are different objects; `doc.same(a, b)` asks directly.
+  A reference belongs to its document and is refused by any other.
+- **Cycles and sharing are kept**, which a plain `decode` cannot do:
+  it reports a cycle as an error.
+- `doc.location(ref)` gives the object's type, address space,
+  address, and size.
+
+## Editing
+
+```python
+doc[head] = {"value": 99, "next": second}   # every reference to it sees this
+doc.root = {"head": {"value": 1, "next": None}}   # a plain value: a new object
+data = doc.encode()
+```
+
+`encode` is lossless: it writes over the original input, so bytes the
+schema does not describe are kept. Objects and positioned data stay
+where they were read while they still fit; an object that grew, or a
+new one, is appended, and every reference, size, and count that
+depends on it is recomputed.

@@ -38,6 +38,7 @@ from . import _native
 from .errors import SchemaError
 
 if TYPE_CHECKING:
+    from .format import Format
     from .model import BinaryModel
 
 __all__ = [
@@ -112,6 +113,13 @@ class PortableSchema:
     def to_source(self) -> str:
         """The schema as ``.binal`` text."""
         return _native.Format.from_json(self._json).to_source()
+
+    def format(self) -> Format:
+        """The schema compiled, to decode, encode, and open files with
+        plain values."""
+        from .format import Format
+
+        return Format.from_json(self._json)
 
 
 def host_parts(cls: type[BinaryModel]) -> tuple[HostPart, ...]:

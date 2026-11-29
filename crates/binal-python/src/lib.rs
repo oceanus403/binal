@@ -25,11 +25,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use binal_core::{
-    Entry, Error, ErrorKind, Host, HostKind, HostScope, HostValue, Limits, Phase, Program,
-    SchemaError, StructValue, Value,
+    Entry, Error, ErrorKind, Host, HostKind, HostScope, HostValue, Limits, ObjectId, Phase,
+    Program, SchemaError, StructValue, Value,
 };
 use num_bigint::BigInt;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
@@ -47,6 +47,20 @@ struct Bindings {
     models: HashMap<usize, (String, Vec<Py<PyString>>)>,
     /// Enum class (by identity) to its enum type name.
     enums: HashMap<usize, Arc<str>>,
+}
+
+/// The error to raise for `e`: the host's own binal error if it raised
+/// one; otherwise the runtime's, caused by whatever the host raised.
+fn fail_with(py: Python<'_>, host: Option<&Arc<PyHost>>, e: &Error) -> PyErr {
+    match host.and_then(|h| h.take_raised()) {
+        Some((raised, true)) => raised,
+        Some((raised, false)) => {
+            let err = data_error(py, e);
+            err.set_cause(py, Some(raised));
+            err
+        }
+        None => data_error(py, e),
+    }
 }
 
 /// Where a field was written: (path, start bit, end bit).
@@ -200,6 +214,17 @@ fn data_error(py: Python<'_>, e: &Error) -> PyErr {
 }
 
 fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'py, PyAny>> {
+    to_python_in(py, v, b, None)
+}
+
+/// A value as Python: within a document, references become
+/// [`Reference`] handles to its objects.
+fn to_python_in<'py>(
+    py: Python<'py>,
+    v: &Value,
+    b: &Bindings,
+    doc: Option<&Py<Document>>,
+) -> PyResult<Bound<'py, PyAny>> {
     Ok(match v {
         Value::Int(i) => int_to_python(py, *i)?,
         // Beyond 128 bits: through decimal text, which `int` parses exactly.
@@ -212,7 +237,7 @@ fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'p
             py,
             items
                 .iter()
-                .map(|item| to_python(py, item, b))
+                .map(|item| to_python_in(py, item, b, doc))
                 .collect::<PyResult<Vec<_>>>()?,
         )?
         .into_any(),
@@ -222,14 +247,14 @@ fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'p
                 let obj = object_new(py)?.call1((cls,))?;
                 let dict = obj.getattr("__dict__")?.cast_into::<PyDict>()?;
                 for (name, value) in s.iter() {
-                    dict.set_item(name, to_python(py, value, b)?)?;
+                    dict.set_item(name, to_python_in(py, value, b, doc)?)?;
                 }
                 obj
             }
             None => {
                 let dict = PyDict::new(py);
                 for (name, value) in s.iter() {
-                    dict.set_item(name, to_python(py, value, b)?)?;
+                    dict.set_item(name, to_python_in(py, value, b, doc)?)?;
                 }
                 dict.into_any()
             }
@@ -253,14 +278,24 @@ fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'p
             Some(obj) => obj.bind(py).clone(),
             None => return Err(PyTypeError::new_err("a host value from another binding")),
         },
-        // `decode` replaces references by their objects; documents,
-        // which keep them, are not exposed to Python yet.
-        Value::Ref(id) => {
-            return Err(PyTypeError::new_err(format!(
-                "unexpected reference @{}",
-                id.0
-            )));
-        }
+        // `decode` replaces references by their objects; a document
+        // keeps them, as handles.
+        Value::Ref(id) => match doc {
+            Some(doc) => Bound::new(
+                py,
+                Reference {
+                    doc: doc.clone_ref(py),
+                    id: id.0,
+                },
+            )?
+            .into_any(),
+            None => {
+                return Err(PyTypeError::new_err(format!(
+                    "unexpected reference @{} outside a document",
+                    id.0
+                )));
+            }
+        },
         Value::None => py.None().into_bound(py),
     })
 }
@@ -297,6 +332,16 @@ fn int_from_python(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
+    from_python_in(obj, b, None)
+}
+
+/// A Python value as a value; within a document, a [`Reference`] to one
+/// of its objects is that reference.
+fn from_python_in(
+    obj: &Bound<'_, PyAny>,
+    b: &Bindings,
+    doc: Option<&Bound<'_, Document>>,
+) -> PyResult<Value> {
     let py = obj.py();
     // The common case first: a plain `int` (not a bool or an enum member,
     // which are subclasses).
@@ -311,7 +356,7 @@ fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
         return Ok(Value::Bool(x.is_true()));
     }
     if obj.is_instance(enum_type(py)?)? {
-        let value = from_python(&obj.getattr("value")?, b)?;
+        let value = from_python_in(&obj.getattr("value")?, b, doc)?;
         // A member of a bound enum stays a typed enum value, so it comes
         // back as the same member.
         if let (Some(ty), Some(raw)) = (
@@ -351,7 +396,7 @@ fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
     if let Ok(list) = obj.cast::<PyList>() {
         return Ok(Value::Array(
             list.iter()
-                .map(|item| from_python(&item, b))
+                .map(|item| from_python_in(&item, b, doc))
                 .collect::<PyResult<_>>()?,
         ));
     }
@@ -361,7 +406,7 @@ fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
             let key = k
                 .cast::<PyString>()
                 .map_err(|_| PyTypeError::new_err("struct field names are strings"))?;
-            s.insert(key.to_str()?, from_python(&v, b)?);
+            s.insert(key.to_str()?, from_python_in(&v, b, doc)?);
         }
         return Ok(Value::Struct(s));
     }
@@ -370,10 +415,19 @@ fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
         let mut s = StructValue::of_type(name);
         for field in fields {
             if let Some(v) = dict.get_item(field.bind(py))? {
-                s.insert(field.bind(py).to_str()?, from_python(&v, b)?);
+                s.insert(field.bind(py).to_str()?, from_python_in(&v, b, doc)?);
             }
         }
         return Ok(Value::Struct(s));
+    }
+    if let Ok(r) = obj.cast::<Reference>() {
+        let r = r.get();
+        return match doc {
+            Some(doc) if r.doc.as_ptr() == doc.as_ptr() => Ok(Value::Ref(ObjectId(r.id))),
+            _ => Err(PyTypeError::new_err(
+                "a reference can only be used in the document it belongs to",
+            )),
+        };
     }
     // Anything else -- a tuple, a UUID, a Decimal -- is a host object,
     // for a host conversion to interpret.
@@ -556,15 +610,7 @@ impl Format {
     /// The error to raise: the host's own binal error if it raised one;
     /// otherwise the runtime's, caused by whatever the host raised.
     fn fail(&self, py: Python<'_>, e: &Error) -> PyErr {
-        match self.host.as_ref().and_then(|h| h.take_raised()) {
-            Some((raised, true)) => raised,
-            Some((raised, false)) => {
-                let err = data_error(py, e);
-                err.set_cause(py, Some(raised));
-                err
-            }
-            None => data_error(py, e),
-        }
+        fail_with(py, self.host.as_ref(), e)
     }
 }
 
@@ -779,6 +825,39 @@ impl Format {
         Ok(PyBytes::new(py, &bytes))
     }
 
+    /// Decode `data` as `type_name` into a document: its references stay
+    /// references, objects are read when first asked for, and encoding
+    /// it again is lossless.
+    #[pyo3(signature = (type_name, data, *args, limits = None, offset = 0))]
+    fn open(
+        slf: &Bound<'_, Self>,
+        type_name: &str,
+        data: &Bound<'_, PyAny>,
+        args: &Bound<'_, PyTuple>,
+        limits: Option<&Bound<'_, PyAny>>,
+        offset: usize,
+    ) -> PyResult<Document> {
+        let py = slf.py();
+        let this = slf.get();
+        // Check the type and arguments now, with the binding's errors.
+        let entry = this.entry(py, type_name, args, limits)?;
+        let owner = DocOwner {
+            program: this.program.clone(),
+            type_name: type_name.to_owned(),
+            args: entry.args().to_vec(),
+            limits: entry.limits(),
+            host: this.host.clone(),
+        };
+        drop(entry);
+        let data = input(data, offset)?;
+        let cell = DocCell::try_new(owner, |owner| owner.entry().open(data))
+            .map_err(|e| fail_with(py, this.host.as_ref(), &e))?;
+        Ok(Document {
+            cell,
+            bindings: this.bindings.clone(),
+        })
+    }
+
     /// The schema's host functions and conversions, as
     /// `(type, field, kind, number)` with kind `"function"` or
     /// `"conversion"`. Empty for a portable schema.
@@ -814,5 +893,253 @@ impl Format {
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Format>()?;
+    m.add_class::<Document>()?;
+    m.add_class::<Reference>()?;
     Ok(())
+}
+
+// -- Documents --------------------------------------------------------
+
+/// What a document needs to read and encode: the program it borrows,
+/// and the entry it was opened with.
+struct DocOwner {
+    program: Arc<Program>,
+    type_name: String,
+    args: Vec<Value>,
+    limits: Limits,
+    host: Option<Arc<PyHost>>,
+}
+
+impl DocOwner {
+    fn entry(&self) -> Entry<'_> {
+        let mut entry = self
+            .program
+            .entry(&self.type_name)
+            .expect("checked when the document was opened")
+            .with_args(self.args.clone())
+            .expect("checked when the document was opened")
+            .with_limits(self.limits);
+        if let Some(h) = &self.host {
+            entry = entry.with_host(h.clone());
+        }
+        entry
+    }
+}
+
+type Doc<'a> = binal_core::Document<'a>;
+
+self_cell::self_cell!(
+    /// A document together with the program it borrows.
+    struct DocCell {
+        owner: DocOwner,
+        #[not_covariant]
+        dependent: Doc,
+    }
+);
+
+/// A decoded file whose references keep their identity: objects are
+/// read when first asked for, shared objects stay shared, and encoding
+/// it is lossless.
+#[pyclass(unsendable, module = "binal")]
+struct Document {
+    cell: DocCell,
+    bindings: Arc<Bindings>,
+}
+
+impl Document {
+    fn fail(&self, py: Python<'_>, e: &Error) -> PyErr {
+        fail_with(py, self.cell.borrow_owner().host.as_ref(), e)
+    }
+
+    fn id_of(slf: &Bound<'_, Self>, reference: &Bound<'_, Reference>) -> PyResult<ObjectId> {
+        let r = reference.get();
+        if r.doc.as_ptr() != slf.as_ptr() {
+            return Err(PyValueError::new_err(
+                "the reference belongs to another document",
+            ));
+        }
+        Ok(ObjectId(r.id))
+    }
+}
+
+#[pymethods]
+impl Document {
+    /// The root value; references in it are `Reference`s.
+    #[getter]
+    fn root<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let this = slf.borrow();
+        let doc: Py<Document> = slf.clone().unbind();
+        this.cell
+            .with_dependent(|_, d| to_python_in(py, d.root(), &this.bindings, Some(&doc)))
+    }
+
+    /// Replace the root value. A `Reference` keeps pointing to its
+    /// object; a plain value where a reference goes is a new object.
+    #[setter]
+    fn set_root(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let bindings = slf.borrow().bindings.clone();
+        let value = from_python_in(value, &bindings, Some(slf))?;
+        slf.borrow_mut()
+            .cell
+            .with_dependent_mut(|_, d| d.set_root(value));
+        Ok(())
+    }
+
+    /// The value of the object `reference` names, read now if needed.
+    fn __getitem__<'py>(
+        slf: &Bound<'py, Self>,
+        reference: &Bound<'py, Reference>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let id = Self::id_of(slf, reference)?;
+        let doc: Py<Document> = slf.clone().unbind();
+        let mut this = slf.borrow_mut();
+        let bindings = this.bindings.clone();
+        let value = this
+            .cell
+            .with_dependent_mut(|_, d| d.object(id).map(|o| o.value.clone()));
+        let value = value.map_err(|e| this.fail(py, &e))?;
+        drop(this);
+        to_python_in(py, &value, &bindings, Some(&doc))
+    }
+
+    /// Replace the value of the object `reference` names: every
+    /// reference to it sees the new value.
+    fn __setitem__(
+        slf: &Bound<'_, Self>,
+        reference: &Bound<'_, Reference>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let py = slf.py();
+        let id = Self::id_of(slf, reference)?;
+        let bindings = slf.borrow().bindings.clone();
+        let value = from_python_in(value, &bindings, Some(slf))?;
+        let mut this = slf.borrow_mut();
+        let result = this.cell.with_dependent_mut(|_, d| d.set_object(id, value));
+        result.map_err(|e| this.fail(py, &e))
+    }
+
+    /// Whether two references name the same object.
+    fn same(
+        slf: &Bound<'_, Self>,
+        a: &Bound<'_, Reference>,
+        b: &Bound<'_, Reference>,
+    ) -> PyResult<bool> {
+        let py = slf.py();
+        let (a, b) = (Self::id_of(slf, a)?, Self::id_of(slf, b)?);
+        let mut this = slf.borrow_mut();
+        let result = this.cell.with_dependent_mut(|_, d| d.same(a, b));
+        result.map_err(|e| this.fail(py, &e))
+    }
+
+    /// Where the object `reference` names was read:
+    /// `(type_name, space, address, size)`.
+    fn location(
+        slf: &Bound<'_, Self>,
+        reference: &Bound<'_, Reference>,
+    ) -> PyResult<(String, usize, u64, u64)> {
+        let py = slf.py();
+        let id = Self::id_of(slf, reference)?;
+        let mut this = slf.borrow_mut();
+        let result = this.cell.with_dependent_mut(|_, d| {
+            d.object(id)
+                .map(|o| (o.type_name.to_string(), o.space, o.address, o.size))
+        });
+        result.map_err(|e| this.fail(py, &e))
+    }
+
+    /// Read every object, including those only other objects refer to.
+    fn resolve_all(&mut self, py: Python<'_>) -> PyResult<()> {
+        let result = self.cell.with_dependent_mut(|_, d| d.resolve_all());
+        result.map_err(|e| self.fail(py, &e))
+    }
+
+    /// The objects read so far, each once, as `(reference, value)`.
+    fn objects<'py>(slf: &Bound<'py, Self>) -> PyResult<Vec<(Reference, Bound<'py, PyAny>)>> {
+        let py = slf.py();
+        let doc: Py<Document> = slf.clone().unbind();
+        let this = slf.borrow();
+        this.cell.with_dependent(|_, d| {
+            d.objects()
+                .map(|(id, o)| {
+                    Ok((
+                        Reference {
+                            doc: doc.clone_ref(py),
+                            id: id.0,
+                        },
+                        to_python_in(py, &o.value, &this.bindings, Some(&doc))?,
+                    ))
+                })
+                .collect()
+        })
+    }
+
+    /// How many bytes of the input the root and the objects read so
+    /// far extend over.
+    #[getter]
+    fn extent(&self) -> u64 {
+        self.cell.with_dependent(|_, d| d.extent())
+    }
+
+    /// Encode the document, over its input: objects and positioned data
+    /// stay where they were read while they fit, and bytes the schema
+    /// does not describe are kept.
+    fn encode<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let result = self
+            .cell
+            .with_dependent_mut(|owner, d| owner.entry().encode_document(d));
+        let bytes = result.map_err(|e| self.fail(py, &e))?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+}
+
+/// A reference to an object of a document. References are handles:
+/// two are equal when they name the same object, however equal the
+/// values of different objects are.
+#[pyclass(frozen, module = "binal")]
+struct Reference {
+    doc: Py<Document>,
+    id: usize,
+}
+
+impl Reference {
+    fn identity(&self, py: Python<'_>) -> PyResult<usize> {
+        let doc = self.doc.bind(py);
+        let mut this = doc.borrow_mut();
+        let id = ObjectId(self.id);
+        let result = this.cell.with_dependent_mut(|_, d| d.identity(id));
+        result.map(|i| i.0).map_err(|e| this.fail(py, &e))
+    }
+}
+
+#[pymethods]
+impl Reference {
+    /// The document the referenced object belongs to.
+    #[getter]
+    fn document(&self, py: Python<'_>) -> Py<Document> {
+        self.doc.clone_ref(py)
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(other) = other.cast::<Reference>() else {
+            return Ok(false);
+        };
+        let other = other.get();
+        if other.doc.as_ptr() != self.doc.as_ptr() {
+            return Ok(false);
+        }
+        Ok(self.identity(py)? == other.identity(py)?)
+    }
+
+    fn __hash__(&self, py: Python<'_>) -> PyResult<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.doc.as_ptr() as usize, self.identity(py)?).hash(&mut h);
+        Ok(h.finish())
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Reference(@{})", self.id)
+    }
 }
