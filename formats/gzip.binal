@@ -1,0 +1,24 @@
+// gzip file (RFC 1952), one member.
+//
+// A header with optional extra field, name, comment, and header CRC,
+// then DEFLATE data and a trailer: the CRC-32 and size of the
+// uncompressed data, both checked by inflating it.
+
+struct Gzip {
+    byte_order little,
+    magic: bytes size 2 where magic == b"\x1f\x8b",
+    method: u8 where method == 8,
+    // 1 = text, 2 = header CRC, 4 = extra, 8 = name, 16 = comment.
+    flags: u8 where flags & 0xe0 == 0,
+    mtime: u32,
+    extra_flags: u8,
+    os: u8,
+    extra_length: u16 = sizeof(extra) if flags & 4 != 0,
+    extra: bytes size extra_length if flags & 4 != 0,
+    name: bytes terminated 0 if flags & 8 != 0,
+    comment: bytes terminated 0 if flags & 16 != 0,
+    header_crc: u16 if flags & 2 != 0,
+    data: bytes size input_size() - here() - 8,
+    crc: u32 where crc == crc32(inflate(data)),
+    size: u32 where size == len(inflate(data)) % 0x100000000,
+}

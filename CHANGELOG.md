@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The SQLite schema reads index b-trees: interior and leaf index pages,
   with index keys that spill into overflow pages, checked against
   sqlite3.
+- Format schemas for PNG, GIF, WAV, tar, and gzip, each checked against
+  an independent reader and re-encoded to the original bytes.
+- `octal(bytes)` in schema expressions: the number written in ASCII
+  octal digits, as tar headers store sizes.
 
 ### Fixed
 

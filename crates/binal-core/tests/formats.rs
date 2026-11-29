@@ -662,3 +662,182 @@ fn sqlite_overflow_chains_are_rebuilt_when_a_row_grows() {
     assert_eq!(body(3), Json::from(long));
     assert!(body(4).as_str().unwrap().starts_with("<4>"));
 }
+
+fn decode(p: &Program, ty: &str, data: &[u8]) -> Value {
+    p.entry(ty)
+        .unwrap()
+        .decode(data.to_vec())
+        .unwrap_or_else(|e| panic!("{ty}: {e}"))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn png() {
+    let p = schema("png");
+    let (data, exp) = fixture("image.png");
+    let png = decode(&p, "Png", &data);
+    let chunks = array(&png, "chunks");
+    assert_eq!(str_of(at(&chunks[0], "type")), "IHDR");
+    assert_eq!(
+        int(&chunks[0], "data.width"),
+        exp["width"].as_i64().unwrap() as i128
+    );
+    assert_eq!(
+        int(&chunks[0], "data.height"),
+        exp["height"].as_i64().unwrap() as i128
+    );
+    assert_eq!(exp["mode"], "RGB");
+    assert_eq!(int(&chunks[0], "data.color_type"), 2);
+    assert_eq!(int(&chunks[0], "data.bit_depth"), 8);
+    let text: serde_json::Map<String, Json> = chunks
+        .iter()
+        .filter(|c| str_of(at(c, "type")) == "tEXt")
+        .map(|c| {
+            (
+                str_of(at(c, "data.keyword")),
+                Json::from(str_of(at(c, "data.text"))),
+            )
+        })
+        .collect();
+    assert_eq!(Json::from(text), exp["text"]);
+    assert_eq!(str_of(at(chunks.last().unwrap(), "type")), "IEND");
+    round_trips(&p, "Png", &data, &png);
+
+    // A flipped bit in the image data breaks its chunk's CRC.
+    let mut bad = data.clone();
+    let idat = data.windows(4).position(|w| w == b"IDAT").unwrap();
+    bad[idat + 6] ^= 1;
+    assert!(p.entry("Png").unwrap().decode(bad).is_err());
+}
+
+#[test]
+fn gif() {
+    let p = schema("gif");
+    let (data, exp) = fixture("animation.gif");
+    let gif = decode(&p, "Gif", &data);
+    assert_eq!(int(&gif, "width"), exp["width"].as_i64().unwrap() as i128);
+    assert_eq!(int(&gif, "height"), exp["height"].as_i64().unwrap() as i128);
+    let blocks = array(&gif, "blocks");
+    let images = blocks
+        .iter()
+        .filter(|b| int(b, "introducer") == 0x2c)
+        .count();
+    assert_eq!(images as u64, exp["frames"].as_u64().unwrap());
+    // Each frame's delay, in hundredths of a second, is in its graphic
+    // control extension.
+    let durations: Vec<i64> = blocks
+        .iter()
+        .filter(|b| int(b, "introducer") == 0x21 && int(b, "extension.label") == 0xf9)
+        .map(|b| {
+            let d = at(b, "extension.data[0].data").as_bytes().unwrap();
+            i64::from(u16::from_le_bytes([d[1], d[2]])) * 10
+        })
+        .collect();
+    assert_eq!(Json::from(durations), exp["durations"]);
+    // The NETSCAPE2.0 application extension holds the loop count.
+    let app = blocks
+        .iter()
+        .find(|b| int(b, "introducer") == 0x21 && int(b, "extension.label") == 0xff)
+        .unwrap();
+    assert_eq!(str_of(at(app, "extension.data[0].data")), "NETSCAPE2.0");
+    let loop_count = at(app, "extension.data[1].data").as_bytes().unwrap();
+    assert_eq!(
+        i64::from(u16::from_le_bytes([loop_count[1], loop_count[2]])),
+        exp["loop"].as_i64().unwrap()
+    );
+    assert_eq!(int(blocks.last().unwrap(), "introducer"), 0x3b);
+    round_trips(&p, "Gif", &data, &gif);
+}
+
+#[test]
+fn wav() {
+    let p = schema("wav");
+    let (data, exp) = fixture("audio.wav");
+    let wav = decode(&p, "Wav", &data);
+    let chunks = array(&wav, "chunks");
+    let fmt = chunks
+        .iter()
+        .find(|c| str_of(at(c, "id")) == "fmt ")
+        .unwrap();
+    assert_eq!(
+        int(fmt, "body.channels"),
+        exp["channels"].as_i64().unwrap() as i128
+    );
+    assert_eq!(
+        int(fmt, "body.sample_rate"),
+        exp["sample_rate"].as_i64().unwrap() as i128
+    );
+    assert_eq!(
+        int(fmt, "body.bits_per_sample"),
+        exp["sample_width"].as_i64().unwrap() as i128 * 8
+    );
+    let samples = at(
+        chunks
+            .iter()
+            .find(|c| str_of(at(c, "id")) == "data")
+            .unwrap(),
+        "body",
+    )
+    .as_bytes()
+    .unwrap();
+    assert_eq!(hex(samples), exp["samples"]);
+    assert_eq!(
+        samples.len() as i128 / int(fmt, "body.block_align"),
+        exp["frames"].as_i64().unwrap() as i128
+    );
+    round_trips(&p, "Wav", &data, &wav);
+}
+
+#[test]
+fn tar() {
+    let p = schema("tar");
+    let (data, exp) = fixture("archive.tar");
+    let tar = decode(&p, "Tar", &data);
+    let members = array(&tar, "members");
+    let expected = exp["members"].as_array().unwrap();
+    // The last member is the first zero block, which ends the archive.
+    assert_eq!(members.len(), expected.len() + 1);
+    assert_eq!(str_of(at(members.last().unwrap(), "name")), "");
+    let octal = |m: &Value, field: &str| {
+        let text = str_of(at(m, field));
+        i64::from_str_radix(text.trim_matches(|c| c == '\0' || c == ' '), 8).unwrap()
+    };
+    for (m, e) in members.iter().zip(expected) {
+        let name = str_of(at(m, "name"));
+        assert_eq!(name.trim_end_matches('/'), e["name"]);
+        assert_eq!(int(m, "kind") == i128::from(b'5'), e["directory"] == true);
+        assert_eq!(octal(m, "mode"), e["mode"].as_i64().unwrap());
+        assert_eq!(octal(m, "mtime"), e["mtime"].as_i64().unwrap());
+        assert_eq!(str_of(at(m, "user")), e["user"]);
+        let content = at(m, "data").as_bytes().unwrap();
+        assert_eq!(content.len() as u64, e["size"].as_u64().unwrap());
+        assert_eq!(hex(content), e["content"]);
+    }
+    round_trips(&p, "Tar", &data, &tar);
+}
+
+#[test]
+fn gzip() {
+    let p = schema("gzip");
+    let (data, exp) = fixture("notes.txt.gz");
+    let gz = decode(&p, "Gzip", &data);
+    assert_eq!(int(&gz, "mtime"), exp["mtime"].as_i64().unwrap() as i128);
+    assert_eq!(str_of(at(&gz, "name")), "notes.txt");
+    let mut content = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::DeflateDecoder::new(at(&gz, "data").as_bytes().unwrap()),
+        &mut content,
+    )
+    .unwrap();
+    assert_eq!(content, exp["content"].as_str().unwrap());
+    round_trips(&p, "Gzip", &data, &gz);
+
+    // A wrong trailer CRC is rejected.
+    let mut bad = data.clone();
+    let crc = data.len() - 8;
+    bad[crc] ^= 1;
+    assert!(p.entry("Gzip").unwrap().decode(bad).is_err());
+}

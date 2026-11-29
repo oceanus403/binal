@@ -1,0 +1,35 @@
+// WAVE audio (RIFF).
+//
+// A RIFF container of chunks, each padded to an even size. The format
+// chunk is read; the samples and any other chunk stay bytes.
+
+struct Wav {
+    byte_order little,
+    riff: bytes size 4 where riff == b"RIFF",
+    length: u32 = sizeof(chunks) + 4,
+    wave: bytes size 4 where wave == b"WAVE",
+    chunks: [Chunk; rest] size length - 4,
+}
+
+struct Chunk {
+    id: bytes size 4,
+    length: u32 = sizeof(body),
+    body: ChunkBody(id) size length,
+    _: bytes size length % 2 = zeros(length % 2),
+}
+
+type ChunkBody(id: bytes) = match id {
+    b"fmt " => Format,
+    _ => bytes,
+}
+
+struct Format {
+    // 1 = integer PCM, 3 = IEEE float, 0xfffe = extensible.
+    tag: u16,
+    channels: u16 where channels > 0,
+    sample_rate: u32,
+    byte_rate: u32 = sample_rate * block_align,
+    block_align: u16,
+    bits_per_sample: u16,
+    extension: bytes,
+}

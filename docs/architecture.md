@@ -61,13 +61,13 @@ bytes; and `seek e`, which moves the cursor to an absolute position.
 division), comparisons, and `? :`, plus layout facts (`sizeof`,
 `offsetof`, `bytesof`, `start`, `here`, `index`, `input_size`),
 integrity (`crc8` … `crc64`, `adler32`), transforms (`inflate`,
-`zeros`, `rfind`), and `min`/`max`. An expression that decides *how to read* a field sees only
+`zeros`, `rfind`, `octal`), and `min`/`max`. An expression that decides *how to read* a field sees only
 earlier fields. Computed values and checks may read any field, because
 they run once the struct is complete.
 
 ### The two structural primitives
 
-The six real formats in `formats/` showed exactly where the scalar
+The first six real formats in `formats/` showed exactly where the scalar
 core broke down. Each break came from one of two missing concepts:
 
 | Problem in a real format | Missing concept |
@@ -235,7 +235,12 @@ Edit a document (`set_root`, `set_object`) and call
 | PCAPNG | `dpkt` → `dpkt` | link type, snap length, every packet and timestamp; exact round-trip |
 | TIFF | Pillow → Pillow | IFD entries and values, chain end; exact round-trip over the file |
 | MP4 | ffmpeg → ffprobe | box tree, durations including edit-list priming, sample counts; exact round-trip |
-| SQLite | sqlite3 → sqlite3 | header, schema table, all 300 rows of a multi-level b-tree; exact round-trip over the file |
+| SQLite | sqlite3 → sqlite3 | header, schema table, all 300 rows of a multi-level b-tree, every key of a multi-level index; exact round-trip over the file |
+| PNG | Pillow → Pillow | header, text chunks, every chunk CRC; exact round-trip |
+| GIF | Pillow → Pillow | screen size, frames, per-frame delays, loop count; exact round-trip |
+| WAV | wave → wave | format chunk, samples; exact round-trip |
+| tar | tarfile → tarfile | member names, modes, times, owners, contents; exact round-trip |
+| gzip | gzip → gzip | header, name, content checked by CRC-32 and size; exact round-trip |
 
 `formats/fixtures/generate.py` regenerates every fixture and its
 expected values.

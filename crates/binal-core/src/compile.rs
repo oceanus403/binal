@@ -1492,10 +1492,10 @@ impl Compiler<'_> {
                 }
                 Kind::Int
             }
-            Rfind | Inflate => {
+            Rfind | Inflate | Octal => {
                 arity(1)?;
                 self.expect(&args[0], scope, &Kind::Bytes, &what)?;
-                if b == Rfind { Kind::Int } else { Kind::Bytes }
+                if b == Inflate { Kind::Bytes } else { Kind::Int }
             }
             Zeros => {
                 arity(1)?;

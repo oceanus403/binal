@@ -264,6 +264,9 @@ fn call(b: Builtin, args: &[CExpr], f: &dyn Facts) -> EvalResult<Value> {
             }
             Value::bytes(out)
         }
+        Octal => Value::Int(octal(&bytes_arg(0)?).ok_or_else(|| {
+            invalid("`octal` takes up to 42 ASCII octal digits, space-padded or NUL-ended")
+        })?),
         Crc8 | Crc16 | Crc16Modbus | Crc32 | Crc32c | Crc64 | Adler32 => {
             Value::Int(checksum(b, &bytes_arg(0)?))
         }
@@ -278,6 +281,20 @@ fn call(b: Builtin, args: &[CExpr], f: &dyn Facts) -> EvalResult<Value> {
             if less == (b == Min) { x } else { y }
         }
         Sizeof | Offsetof | Bytesof => unreachable!("lowered to dedicated nodes"),
+    })
+}
+
+fn octal(text: &[u8]) -> Option<i128> {
+    let text = text.strip_suffix(b"\0").unwrap_or(text);
+    let text = text.strip_suffix(b" ").unwrap_or(text);
+    let digits = text.trim_ascii_start();
+    if digits.is_empty() || digits.len() > 42 {
+        return None;
+    }
+    digits.iter().try_fold(0i128, |n, &d| {
+        (b'0'..=b'7')
+            .contains(&d)
+            .then(|| n << 3 | i128::from(d - b'0'))
     })
 }
 

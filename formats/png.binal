@@ -1,0 +1,39 @@
+// PNG image (ISO/IEC 15948).
+//
+// A signature, then chunks up to IEND. Every chunk's CRC-32 covers its
+// type and data. The header and text chunks are read; other chunks,
+// including the compressed image data, are kept as bytes.
+
+struct Png {
+    byte_order big,
+    signature: bytes size 8 where signature == b"\x89PNG\r\n\x1a\n",
+    chunks: [Chunk; until it.type == b"IEND"],
+}
+
+struct Chunk {
+    length: u32 = sizeof(data),
+    type: bytes size 4,
+    data: ChunkData(type) size length,
+    crc: u32 = crc32(bytesof(type, data)),
+}
+
+type ChunkData(type: bytes) = match type {
+    b"IHDR" => Header,
+    b"tEXt" => Text,
+    _ => bytes,
+}
+
+struct Header {
+    width: u32 where width > 0,
+    height: u32 where height > 0,
+    bit_depth: u8,
+    color_type: u8 where color_type == 0 || color_type == 2 || color_type == 3 || color_type == 4 || color_type == 6,
+    compression: u8 where compression == 0,
+    filter: u8 where filter == 0,
+    interlace: u8 where interlace <= 1,
+}
+
+struct Text {
+    keyword: str(latin1) terminated 0,
+    text: str(latin1),
+}

@@ -9,6 +9,11 @@ with binal:
     ZIP     zipfile                                    -> zipfile
     SQLite  sqlite3 (tables, overflow pages, an index) -> sqlite3
     TIFF    Pillow                                     -> Pillow
+    PNG     Pillow                                     -> Pillow
+    GIF     Pillow                                     -> Pillow
+    WAV     wave                                       -> wave
+    tar     tarfile                                    -> tarfile
+    gzip    gzip                                       -> gzip
     MP4     ffmpeg                                     -> ffprobe
     PCAPNG  dpkt                                       -> dpkt
 
@@ -329,6 +334,156 @@ def tiff_image() -> None:
     )
 
 
+# -- PNG and GIF ---------------------------------------------------------
+
+
+def png_image() -> None:
+    from PIL import Image, PngImagePlugin
+
+    img = Image.new("RGB", (6, 4))
+    img.putdata([(x * 40, y * 60, 120) for y in range(4) for x in range(6)])
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Title", "binal fixture")
+    info.add_text("Author", "binal")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", pnginfo=info)
+    data = buf.getvalue()
+    back = Image.open(io.BytesIO(data))
+    back.load()
+    save(
+        "image.png",
+        data,
+        {
+            "width": back.width,
+            "height": back.height,
+            "mode": back.mode,
+            "text": dict(back.text),
+        },
+    )
+
+
+def gif_animation() -> None:
+    from PIL import Image
+
+    frames = []
+    for i in range(3):
+        frame = Image.new("P", (8, 5))
+        frame.putpalette([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+        frame.putdata([(x + y + i) % 4 for y in range(5) for x in range(8)])
+        frames.append(frame)
+    buf = io.BytesIO()
+    frames[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=[100, 200, 300],
+        loop=0,
+        optimize=False,
+    )
+    data = buf.getvalue()
+    back = Image.open(io.BytesIO(data))
+    durations = []
+    for i in range(back.n_frames):
+        back.seek(i)
+        durations.append(back.info["duration"])
+    save(
+        "animation.gif",
+        data,
+        {
+            "width": back.width,
+            "height": back.height,
+            "frames": back.n_frames,
+            "durations": durations,
+            "loop": back.info["loop"],
+        },
+    )
+
+
+# -- WAV, tar, gzip ------------------------------------------------------
+
+
+def wav_audio() -> None:
+    import wave
+
+    samples = b"".join(
+        struct.pack("<hh", (i * 997) % 65536 - 32768, -i * 50) for i in range(50)
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(samples)
+    data = buf.getvalue()
+    with wave.open(io.BytesIO(data), "rb") as r:
+        expected = {
+            "channels": r.getnchannels(),
+            "sample_width": r.getsampwidth(),
+            "sample_rate": r.getframerate(),
+            "frames": r.getnframes(),
+            "samples": r.readframes(r.getnframes()).hex(),
+        }
+    save("audio.wav", data, expected)
+
+
+def tar_archive() -> None:
+    import tarfile
+
+    files = {
+        "docs/readme.txt": b"binal reads tar archives.\n",
+        "data.bin": bytes(range(256)) * 3,
+        "empty": b"",
+    }
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name in ("docs", *files):
+            info = tarfile.TarInfo(name)
+            info.mtime = 1_700_000_000
+            info.uname = info.gname = "binal"
+            if name == "docs":
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                tar.addfile(info)
+            else:
+                info.size = len(files[name])
+                info.mode = 0o644
+                tar.addfile(info, io.BytesIO(files[name]))
+    data = buf.getvalue()
+    members = []
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        for m in tar.getmembers():
+            f = tar.extractfile(m)
+            members.append(
+                {
+                    "name": m.name,
+                    "size": m.size,
+                    "mode": m.mode,
+                    "mtime": m.mtime,
+                    "directory": m.isdir(),
+                    "user": m.uname,
+                    "content": f.read().hex() if f else "",
+                }
+            )
+    save("archive.tar", data, {"members": members})
+
+
+def gzip_file() -> None:
+    import gzip
+
+    content = b"binal reads gzip files. " * 40
+    buf = io.BytesIO()
+    with gzip.GzipFile(
+        filename="notes.txt", mode="wb", fileobj=buf, mtime=1_700_000_000
+    ) as g:
+        g.write(content)
+    data = buf.getvalue()
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as g:
+        back = g.read()
+        mtime = g.mtime
+    save("notes.txt.gz", data, {"content": back.decode(), "mtime": mtime})
+
+
 # -- MP4 -----------------------------------------------------------------
 
 
@@ -424,5 +579,10 @@ if __name__ == "__main__":
     sqlite_overflow_db()
     sqlite_index_db()
     tiff_image()
+    png_image()
+    gif_animation()
+    wav_audio()
+    tar_archive()
+    gzip_file()
     mp4_video()
     pcapng_capture()

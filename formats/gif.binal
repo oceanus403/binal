@@ -1,0 +1,47 @@
+// GIF image (GIF89a, also GIF87a).
+//
+// A logical screen with an optional global color table, then blocks up
+// to the trailer: extensions and images. Their data comes in sub-blocks
+// of up to 255 bytes, ended by an empty one. Image data stays
+// LZW-compressed.
+
+struct Gif {
+    byte_order little,
+    signature: bytes size 6 where signature == b"GIF87a" || signature == b"GIF89a",
+    width: u16,
+    height: u16,
+    flags: u8,
+    background: u8,
+    aspect: u8,
+    global_colors: bytes size 3 * (2 << (flags & 7)) if flags & 0x80 != 0,
+    blocks: [Block; until it.introducer == 0x3b],
+}
+
+struct Block {
+    // 0x21 = extension, 0x2c = image, 0x3b = trailer.
+    introducer: u8 where introducer == 0x21 || introducer == 0x2c || introducer == 0x3b,
+    extension: Extension if introducer == 0x21,
+    image: Image if introducer == 0x2c,
+}
+
+struct Extension {
+    // 0xf9 = graphic control, 0xff = application, 0xfe = comment.
+    label: u8,
+    data: [SubBlock; until it.length == 0],
+}
+
+struct Image {
+    left: u16,
+    top: u16,
+    width: u16,
+    height: u16,
+    flags: u8,
+    local_colors: bytes size 3 * (2 << (flags & 7)) if flags & 0x80 != 0,
+    min_code_size: u8 where min_code_size >= 2 && min_code_size <= 8,
+    data: [SubBlock; until it.length == 0],
+}
+
+struct SubBlock {
+    length: u8 = sizeof(data),
+    data: bytes size length,
+}

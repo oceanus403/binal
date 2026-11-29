@@ -1,0 +1,35 @@
+// POSIX ustar archive (IEEE 1003.1).
+//
+// Each member is a 512-byte header and its contents, padded to whole
+// 512-byte blocks. Numbers are ASCII octal. The archive ends with zero
+// blocks: the first is read as a member with an empty name, the rest
+// must be zeros. The header checksum is not verified.
+
+struct Tar {
+    members: [Member; until it.name == b""],
+    end: bytes where end == zeros(len(end)),
+}
+
+struct Member {
+    name: bytes padded 100,
+    mode: bytes size 8,
+    uid: bytes size 8,
+    gid: bytes size 8,
+    size_text: bytes size 12,
+    mtime: bytes size 12,
+    checksum: bytes size 8,
+    // b"0" = file, b"5" = directory, b"2" = symbolic link.
+    kind: u8,
+    link_name: bytes padded 100,
+    magic: bytes size 6 where name == b"" || magic == b"ustar\x00",
+    version: bytes size 2,
+    user: bytes padded 32,
+    group: bytes padded 32,
+    dev_major: bytes size 8,
+    dev_minor: bytes size 8,
+    prefix: bytes padded 155,
+    _: bytes size 12 = zeros(12),
+    let size = name == b"" ? 0 : octal(size_text),
+    data: bytes size size,
+    _: bytes size (512 - size % 512) % 512 = zeros((512 - size % 512) % 512),
+}

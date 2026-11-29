@@ -716,6 +716,9 @@ pub enum Builtin {
     Zeros,
     /// zlib/DEFLATE decompression of raw DEFLATE data.
     Inflate,
+    /// The number written in ASCII octal digits, as tar stores sizes:
+    /// leading spaces and a trailing NUL or space are ignored.
+    Octal,
     Crc8,
     Crc16,
     Crc16Modbus,
@@ -740,6 +743,7 @@ impl Builtin {
         ("rfind", Builtin::Rfind),
         ("zeros", Builtin::Zeros),
         ("inflate", Builtin::Inflate),
+        ("octal", Builtin::Octal),
         ("crc8", Builtin::Crc8),
         ("crc16", Builtin::Crc16),
         ("crc16_modbus", Builtin::Crc16Modbus),

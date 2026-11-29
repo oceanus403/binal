@@ -1001,3 +1001,22 @@ fn a_size_known_once_the_whole_input_is_written_reads_here_where_the_field_start
     );
     round_trip(&p, "F", value, b"\x07abc\x01\x02");
 }
+
+#[test]
+fn octal_reads_ascii_octal_numbers_as_tar_writes_them() {
+    let p = program("struct F { text: bytes size 8, let n = octal(text), data: bytes size n }");
+    let v = p
+        .entry("F")
+        .unwrap()
+        .decode(b"0000012\0abcdefghij".to_vec())
+        .unwrap();
+    assert_eq!(v.get("data"), Some(&b(b"abcdefghij")));
+    // Space-padded, as older tars write them.
+    let v = p
+        .entry("F")
+        .unwrap()
+        .decode(b"     3 \0xyz".to_vec())
+        .unwrap();
+    assert_eq!(v.get("data"), Some(&b(b"xyz")));
+    assert!(p.entry("F").unwrap().decode(b"0000009\0".to_vec()).is_err());
+}

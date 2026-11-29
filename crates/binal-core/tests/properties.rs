@@ -148,9 +148,11 @@ fn formats_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../formats")
 }
 
+const FORMAT_COUNT: usize = 13;
+
 /// Each format schema, its root type and arguments, and a fixture.
 fn formats() -> Vec<(Program, &'static str, Vec<Value>, Vec<u8>)> {
-    let cases: [(&str, &str, Vec<Value>, &str); 7] = [
+    let cases: [(&str, &str, Vec<Value>, &str); FORMAT_COUNT] = [
         ("elf", "Elf", vec![], "elf64le.bin"),
         ("elf", "Elf", vec![], "elf32be.bin"),
         ("zip", "Zip", vec![], "archive.zip"),
@@ -163,6 +165,17 @@ fn formats() -> Vec<(Program, &'static str, Vec<Value>, Vec<u8>)> {
             vec![Value::Int(2), Value::Int(1024), Value::Int(1024)],
             "database.sqlite",
         ),
+        (
+            "sqlite",
+            "Table",
+            vec![Value::Int(3), Value::Int(512), Value::Int(512)],
+            "index.sqlite",
+        ),
+        ("png", "Png", vec![], "image.png"),
+        ("gif", "Gif", vec![], "animation.gif"),
+        ("wav", "Wav", vec![], "audio.wav"),
+        ("tar", "Tar", vec![], "archive.tar"),
+        ("gzip", "Gzip", vec![], "notes.txt.gz"),
     ];
     cases
         .into_iter()
@@ -178,7 +191,7 @@ fn formats() -> Vec<(Program, &'static str, Vec<Value>, Vec<u8>)> {
 /// A corruption of a fixture: some bytes overwritten, and possibly cut.
 fn corruption() -> impl Strategy<Value = (usize, Vec<(usize, u8)>, Option<usize>)> {
     (
-        0usize..7,
+        0usize..FORMAT_COUNT,
         prop::collection::vec((any::<usize>(), any::<u8>()), 1..8),
         prop::option::of(any::<usize>()),
     )
@@ -218,7 +231,7 @@ proptest! {
 
     /// Arbitrary bytes against every format: never a panic.
     #[test]
-    fn arbitrary_bytes_never_panic(which in 0usize..7, data in prop::collection::vec(any::<u8>(), 0..512)) {
+    fn arbitrary_bytes_never_panic(which in 0usize..FORMAT_COUNT, data in prop::collection::vec(any::<u8>(), 0..512)) {
         thread_local! {
             static FORMATS: Vec<(Program, &'static str, Vec<Value>, Vec<u8>)> = formats();
         }
