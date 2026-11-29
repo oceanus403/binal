@@ -201,20 +201,21 @@ fn data_error(py: Python<'_>, e: &Error) -> PyErr {
 
 fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'py, PyAny>> {
     Ok(match v {
-        Value::Int(i) => i.into_pyobject(py)?.into_any(),
+        Value::Int(i) => int_to_python(py, *i)?,
         // Beyond 128 bits: through decimal text, which `int` parses exactly.
         Value::BigInt(n) => py.get_type::<PyInt>().call1((n.to_string(),))?,
         Value::Float(f) => PyFloat::new(py, *f).into_any(),
         Value::Bool(x) => PyBool::new(py, *x).to_owned().into_any(),
         Value::Bytes(x) => PyBytes::new(py, x).into_any(),
         Value::Str(s) => PyString::new(py, s).into_any(),
-        Value::Array(items) => {
-            let list = PyList::empty(py);
-            for item in items {
-                list.append(to_python(py, item, b)?)?;
-            }
-            list.into_any()
-        }
+        Value::Array(items) => PyList::new(
+            py,
+            items
+                .iter()
+                .map(|item| to_python(py, item, b))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?
+        .into_any(),
         Value::Struct(s) => match s.type_name().and_then(|t| b.classes.get(t)) {
             Some(cls) => {
                 let cls = cls.bind(py);
@@ -246,7 +247,7 @@ fn to_python<'py>(py: Python<'py>, v: &Value, b: &Bindings) -> PyResult<Bound<'p
             }
             (None, Some(name)) => PyString::new(py, name).into_any(),
             // A value that names no variant of an open enum stays an int.
-            (_, None) => e.value.into_pyobject(py)?.into_any(),
+            (_, None) => int_to_python(py, e.value)?,
         },
         Value::Host(h) => match h.0.downcast_ref::<Py<PyAny>>() {
             Some(obj) => obj.bind(py).clone(),
@@ -268,8 +269,40 @@ fn host(obj: &Bound<'_, PyAny>) -> Value {
     Value::Host(HostValue(Arc::new(obj.clone().unbind())))
 }
 
+/// A Python `int`. Machine-word values take the direct conversion; the
+/// 128-bit one goes through a byte array.
+fn int_to_python(py: Python<'_>, i: i128) -> PyResult<Bound<'_, PyAny>> {
+    Ok(match i64::try_from(i) {
+        Ok(small) => small.into_pyobject(py)?.into_any(),
+        Err(_) => i.into_pyobject(py)?.into_any(),
+    })
+}
+
+/// A Python `int` as a value (`obj` is an `int`).
+fn int_from_python(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
+    if let Ok(small) = obj.extract::<i64>() {
+        return Ok(Value::Int(small as i128));
+    }
+    Ok(match obj.extract::<i128>() {
+        Ok(i) => Value::Int(i),
+        Err(_) => {
+            let text = obj.str()?;
+            Value::from_bigint(
+                text.to_str()?
+                    .parse::<BigInt>()
+                    .map_err(|e| PyTypeError::new_err(e.to_string()))?,
+            )
+        }
+    })
+}
+
 fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
     let py = obj.py();
+    // The common case first: a plain `int` (not a bool or an enum member,
+    // which are subclasses).
+    if obj.is_exact_instance_of::<PyInt>() {
+        return int_from_python(obj);
+    }
     if obj.is_none() {
         return Ok(Value::None);
     }
@@ -300,17 +333,7 @@ fn from_python(obj: &Bound<'_, PyAny>, b: &Bindings) -> PyResult<Value> {
         return Ok(value);
     }
     if obj.is_instance_of::<PyInt>() {
-        return Ok(match obj.extract::<i128>() {
-            Ok(i) => Value::Int(i),
-            Err(_) => {
-                let text = obj.str()?;
-                Value::from_bigint(
-                    text.to_str()?
-                        .parse::<BigInt>()
-                        .map_err(|e| PyTypeError::new_err(e.to_string()))?,
-                )
-            }
-        });
+        return int_from_python(obj);
     }
     if let Ok(f) = obj.cast::<PyFloat>() {
         return Ok(Value::Float(f.value()));
