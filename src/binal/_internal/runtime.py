@@ -16,13 +16,12 @@ read past the record.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .. import _native
-from ..errors import BinalError, DecodeError
+from ..errors import BinalError, DecodeError, EncodeError, ValidationError
 from .lower import Lowered, Opaque, lower
 from .spec import config_of, specs_of
 from .validate import validate_model
@@ -72,39 +71,13 @@ def runtime(cls: type[BinaryModel]) -> Runtime:
 def _prefix_path(exc: BinalError, name: str, offset: int = 0) -> BinalError:
     """The error with the model's name before its path, and its offset
     made relative to the whole input."""
-    path = getattr(exc, "path", None)
-    if path is not None and not path.startswith(name):
-        exc.path = f"{name}.{path}" if path else name
-    at = getattr(exc, "offset", None)
-    if offset and at is not None:
-        exc.offset = at + offset
+    if not isinstance(exc, DecodeError | EncodeError | ValidationError):
+        return exc
+    if not exc.path.startswith(name):
+        exc.path = f"{name}.{exc.path}" if exc.path else name
+    if offset and exc.offset is not None:
+        exc.offset += offset
     return exc
-
-
-def _window(reader: Reader, start: int, n: int) -> tuple[Any, bool]:
-    """Up to ``n`` bytes of ``reader`` from ``start``, and whether more
-    could follow them."""
-    file = getattr(reader, "_file", None)
-    if file is not None:
-        size: int = reader._file_size
-        n = max(0, min(n, size - start))
-        return os.pread(file.fileno(), n, start), start + n < size
-    fill = getattr(reader, "_fill", None)
-    if type(reader).__name__ == "StreamReader" and fill is not None:
-        before = len(reader._data)
-        try:
-            fill(start - reader.pos + n)
-        except DecodeError:
-            pass
-        data = reader._data
-        grew = len(data) > before
-        # A copy: the stream's buffer is compacted later, which a
-        # lingering view of it would prevent.
-        return bytes(data[start : start + n]), grew or len(data) - start >= n
-    data = reader._data
-    if isinstance(data, bytes):
-        return data[start:] if start else data, False
-    return bytes(data[start:]), False
 
 
 def decode_into[ModelT: "BinaryModel"](
@@ -136,7 +109,7 @@ def decode_into[ModelT: "BinaryModel"](
         else (rt.format.fixed_size(rt.root) or 1)
     )
     while True:
-        data, more = _window(reader, start, want)
+        data, more = reader.window(start, want)
         try:
             value, consumed, spans = rt.format.decode_prefix_spans(
                 rt.root, data, *args, limits=config.limits

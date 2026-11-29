@@ -299,6 +299,19 @@ class Reader:
         """Restore a position saved by :meth:`checkpoint`."""
         self.pos, self._bit_pos, self._bit_byte, self.bit_order = checkpoint
 
+    def window(self, start: int, n: int) -> tuple[bytes, bool]:
+        """Up to ``n`` input bytes from absolute position ``start``, and
+        whether more input could follow them.
+
+        The in-memory reader holds its whole input, so it returns all
+        of it from ``start`` (without copying when the input is bytes)
+        and nothing can follow.
+        """
+        data = self._data
+        if isinstance(data, bytes):
+            return (data[start:] if start else data), False
+        return bytes(data[start:]), False
+
     def _fill(self, n: int) -> None:
         """Ensure ``n`` bytes are buffered from the current position.
 

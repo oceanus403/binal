@@ -157,6 +157,20 @@ class StreamReader(Reader):
                 )
             self.pos = pos
 
+    def window(self, start: int, n: int) -> tuple[bytes, bool]:
+        """Up to ``n`` bytes from ``start``, pulling exactly what is
+        missing from the stream; more could follow unless it ended."""
+        before = len(self._data)
+        try:
+            self._fill(start - self.pos + n)
+        except DecodeError:
+            pass
+        data = self._data
+        grew = len(data) > before
+        # A copy: the buffer is compacted later, which a lingering view
+        # of it would prevent.
+        return bytes(data[start : start + n]), grew or len(data) - start >= n
+
     def _fill(self, n: int) -> None:
         """Buffer at least ``n`` bytes from the current position, or EOF.
 

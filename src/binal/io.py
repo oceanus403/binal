@@ -187,6 +187,14 @@ class BinaryReader(Reader):
         """Size of the backing file, or None for an in-memory reader."""
         return self._file_size
 
+    def window(self, start: int, n: int) -> tuple[bytes, bool]:
+        """Up to ``n`` bytes from ``start`` and whether more follow; a
+        file-backed reader reads just those bytes from the file."""
+        if self._file is None or self._file_size is None:
+            return super().window(start, n)
+        n = max(0, min(n, self._file_size - start))
+        return os.pread(self._file.fileno(), n, start), start + n < self._file_size
+
     def _check_open(self, path: str = "") -> None:
         if self._closed:
             raise DecodeError(
