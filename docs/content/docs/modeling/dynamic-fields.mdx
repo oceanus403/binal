@@ -159,7 +159,7 @@ class Shape(BinaryModel, byte_order="big"):
 Shape(kind=2, shape=Square(side=5)).encode()  # b'\x02\x00\x05'
 ```
 
-A union without `TaggedUnion` is untagged: decoding tries the member models in declaration order and keeps the first that decodes, rewinding after each failure, and raises `DecodeError` naming every member's error when none does. Encoding writes the member the value is an instance of. Order the members from the most to the least specific, since a permissive member listed first wins. On a stream whose length is not yet known, running out of input propagates instead of trying the next member.
+A union without `TaggedUnion` is untagged: decoding tries the member models in declaration order and keeps the first that decodes, rewinding after each failure, and raises `DecodeError` with the last member's error when none does. Encoding writes the member the value is an instance of. Order the members from the most to the least specific, since a permissive member listed first wins. On a stream whose length is not yet known, running out of input propagates instead of trying the next member.
 
 ```python
 from typing import Annotated
