@@ -22,7 +22,11 @@ if TYPE_CHECKING:
 def build_layout(instance: BinaryModel) -> ModelLayout:
     """The layout of ``instance``'s encoding, as the engine wrote it."""
     data, spans = encode_bytes(instance, layout=True)
-    top = {path: (start, end) for path, start, end in spans if "." not in path and "[" not in path}
+    top = {
+        path: (start, end)
+        for path, start, end in spans
+        if "." not in path and "[" not in path
+    }
     fields: list[FieldLayout] = []
     for spec in specs_of(type(instance)):
         if spec.name not in top or spec.is_context:
@@ -41,12 +45,16 @@ def build_layout(instance: BinaryModel) -> ModelLayout:
                 bit_offset=bit_start,
                 byte_size=byte_end - byte_start,
                 bit_size=bit_end - bit_start,
-                children=_children(spec, getattr(instance, spec.name), byte_start, bit_start),
+                children=_children(
+                    spec, getattr(instance, spec.name), byte_start, bit_start
+                ),
             )
         )
     # The logical end, before the final padding to a whole byte.
     total_bits = max((end for _, end in top.values()), default=0)
-    return ModelLayout(fields=tuple(fields), total_bytes=len(data), total_bits=total_bits)
+    return ModelLayout(
+        fields=tuple(fields), total_bytes=len(data), total_bits=total_bits
+    )
 
 
 def _children(

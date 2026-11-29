@@ -29,12 +29,12 @@ from ..limits import Limits
 from ..types import BitOrderName, ByteOrderName
 from .btype import BinaryType, is_unbounded_greedy
 from .buffer import Reader
-from .runtime import decode_into
 from .limits_check import (
     check_buffered_input,
     check_field_length,
     check_input_size,
 )
+from .runtime import decode_into
 from .spec import specs_of
 
 if TYPE_CHECKING:

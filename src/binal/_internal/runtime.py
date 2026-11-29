@@ -49,7 +49,9 @@ class Runtime:
         context = context or {}
         # A name the context leaves out is none; a name given as None is
         # an opaque None, so "supplied as None" stays distinguishable.
-        return tuple(Opaque(context[n]) if n in context else None for n in self.lowered.context)
+        return tuple(
+            Opaque(context[n]) if n in context else None for n in self.lowered.context
+        )
 
 
 def runtime(cls: type[BinaryModel]) -> Runtime:
@@ -59,7 +61,9 @@ def runtime(cls: type[BinaryModel]) -> Runtime:
     if cached is not None and cached.specs is specs:
         return cached
     lowered = lower(cls)
-    fmt = _native.Format.from_json(lowered.to_json(), classes=lowered.classes, host=lowered.host)
+    fmt = _native.Format.from_json(
+        lowered.to_json(), classes=lowered.classes, host=lowered.host
+    )
     built = Runtime(lowered, fmt, specs)
     type.__setattr__(cls, "__binal_runtime__", built)
     return built
@@ -70,10 +74,10 @@ def _prefix_path(exc: BinalError, name: str, offset: int = 0) -> BinalError:
     made relative to the whole input."""
     path = getattr(exc, "path", None)
     if path is not None and not path.startswith(name):
-        setattr(exc, "path", f"{name}.{path}" if path else name)
+        exc.path = f"{name}.{path}" if path else name
     at = getattr(exc, "offset", None)
     if offset and at is not None:
-        setattr(exc, "offset", at + offset)
+        exc.offset = at + offset
     return exc
 
 
@@ -82,7 +86,7 @@ def _window(reader: Reader, start: int, n: int) -> tuple[Any, bool]:
     could follow them."""
     file = getattr(reader, "_file", None)
     if file is not None:
-        size: int = getattr(reader, "_file_size")
+        size: int = reader._file_size
         n = max(0, min(n, size - start))
         return os.pread(file.fileno(), n, start), start + n < size
     fill = getattr(reader, "_fill", None)
@@ -126,11 +130,17 @@ def decode_into[ModelT: "BinaryModel"](
     # A record that reads to the end of its input needs all of it.
     # Fetch exactly what the record needs: a stream must not be read past
     # it. A record that reads to the end of its input needs all of it.
-    want = config.limits.max_buffered_input if has_greedy_bytes(cls) else (rt.format.fixed_size(rt.root) or 1)
+    want = (
+        config.limits.max_buffered_input
+        if has_greedy_bytes(cls)
+        else (rt.format.fixed_size(rt.root) or 1)
+    )
     while True:
         data, more = _window(reader, start, want)
         try:
-            value, consumed, spans = rt.format.decode_prefix_spans(rt.root, data, *args, limits=config.limits)
+            value, consumed, spans = rt.format.decode_prefix_spans(
+                rt.root, data, *args, limits=config.limits
+            )
             break
         except DecodeError as exc:
             if exc.is_incomplete and more and exc.offset is not None and exc.claimed:
@@ -145,24 +155,50 @@ def decode_into[ModelT: "BinaryModel"](
     instance = value["value"] if rt.lowered.wrapped else value
     reader.pos = start + consumed
     # Validation errors report where the field was read.
-    offsets = {} if rt.lowered.wrapped else {name: (start + s // 8, start + (e + 7) // 8) for name, (s, e) in spans.items()}
-    validate_model(instance, path=path or cls.__name__, phase="decode", field_offsets=offsets, context=dict(context or {}))
+    offsets = (
+        {}
+        if rt.lowered.wrapped
+        else {
+            name: (start + s // 8, start + (e + 7) // 8)
+            for name, (s, e) in spans.items()
+        }
+    )
+    validate_model(
+        instance,
+        path=path or cls.__name__,
+        phase="decode",
+        field_offsets=offsets,
+        context=dict(context or {}),
+    )
     return instance
 
 
-def encode_bytes(instance: BinaryModel, *, layout: bool = False) -> tuple[bytes, list[tuple[str, int, int]]]:
+def encode_bytes(
+    instance: BinaryModel, *, layout: bool = False
+) -> tuple[bytes, list[tuple[str, int, int]]]:
     """Encode ``instance``; with ``layout``, also where each field landed."""
     cls = type(instance)
     rt = runtime(cls)
     config = config_of(cls)
     validate_model(instance, path=cls.__name__, phase="encode", offset=0)
     value: Any = {"value": instance} if rt.lowered.wrapped else instance
-    args = rt.args({spec.name: getattr(instance, spec.name) for spec in specs_of(cls) if spec.is_context})
+    args = rt.args(
+        {
+            spec.name: getattr(instance, spec.name)
+            for spec in specs_of(cls)
+            if spec.is_context
+        }
+    )
     try:
         if layout:
-            data, spans = rt.format.encode_with_layout(rt.root, value, *args, limits=config.limits)
+            data, spans = rt.format.encode_with_layout(
+                rt.root, value, *args, limits=config.limits
+            )
             if rt.lowered.wrapped:
-                spans = [(p.removeprefix("value.").removeprefix("value"), s, e) for p, s, e in spans]
+                spans = [
+                    (p.removeprefix("value.").removeprefix("value"), s, e)
+                    for p, s, e in spans
+                ]
             return data, spans
         return rt.format.encode(rt.root, value, *args, limits=config.limits), []
     except BinalError as exc:

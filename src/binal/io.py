@@ -35,8 +35,8 @@ from typing import IO, TYPE_CHECKING, BinaryIO, Literal, Self
 
 from ._internal.buffer import Reader, Writer
 from ._internal.context import check_context
-from ._internal.runtime import decode_into
 from ._internal.limits_check import check_field_length, check_input_size
+from ._internal.runtime import decode_into
 from ._internal.spec import config_of
 from .errors import DecodeError, EncodeError
 from .limits import Limits
