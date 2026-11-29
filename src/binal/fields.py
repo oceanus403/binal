@@ -444,7 +444,10 @@ class Ref:
 
     - ``base``, ``unit``: the object is at ``base + address * unit``
       (a literal, an earlier field's name, or a callable). ``unit`` is
-      a page or block size for page-numbered formats.
+      a page or block size for page-numbered formats. Addresses count
+      from the start of the address space: the record being decoded
+      (``decode_partial(data, offset)`` starts it at ``offset``), or the
+      enclosing ``Space``.
     - ``null``: an address that means "no object"; the field is then
       ``Node | None``.
     - ``align``: objects are allocated at multiples of it.
