@@ -313,6 +313,7 @@ These are stated plainly so the documentation matches the code.
   modelled; checks reject them rather than misread them.
 - **Code generation** for other languages from the schema (it is
   already language-independent JSON).
-- **Property and fuzz tests.** The core is tested by example and by
-  the real-format fixtures; property tests of round trips and
-  `cargo-fuzz` targets per format schema are still to do.
+- **Coverage-guided fuzzing.** Property tests (`tests/properties.rs`)
+  check scalar round trips and feed every format schema corrupted
+  fixtures and arbitrary bytes; `cargo-fuzz` targets, which would
+  search far more inputs, are still to do.
