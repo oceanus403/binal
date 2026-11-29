@@ -26,6 +26,7 @@ from ._internal.limits_check import check_input_size, check_output_size
 from ._internal.runtime import decode_bytes, decode_into, encode_bytes, encode_into
 from ._internal.sizes import compute_field_layout, compute_fixed_size, derived_length
 from ._internal.spec import (
+    PARAM_TYPES,
     Compiling,
     DerivedField,
     FieldSpec,
@@ -96,9 +97,12 @@ class BinaryModel:
     ``LengthOf``, ``CountOf``, ``Checksum``, ``Offset``, ``Padding``)
     are declared ``= field(init=False)`` and are read-only.
 
-    Class arguments ``byte_order``, ``bit_order``, and ``limits`` are
-    inherited by subclasses unless overridden. Models compare by value
-    and are not hashable, since they are mutable.
+    Class arguments ``byte_order``, ``bit_order``, ``limits``, and
+    ``params`` are inherited by subclasses unless overridden. ``params``
+    declares typed parameters (``params={"remaining": int}``): values a
+    model containing this one passes with ``Args``, which its fields
+    read by name. Models compare by value and are not hashable, since
+    they are mutable.
     """
 
     __binal_config__: ClassVar[ModelConfig] = ModelConfig()
@@ -110,6 +114,7 @@ class BinaryModel:
         byte_order: ByteOrderName | None = None,
         bit_order: BitOrderName | None = None,
         limits: Limits | None = None,
+        params: Mapping[str, type] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init_subclass__(**kwargs)
@@ -126,6 +131,7 @@ class BinaryModel:
             limits=limits or inherited.limits,
             storage_bits=inherited.storage_bits,
             storage_order=inherited.storage_order,
+            params=inherited.params if params is None else _check_params(params),
         )
         cls.__binal_specs__ = None
         # Compile eagerly so schema mistakes fail at class definition.
@@ -554,6 +560,17 @@ class BinaryModel:
             yield instance
 
 
+def _check_params(params: Mapping[str, type]) -> tuple[tuple[str, type], ...]:
+    for name, kind in params.items():
+        if not name.isidentifier() or name.startswith("_"):
+            raise SchemaError(f"parameter name {name!r} must be a public identifier")
+        if kind not in PARAM_TYPES:
+            raise SchemaError(
+                f"parameter {name!r} must be int, bool, bytes, or str, got {kind!r}"
+            )
+    return tuple(params.items())
+
+
 def _record_reader(
     cls: type[BinaryModel], reader: AsyncReader, *, exact: bool
 ) -> AsyncRecordReader:
@@ -639,6 +656,7 @@ class BitModel(BinaryModel):
                 limits=inherited.limits,
                 storage_bits=integer.bits,
                 storage_order=integer.byte_order,
+                params=inherited.params,
             )
         super().__init_subclass__(
             byte_order=byte_order, bit_order=bit_order, limits=limits, **kwargs

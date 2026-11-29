@@ -254,6 +254,9 @@ class ModelType:
     byte_order: ByteOrderName | None = None
     #: Read from its own address space (``Space`` marker).
     space: Space | None = None
+    #: The arguments of the model's parameters, in parameter order
+    #: (``Args`` marker).
+    args: tuple[tuple[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -525,7 +528,22 @@ def referenced_fields(btype: BinaryType) -> frozenset[str]:
     into; a codec storage and a list element share the enclosing
     model's namespace, so they are.
     """
-    return size_references(btype) | _discriminator_references(btype)
+    return (
+        size_references(btype)
+        | _discriminator_references(btype)
+        | _argument_references(btype)
+    )
+
+
+def _argument_references(btype: BinaryType) -> frozenset[str]:
+    """Names a nested model's ``Args`` read."""
+    match unwrap(btype):
+        case ModelType(args=args) | RefType(target=ModelType(args=args)):
+            return frozenset(v for _, v in args if isinstance(v, str))
+        case ListType(element=element):
+            return _argument_references(element)
+        case _:
+            return frozenset()
 
 
 def _discriminator_references(btype: BinaryType) -> frozenset[str]:
@@ -602,10 +620,13 @@ def callable_dependencies(btype: BinaryType) -> tuple[str, ...]:
         match unwrap(t):
             case BytesType(frame=frame) | StrType(frame=frame):
                 _frame(frame)
-            case ModelType(frame=frame):
+            case ModelType(frame=frame, args=args):
                 _frame(frame)
-            case RefType(base=base, unit=unit):
-                for expr in (base, unit):
+                for _, value in args:
+                    if callable(value):
+                        _add(value)
+            case RefType(base=base, unit=unit, target=ModelType(args=args)):
+                for expr in (base, unit, *(v for _, v in args)):
                     if callable(expr):
                         _add(expr)
             case BitType(width=width):

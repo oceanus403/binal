@@ -110,6 +110,9 @@ _CHECKSUMS: dict[Callable[[bytes], int], str] = {
 #: order: after a ``ByteOrderMark``, where the order is only known at runtime.
 type ModelOrder = ByteOrderName | Literal["inherited"]
 
+#: The schema kind of each parameter type.
+_PARAM_KINDS: dict[type, str] = {int: "int", bool: "bool", bytes: "bytes", str: "str"}
+
 _SCALAR_NAMES = re.compile(r"^(u|i)\d+(le|be)?$|^(f16|bf16|f32|f64)(le|be)?$")
 
 
@@ -389,7 +392,7 @@ class _Lowering:
         finally:
             self._current_order = outer_order
             self._model = outer_model
-        params = [{"name": _CONTEXT + n, "kind": "any"} for n in self.params_of(cls)]
+        params = self.declared_params(cls)
         self.types[index] = {
             "name": name,
             "params": params,
@@ -477,9 +480,33 @@ class _Lowering:
             }
         }
 
-    def named(self, cls: type[BinaryModel], name: str) -> Json:
-        args = [self.context_arg(n) for n in self.params_of(cls)]
-        return {"named": {"name": name, "args": args}}
+    def declared_params(self, cls: type[BinaryModel]) -> list[Json]:
+        """The struct's parameters: its context names, then its typed
+        parameters."""
+        context = [{"name": _CONTEXT + n, "kind": "any"} for n in self.params_of(cls)]
+        typed = [
+            {"name": p, "kind": _PARAM_KINDS[kind]} for p, kind in config_of(cls).params
+        ]
+        return context + typed
+
+    def named(
+        self,
+        cls: type[BinaryModel],
+        name: str,
+        args: tuple[tuple[str, Any], ...] = (),
+        path: str = "",
+    ) -> Json:
+        values = [self.context_arg(n) for n in self.params_of(cls)]
+        values += [self.arg(value, f"{path}: the argument {p}") for p, value in args]
+        return {"named": {"name": name, "args": values}}
+
+    def arg(self, value: Any, what: str) -> Json:
+        """An ``Args`` value: a literal, a name, or a host function."""
+        if isinstance(value, bool):
+            return {"bool": value}
+        if isinstance(value, bytes):
+            return {"bytes": list(value)}
+        return self.int_expr(value, what)
 
     def context_arg(self, n: str) -> Json:
         """A nested model's context value: the supplied value, else the
@@ -801,13 +828,15 @@ class _Lowering:
                         "count": self.count(count, path),
                     }
                 }
-            case ModelType(cls=cls, frame=frame, byte_order=override, space=space):
+            case ModelType(
+                cls=cls, frame=frame, byte_order=override, space=space, args=args
+            ):
                 model_order = self.order_of(override)
                 name = self.model(cls, model_order)
                 model: Json = (
                     self.storage_space(cls, name, model_order)
                     if config_of(cls).storage_bits is not None
-                    else self.named(cls, name)
+                    else self.named(cls, name, args, path)
                 )
                 if space is not None:
                     body: dict[str, Json] = {"inner": model}
@@ -833,7 +862,7 @@ class _Lowering:
                 f"{path}: a Ref target must be a model without a storage word"
             )
         name = self.model(cls, self.order_of(ref.target.byte_order))
-        target = self.named(cls, name)["named"]
+        target = self.named(cls, name, ref.target.args, path)["named"]
         body: dict[str, Json] = {
             "storage": _int(
                 ref.storage.bits,

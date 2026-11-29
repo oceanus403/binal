@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .. import _native
-from ..errors import BinalError, DecodeError, EncodeError, ValidationError
+from ..errors import BinalError, DecodeError, EncodeError, SchemaError, ValidationError
 from ..limits import Limits
 from .lower import Lowered, Opaque, lower
 from .spec import FieldSpec, config_of, specs_of
@@ -67,6 +67,13 @@ def runtime(cls: type[BinaryModel]) -> Runtime:
     cached: Runtime | None = cls.__dict__.get("__binal_runtime__")
     if cached is not None and cached.specs is specs:
         return cached
+    params = config_of(cls).params
+    if params:
+        raise SchemaError(
+            f"{cls.__name__} takes the parameters "
+            f"{', '.join(p for p, _ in params)}; decode and encode it as a "
+            "field of a model that passes them with Args"
+        )
     lowered = lower(cls)
     fmt = _native.Format.from_json(
         lowered.to_json(), classes=lowered.classes, host=lowered.host

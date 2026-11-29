@@ -376,6 +376,30 @@ Record.decode(b"\x01abcd")  # ValidationError: Missing required context field 'f
 
 Context is visible to `When` predicates, computed expressions, `LengthOf` / `CountOf` targets, validators (as `self.<field>`), and codecs (through their `scope` argument).
 
+### `Args`
+
+`Args(size="length")` passes arguments to the typed parameters of a nested model, a list element model, or a `Ref` target. The model declares its parameters as a class argument, `params={"size": int}`, with the types `int`, `bool`, `bytes`, or `str`, and its fields read them by name like earlier fields. An argument is the name of an earlier field or of the enclosing model's own parameter, an int, bool, or bytes literal, or a callable of the evaluation scope; every parameter needs one. Names and literals are portable schema; a callable is a host part.
+
+```python
+from typing import Annotated
+
+from binal import Args, BinaryModel, Sized, UInt16
+
+
+class Chunk(BinaryModel, params={"size": int}):
+    body: Annotated[bytes, Sized("size")]
+
+
+class File(BinaryModel):
+    length: UInt16
+    chunk: Annotated[Chunk, Args(size="length")]
+
+
+File(length=3, chunk=Chunk(b"xyz")).encode()  # b'\x00\x03xyz'
+```
+
+A parameter is not a field: the decoded `Chunk` holds only `body`. A model with parameters is decoded and encoded as a field of a model that passes them; on its own, `decode` and `encode` raise `SchemaError`. Prefer parameters over context fields when a value only flows from a parent to a child.
+
 ## Bit fields
 
 ### `Bits`

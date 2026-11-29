@@ -12,8 +12,6 @@ correctness first, then completeness, then performance.
   continue in chained blocks (SQLite overflow pages, FAT cluster chains).
 - **References to non-model values.** Allow `Ref` to target bytes,
   strings, and arrays directly, without a wrapper model.
-- **Schema parameters in Python.** Typed parameters for nested models,
-  replacing context fields where a value only flows from parent to child.
 
 ## Formats
 

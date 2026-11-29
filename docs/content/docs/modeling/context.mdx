@@ -95,3 +95,7 @@ Context is visible everywhere a field's shape or value can depend on something a
 - `LengthOf` / `CountOf` targets may name a context field.
 - Validators read context fields as instance attributes (`self.flags`).
 - Codecs receive the same scope as their second argument: `scope["flags"]`.
+
+## Parameters
+
+When a value only flows from a parent model to a nested one, a typed parameter states it without context: the nested model declares `params={"size": int}`, and the parent passes the value with `Args(size="length")`. Parameters lower to the portable schema's type parameters, so they stay schema rather than Python; see [`Args`](/docs/api/fields#args).

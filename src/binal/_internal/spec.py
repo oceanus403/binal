@@ -58,6 +58,12 @@ class ModelConfig:
     limits: Limits = field(default_factory=Limits)
     storage_bits: int | None = None
     storage_order: ByteOrderName | None = None
+    #: Typed parameters, in order: name -> int, bool, bytes, or str.
+    params: tuple[tuple[str, type], ...] = ()
+
+
+#: The Python types a model parameter can have.
+PARAM_TYPES: tuple[type, ...] = (int, bool, bytes, str)
 
 
 class Compiling:
@@ -196,6 +202,7 @@ class FieldSpec:
 __all__ = [
     "COMPILING",
     "MISSING",
+    "PARAM_TYPES",
     "ClassInfo",
     "Constraint",
     "DerivedField",

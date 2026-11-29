@@ -516,6 +516,45 @@ class Ref:
             raise SchemaError(f"Ref align must be at least 1, got {self.align}")
 
 
+#: An argument: a literal, the name of an earlier field or of the
+#: enclosing model's parameter, or a callable of the evaluation scope.
+type ArgValue = int | bool | bytes | str | Callable[[EvalScope], object]
+
+
+class Args:
+    """The arguments of a nested model's parameters.
+
+    ``Annotated[Overflow, Args(remaining="payload_size")]`` passes the
+    value of the earlier ``payload_size`` field as the ``remaining``
+    parameter declared with ``class Overflow(BinaryModel,
+    params={"remaining": int})``. A ``str`` names a field or a
+    parameter of the enclosing model; an int, bool, or bytes is a
+    literal; a callable computes the value from the evaluation scope
+    (and is not portable). Every parameter needs an argument. Applies
+    to nested models, list elements, and ``Ref`` targets.
+    """
+
+    __slots__ = ("values",)
+
+    values: Mapping[str, ArgValue]
+
+    def __init__(self, **values: ArgValue) -> None:
+        for name, value in values.items():
+            if not isinstance(value, (int, bytes, str)) and not callable(value):
+                raise SchemaError(
+                    f"Args value for {name!r} must be an int, bool, bytes, a "
+                    f"field name, or a callable, got {value!r}"
+                )
+        object.__setattr__(self, "values", MappingProxyType(dict(values)))
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("Args is immutable")
+
+    def __repr__(self) -> str:
+        inner = ", ".join(f"{k}={v!r}" for k, v in self.values.items())
+        return f"Args({inner})"
+
+
 type SpaceCodec = Literal["deflate", "zlib"]
 
 
@@ -543,6 +582,7 @@ class Space:
 
 __all__ = [
     "Align",
+    "Args",
     "Array",
     "Bit",
     "Bits",

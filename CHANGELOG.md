@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chooses the byte order of the fields after it, including nested
   models and referenced objects, as TIFF and ELF headers do. A value
   the mark does not name fails validation and decoding.
+- Typed model parameters: `class Chunk(BinaryModel, params={"size": int})`
+  declares parameters its fields read by name, and `Args(size="length")`
+  passes them from the enclosing model to a nested model, a list
+  element, or a `Ref` target. Names and literals lower to the portable
+  schema's type parameters.
 
 ## [0.5.1] - 2026-11-28
 

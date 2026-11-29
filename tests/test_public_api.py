@@ -37,6 +37,7 @@ EXPECTED_ALL = [
     "VLQ",
     "Adler32",
     "Align",
+    "Args",
     "Array",
     "AsyncReader",
     "AsyncWriter",

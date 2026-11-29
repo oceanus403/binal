@@ -54,6 +54,7 @@ from .context import Context
 from .errors import BinalError, DecodeError, EncodeError, SchemaError, ValidationError
 from .fields import (
     Align,
+    Args,
     Array,
     Bit,
     Bits,
@@ -152,6 +153,7 @@ __all__ = [
     "VLQ",
     "Adler32",
     "Align",
+    "Args",
     "Array",
     "AsyncReader",
     "AsyncWriter",

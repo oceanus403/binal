@@ -36,6 +36,7 @@ from ..context import Context
 from ..errors import SchemaError
 from ..fields import (
     Align,
+    Args,
     Array,
     Bits,
     ByteOrder,
@@ -183,6 +184,7 @@ class _Markers:
     codec: Codec[Any, Any] | None = None
     ref: Ref | None = None
     space: Space | None = None
+    args: Args | None = None
     raw: tuple[Any, ...] = ()
     constraints: list[Constraint] = dataclass_field(default_factory=list[Constraint])
 
@@ -238,6 +240,8 @@ def _collect_markers(metadata: tuple[Any, ...]) -> _Markers:
             markers.ref = meta
         elif isinstance(meta, Space):
             markers.space = meta
+        elif isinstance(meta, Args):
+            markers.args = meta
         elif isinstance(meta, type) and issubclass(meta, Codec):
             raise SchemaError(
                 f"Codec {meta.__name__} must be used as an instance: {meta.__name__}()"
@@ -716,6 +720,10 @@ def compile_binary_type(
 
     if markers.ref is not None:
         return _finish(_ref_type(base, markers, name), markers, name, wrap_constraints)
+    if markers.args is not None and not _is_model_class(base):
+        raise SchemaError(
+            f"Field '{name}': Args applies to a nested model or a Ref, not {base!r}"
+        )
     if markers.space is not None:
         from ..model import BinaryModel
 
@@ -774,7 +782,13 @@ def compile_binary_type(
                         f"Field '{name}': NullTerminated only applies to bytes and str fields"
                     )
                 return _finish(
-                    ModelType(base, frame, markers.byte_order, markers.space),
+                    ModelType(
+                        base,
+                        frame,
+                        markers.byte_order,
+                        markers.space,
+                        _model_args(base, markers.args, name),
+                    ),
                     markers,
                     name,
                     wrap_constraints,
@@ -1074,7 +1088,12 @@ def _ref_type(base: Any, markers: _Markers, name: str) -> RefType:
             "64 bits, e.g. Ref(UInt32)"
         )
     return RefType(
-        target=ModelType(target, None, markers.byte_order),
+        target=ModelType(
+            target,
+            None,
+            markers.byte_order,
+            args=_model_args(target, markers.args, name),
+        ),
         storage=IntType(storage.bits, storage.signed, storage.byte_order),
         base=ref.base,
         unit=ref.unit,
@@ -1083,6 +1102,42 @@ def _ref_type(base: Any, markers: _Markers, name: str) -> RefType:
         intern=ref.intern,
         optional=optional,
     )
+
+
+def _is_model_class(base: Any) -> bool:
+    from ..model import BinaryModel
+
+    return isinstance(base, type) and issubclass(base, BinaryModel)
+
+
+def _model_args(
+    cls: type[BinaryModel], args: Args | None, name: str
+) -> tuple[tuple[str, Any], ...]:
+    """``Args`` for ``cls``'s parameters, in parameter order: one for
+    each, and a literal of the parameter's type."""
+    params = config_of(cls).params
+    given = dict(args.values) if args is not None else {}
+    missing = [p for p, _ in params if p not in given]
+    if missing:
+        raise SchemaError(
+            f"Field '{name}': {cls.__name__} takes the parameters "
+            f"{', '.join(missing)}; pass them with Args(...)"
+        )
+    unknown = sorted(set(given) - {p for p, _ in params})
+    if unknown:
+        raise SchemaError(
+            f"Field '{name}': {cls.__name__} has no parameter {', '.join(unknown)}"
+        )
+    for param, kind in params:
+        value = given[param]
+        if isinstance(value, str) or callable(value):
+            continue
+        if type(value) is not kind:
+            raise SchemaError(
+                f"Field '{name}': the argument {param}={value!r} is not of type "
+                f"{kind.__name__}"
+            )
+    return tuple((p, given[p]) for p, _ in params)
 
 
 def _tuple_type(
@@ -1816,6 +1871,7 @@ def _compile_one(
                         EnumField,
                         Align,
                         ByteOrder,
+                        Args,
                     ),
                 )
             )
@@ -1836,6 +1892,12 @@ def _compile_one(
             )
         if markers.tagged_union is not None:
             _check_union_variants(args, markers.tagged_union, name)
+        for member in non_none:
+            if _is_model_class(member) and config_of(member).params:
+                raise SchemaError(
+                    f"Field '{name}': union member {member.__name__} takes "
+                    "parameters; a union cannot pass them"
+                )
         return _make_spec(
             name,
             UnionType(args, markers.tagged_union),
@@ -2041,6 +2103,15 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
             for ref in spec.checksum.fields:
                 ordered_refs.append((spec.name, ref))
 
+    params = {p for p, _ in config_of(cls).params}
+    clash = sorted(params & set(specs_by_name))
+    if clash:
+        raise SchemaError(
+            f"{cls.__name__}: {', '.join(clash)} is both a parameter and a field"
+        )
+    # A parameter is known before any field is read.
+    ordered_refs = [(a, b) for a, b in ordered_refs if b not in params]
+    unordered_refs = [(a, b) for a, b in unordered_refs if b not in params]
     for referrer, ref in ordered_refs + unordered_refs:
         if ref not in specs_by_name:
             raise SchemaError(
@@ -2167,7 +2238,7 @@ def _validate_dependencies(cls: Any, specs: list[FieldSpec]) -> None:
     # has no size when that field is absent, so it must share the
     # field's condition (both present or both absent).
     for spec in specs:
-        for ref in size_references(spec.btype):
+        for ref in size_references(spec.btype) - params:
             target_spec = specs_by_name[ref]
             if target_spec.when is not None and not _same_when(
                 spec.when, target_spec.when
