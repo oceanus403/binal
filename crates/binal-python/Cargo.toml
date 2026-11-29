@@ -1,0 +1,20 @@
+[package]
+authors = ["Oceanus <295322314+oceanus403@users.noreply.github.com>"]
+name = "binal-python"
+description = "Python bindings for the binal runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+binal-core.workspace = true
+bytes = "1.12"
+num-bigint = "0.5"
+pyo3 = { version = "0.30", features = ["abi3-py313"] }

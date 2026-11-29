@@ -28,6 +28,11 @@ pub struct Schema {
 }
 
 impl Schema {
+    /// The schema in its JSON form.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a schema always serializes")
+    }
+
     /// The type named `name`, if the schema defines one.
     pub fn get(&self, name: &str) -> Option<&TypeDef> {
         self.types.iter().find(|t| t.name == name)

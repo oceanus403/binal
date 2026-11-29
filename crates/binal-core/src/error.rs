@@ -66,6 +66,8 @@ pub enum Phase {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ErrorKind {
     /// The input ended before the value did. More input may complete it.
+    /// `needed` is the size of the read that failed; `available` is what
+    /// was left from its start.
     UnexpectedEnd { needed: u64, available: u64 },
     /// A value read or written does not end where its region ends.
     RegionMismatch { expected: u64, actual: u64 },
@@ -122,6 +124,23 @@ impl Error {
         self
     }
 
+    /// What went wrong, without the path and offset.
+    pub fn reason(&self) -> String {
+        match &self.kind {
+            ErrorKind::UnexpectedEnd { needed, available } => {
+                format!("input ends too early: {needed} bytes are needed here and {available} remain")
+            }
+            ErrorKind::RegionMismatch { expected, actual } => {
+                format!("the value covers {actual} bytes of its {expected}-byte region")
+            }
+            ErrorKind::Invalid(message) | ErrorKind::WrongValue(message) => message.clone(),
+            ErrorKind::Mismatch { expected, actual } => format!("expected {expected}, found {actual}"),
+            ErrorKind::CheckFailed(condition) => format!("check `{condition}` failed"),
+            ErrorKind::Limit { limit, max, actual } => format!("{actual} exceeds the limit {limit} = {max}"),
+            ErrorKind::Unsupported(message) => format!("unsupported: {message}"),
+        }
+    }
+
     /// True if more input might let decoding succeed.
     pub fn is_incomplete(&self) -> bool {
         matches!(self.kind, ErrorKind::UnexpectedEnd { .. })
@@ -141,27 +160,7 @@ impl fmt::Display for Error {
         if let Some(offset) = self.offset {
             write!(f, " at byte {offset}")?;
         }
-        f.write_str(": ")?;
-        match &self.kind {
-            ErrorKind::UnexpectedEnd { needed, available } => write!(
-                f,
-                "input ends too early: {needed} more bytes needed, {available} available"
-            ),
-            ErrorKind::RegionMismatch { expected, actual } => write!(
-                f,
-                "the value covers {actual} bytes of its {expected}-byte region"
-            ),
-            ErrorKind::Invalid(message) => f.write_str(message),
-            ErrorKind::Mismatch { expected, actual } => {
-                write!(f, "expected {expected}, found {actual}")
-            }
-            ErrorKind::CheckFailed(condition) => write!(f, "check `{condition}` failed"),
-            ErrorKind::Limit { limit, max, actual } => {
-                write!(f, "{actual} exceeds the limit {limit} = {max}")
-            }
-            ErrorKind::WrongValue(message) => f.write_str(message),
-            ErrorKind::Unsupported(message) => write!(f, "unsupported: {message}"),
-        }
+        write!(f, ": {}", self.reason())
     }
 }
 

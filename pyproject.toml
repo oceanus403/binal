@@ -73,12 +73,16 @@ Issues = "https://github.com/oceanus403/binal/issues"
 Changelog = "https://github.com/oceanus403/binal/blob/main/CHANGELOG.md"
 
 [build-system]
-requires = ["uv_build>=0.13.10,<0.14.0"]
-build-backend = "uv_build"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
-# Explicit source layout: the package lives in src/binal.
-[tool.uv_build]
-module-root = "src"
+# The Python package lives in src/binal; the Rust runtime it calls is
+# the binal-python crate, built into binal._native.
+[tool.maturin]
+manifest-path = "crates/binal-python/Cargo.toml"
+module-name = "binal._native"
+python-source = "src"
+profile = "release"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
