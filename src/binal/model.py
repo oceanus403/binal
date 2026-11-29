@@ -23,7 +23,7 @@ from ._internal.context import check_context
 from ._internal.expr import EvalScope
 from ._internal.layout import build_layout
 from ._internal.limits_check import check_input_size, check_output_size
-from ._internal.runtime import decode_into, encode_into
+from ._internal.runtime import decode_bytes, decode_into, encode_bytes, encode_into
 from ._internal.sizes import compute_field_layout, compute_fixed_size, derived_length
 from ._internal.spec import (
     Compiling,
@@ -241,7 +241,16 @@ class BinaryModel:
         Every value comes from the instance itself, context fields
         included, so encoding takes no context.
         """
-        return bytes(self._encode_to_writer().data)
+        cls = type(self)
+        try:
+            data, _ = encode_bytes(self)
+        except RecursionError as exc:
+            raise EncodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=cls.__name__,
+            ) from exc
+        check_output_size(len(data), config_of(cls).limits, path=cls.__name__)
+        return data
 
     @classmethod
     def _decode_reader(cls, reader: Reader, context: dict[str, object]) -> Self:
@@ -268,18 +277,27 @@ class BinaryModel:
         Trailing bytes are an error; use :meth:`decode_partial` to
         decode a record followed by other data.
         """
-        view = memoryview(data).cast("B")
-        config = config_of(cls)
-        check_input_size(len(view), config.limits, path=cls.__name__)
-        reader = Reader(view, bit_order=config.bit_order, limits=config.limits)
-        instance = cls._decode_reader(reader, check_context(cls, context))
-        if remaining := reader.remaining():
+        if not isinstance(data, bytes):
+            data = memoryview(data).cast("B")
+        size = len(data)
+        check_input_size(size, config_of(cls).limits, path=cls.__name__)
+        try:
+            instance, consumed = decode_bytes(
+                cls, data, context=check_context(cls, context)
+            )
+        except RecursionError as exc:
+            raise DecodeError(
+                "Maximum nesting depth exceeded (recursion limit reached)",
+                path=cls.__name__,
+                reason="Maximum nesting depth exceeded",
+            ) from exc
+        if consumed < size:
             raise DecodeError(
                 "Unexpected trailing data",
                 path=cls.__name__,
-                offset=reader.bytes_consumed(),
+                offset=consumed,
                 expected=0,
-                available=remaining,
+                available=size - consumed,
                 reason="Unexpected trailing data",
             )
         return instance

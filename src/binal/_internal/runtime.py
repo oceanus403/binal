@@ -44,6 +44,8 @@ class Runtime:
     # buffered for a record that reads to the end of its input, else
     # the record's fixed size, or one byte when it has none.
     first_window: int
+    # The model's own context fields, whose values an encode supplies.
+    context_fields: tuple[str, ...] = ()
 
     @property
     def root(self) -> str:
@@ -77,7 +79,14 @@ def runtime(cls: type[BinaryModel]) -> Runtime:
         if has_greedy_bytes(cls)
         else (fmt.fixed_size(lowered.root) or 1)
     )
-    built = Runtime(lowered, fmt, specs, limits, first_window)
+    built = Runtime(
+        lowered,
+        fmt,
+        specs,
+        limits,
+        first_window,
+        tuple(spec.name for spec in specs if spec.is_context),
+    )
     type.__setattr__(cls, "__binal_runtime__", built)
     return built
 
@@ -131,8 +140,46 @@ def decode_into[ModelT: "BinaryModel"](
         except BinalError as exc:
             _prefix_path(exc, path or cls.__name__, start)
             raise
-    instance = value["value"] if rt.lowered.wrapped else value
     reader.pos = start + consumed
+    return _validated(rt, cls, value, data, args, start, path, context)
+
+
+def decode_bytes[ModelT: "BinaryModel"](
+    cls: type[ModelT],
+    data: bytes | bytearray | memoryview,
+    *,
+    context: Mapping[str, Any] | None = None,
+) -> tuple[ModelT, int]:
+    """Decode one ``cls`` record from the start of an in-memory buffer;
+    returns it and the number of bytes it extends over.
+
+    The same decode as :func:`decode_into` without a reader: the whole
+    input is already here, so it is decoded in place.
+    """
+    rt = runtime(cls)
+    args = rt.args(context)
+    try:
+        value, consumed = rt.format.decode_prefix(
+            rt.root, data, *args, limits=rt.limits
+        )
+    except BinalError as exc:
+        _prefix_path(exc, cls.__name__)
+        raise
+    return _validated(rt, cls, value, data, args, 0, "", context), consumed
+
+
+def _validated[ModelT: "BinaryModel"](
+    rt: Runtime,
+    cls: type[ModelT],
+    value: Any,
+    data: bytes | bytearray | memoryview,
+    args: tuple[object, ...],
+    start: int,
+    path: str,
+    context: Mapping[str, Any] | None,
+) -> ModelT:
+    """The decoded record, validated as decoded (``validate_model``)."""
+    instance = value["value"] if rt.lowered.wrapped else value
     try:
         validate_model(
             instance,
@@ -171,13 +218,7 @@ def encode_bytes(
     rt = runtime(cls)
     validate_model(instance, path=cls.__name__, phase="encode", offset=0)
     value: Any = {"value": instance} if rt.lowered.wrapped else instance
-    args = rt.args(
-        {
-            spec.name: getattr(instance, spec.name)
-            for spec in specs_of(cls)
-            if spec.is_context
-        }
-    )
+    args = rt.args({name: getattr(instance, name) for name in rt.context_fields})
     try:
         if layout:
             data, spans = rt.format.encode_with_layout(
@@ -224,4 +265,11 @@ def encode_into(
     return out
 
 
-__all__ = ["Runtime", "decode_into", "encode_bytes", "encode_into", "runtime"]
+__all__ = [
+    "Runtime",
+    "decode_bytes",
+    "decode_into",
+    "encode_bytes",
+    "encode_into",
+    "runtime",
+]
