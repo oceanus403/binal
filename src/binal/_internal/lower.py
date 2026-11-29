@@ -22,12 +22,12 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .. import checksum as checksums
 from ..codecs import Codec
 from ..errors import BinalError, SchemaError
-from ..types import Integer, VarInt
+from ..types import ByteOrderName, Integer, VarInt
 from .btype import (
     BinaryType,
     BitType,
@@ -45,7 +45,9 @@ from .btype import (
     EnumType,
     FixedFrame,
     FloatType,
+    Frame,
     IntType,
+    ListCount,
     ListType,
     ModelType,
     PrefixedFrame,
@@ -64,6 +66,10 @@ if TYPE_CHECKING:
     from ..model import BinaryModel
 
 type Json = Any
+# A host function: (arguments, scope) -> value.
+type HostFunction = Callable[[list[Any], dict[str, Any]], Any]
+# A host conversion: (value, scope) -> value.
+type HostConversion = Callable[[Any, dict[str, Any]], Any]
 
 #: Float formats the runtime implements; the rest are host conversions.
 _NATIVE_FLOATS = {
@@ -152,14 +158,10 @@ class Host:
     the Rust runtime calls back with the number.
     """
 
-    functions: list[Callable[[list[Any], dict[str, Any]], Any]] = field(
-        default_factory=list
+    functions: list[HostFunction] = field(default_factory=list[HostFunction])
+    codecs: list[tuple[HostConversion, HostConversion]] = field(
+        default_factory=list[tuple[HostConversion, HostConversion]]
     )
-    codecs: list[
-        tuple[
-            Callable[[Any, dict[str, Any]], Any], Callable[[Any, dict[str, Any]], Any]
-        ]
-    ] = field(default_factory=list)
 
     def evaluate(self, function: int, args: list[Any], scope: dict[str, Any]) -> Any:
         return self.functions[function](args, scope)
@@ -183,7 +185,15 @@ class Opaque:
         self.value = value
 
 
-def _plain(value: object) -> object:
+def _text_encoding(t: Json) -> str | None:
+    """The encoding of a lowered ``str`` type, or None for any other type."""
+    if not isinstance(t, dict):
+        return None
+    encoding = cast(dict[str, Any], t).get("str")
+    return encoding if isinstance(encoding, str) else None
+
+
+def _plain(value: object) -> Any:
     return value.value if isinstance(value, Opaque) else value
 
 
@@ -308,7 +318,9 @@ class _Lowering:
 
     # -- models ----------------------------------------------------------------
 
-    def model(self, cls: type[BinaryModel], byte_order: str | None = None) -> str:
+    def model(
+        self, cls: type[BinaryModel], byte_order: ByteOrderName | None = None
+    ) -> str:
         """The struct for ``cls`` (in ``byte_order`` when it is overridden)."""
         order = byte_order or config_of(cls).byte_order
         key = (cls, order)
@@ -374,7 +386,7 @@ class _Lowering:
         return root
 
     def storage_space(
-        self, cls: type[BinaryModel], name: str, byte_order: str | None = None
+        self, cls: type[BinaryModel], name: str, byte_order: ByteOrderName | None = None
     ) -> Json:
         config = config_of(cls)
         assert config.storage_bits is not None
@@ -417,7 +429,7 @@ class _Lowering:
     def _offset_targets(self, specs: tuple[FieldSpec, ...]) -> list[Any]:
         from .compiler import resolve_offset_target
 
-        out = []
+        out: list[Any] = []
         for spec in specs:
             if spec.offset is not None:
                 spec_target = resolve_offset_target(spec, specs)
@@ -443,7 +455,7 @@ class _Lowering:
             out["type"] = {"framed": {"inner": "bytes", "frame": {"size": {"int": n}}}}
             out["value"] = _call("zeros", {"int": n})
             return out
-        out["type"] = self.type(btype, spec.name)
+        out["type"] = self.lower_type(btype, spec.name)
         if spec.when is not None:
             out["condition"] = self.condition(spec)
         if spec.align is not None:
@@ -573,12 +585,14 @@ class _Lowering:
         assert callable(expr)
         fn = expr
 
-        def call(_: list[Any], scope: dict[str, Any]) -> int:
+        # The runtime checks that the result is an integer.
+        def call(_: list[Any], scope: dict[str, Any]) -> object:
             try:
-                return fn(_eval_scope(scope))
+                value = fn(_eval_scope(scope))
             except KeyError as exc:
                 missing = exc.args[0] if exc.args else "?"
                 raise ValueError(f"reads missing field '{missing}'") from None
+            return value
 
         return {
             "host": {"function": self.function(call, f"{what}(callable)"), "args": []}
@@ -616,7 +630,7 @@ class _Lowering:
     def checks(self, spec: FieldSpec) -> list[Json]:
         from ..constraints import MaxLength, MinLength, Range
 
-        out = []
+        out: list[Json] = []
         for c in spec.constraints:
             if isinstance(c, Range):
                 out.append(
@@ -645,10 +659,10 @@ class _Lowering:
 
     # -- types -----------------------------------------------------------------
 
-    def type(self, btype: BinaryType, path: str) -> Json:
+    def lower_type(self, btype: BinaryType, path: str) -> Json:
         match btype:
             case ConstrainedType(inner=inner):
-                return self.type(inner, path)
+                return self.lower_type(inner, path)
             case IntType(bits=bits, signed=signed, byte_order=order):
                 if bits > 128:
                     return self.wide_int(bits, signed, order)
@@ -670,14 +684,14 @@ class _Lowering:
                         )
                     return {"var_int": {"zigzag": {"bits": bits}}}
                 return {"var_int": kind}
-            case BitType() as t:
-                return self.bits(t, path)
+            case BitType() as bit_type:
+                return self.bits(bit_type, path)
             case EnumType(
                 enum_cls=enum_cls, underlying=underlying, on_unknown=on_unknown
             ):
                 return {
                     "named": {
-                        "name": self.enum(
+                        "name": self.enum_type(
                             enum_cls,
                             underlying.bits,
                             underlying.signed,
@@ -693,7 +707,7 @@ class _Lowering:
             case ListType(element=element, count=count):
                 return {
                     "array": {
-                        "element": self.type(element, f"{path}[]"),
+                        "element": self.lower_type(element, f"{path}[]"),
                         "count": self.count(count, path),
                     }
                 }
@@ -713,7 +727,9 @@ class _Lowering:
                 raise SchemaError(f"{path}: a context type outside a context field")
         raise SchemaError(f"{path}: cannot lower {btype!r}")
 
-    def framed(self, inner: Json, frame: Any, path: str, unit: int = 1) -> Json:
+    def framed(
+        self, inner: Json, frame: Frame | None, path: str, unit: int = 1
+    ) -> Json:
         match frame:
             case None:
                 return inner
@@ -723,7 +739,7 @@ class _Lowering:
                 }
             case FixedFrame(length=length, exact=exact, pad=pad, strip=strip):
                 size = self.int_expr(length, f"{path}: the length")
-                is_text = isinstance(inner, dict) and "str" in inner
+                is_text = _text_encoding(inner) is not None
                 if exact or (inner != "bytes" and not is_text):
                     return {"framed": {"inner": inner, "frame": {"size": size}}}
                 if not strip:
@@ -745,10 +761,8 @@ class _Lowering:
 
     def padded_keep(self, inner: Json, size: Json, pad: bytes, path: str) -> Json:
         """``Padded(strip=False)``: padded on encode, kept on decode."""
-        text = inner if isinstance(inner, dict) else None
-        encoding = (
-            {v: k for k, v in _ENCODINGS.items()}.get(text["str"]) if text else None
-        )
+        native = _text_encoding(inner)
+        encoding = {v: k for k, v in _ENCODINGS.items()}.get(native) if native else None
 
         def decode(raw: Any, _s: dict[str, Any]) -> Any:
             return raw.decode(encoding) if encoding else raw
@@ -825,7 +839,7 @@ class _Lowering:
             # the limits or the input's end.
             return _int(prefix.bits, False, prefix.byte_order)
         if isinstance(prefix, VarInt):
-            return self.type(
+            return self.lower_type(
                 VarIntType(prefix.kind, prefix.zigzag, prefix.bits), "prefix"
             )
         raise SchemaError(f"cannot lower the prefix {prefix!r}")
@@ -848,7 +862,7 @@ class _Lowering:
         codec = self.codec(decode, encode, f"{path}: the {encoding} encoding")
         return {"host": {"codec": codec, "storage": self.framed("bytes", frame, path)}}
 
-    def count(self, count: Any, path: str) -> Json:
+    def count(self, count: ListCount, path: str) -> Json:
         match count:
             case CountFixed(n=n):
                 return {"exact": {"int": n}}
@@ -889,7 +903,7 @@ class _Lowering:
                 raise SchemaError(f"{path}: an enum bit field needs a fixed width")
             return {
                 "named": {
-                    "name": self.enum(
+                    "name": self.enum_type(
                         t.enum_cls, width, t.signed, None, t.on_unknown, packed=True
                     )
                 }
@@ -907,7 +921,7 @@ class _Lowering:
             }
         }
 
-    def enum(
+    def enum_type(
         self,
         enum_cls: type[enum.Enum],
         bits: int,
@@ -922,7 +936,7 @@ class _Lowering:
         name = self.fresh(enum_cls.__qualname__)
         self.names[key] = name
         seen: set[int] = set()
-        variants = []
+        variants: list[Json] = []
         lo, hi = (
             (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
             if signed
@@ -938,7 +952,7 @@ class _Lowering:
             variants.append({"name": member_name, "value": value})
         open_ = on_unknown == "keep" or issubclass(enum_cls, enum.Flag)
         repr_ = _int(bits, signed, order if bits % 8 == 0 and bits > 8 else None)["int"]
-        body = {"repr": repr_, "open": open_, "variants": variants}
+        body: dict[str, Json] = {"repr": repr_, "open": open_, "variants": variants}
         if packed:
             body["packed"] = True
         self.types.append({"name": name, "body": {"enum": body}})
@@ -978,9 +992,9 @@ class _Lowering:
             return stored
 
         index = self.codec(decode, encode, f"{path}: the codec {type(codec).__name__}")
-        return {"host": {"codec": index, "storage": self.type(storage, path)}}
+        return {"host": {"codec": index, "storage": self.lower_type(storage, path)}}
 
-    def host_float(self, fmt: Any, order: str | None, path: str) -> Json:
+    def host_float(self, fmt: Any, order: ByteOrderName | None, path: str) -> Json:
         """A float format the runtime lacks: its bytes, converted by Python."""
         nbytes = FLOAT_BITS[fmt] // 8
         # Without an override, the byte order is the model's.
@@ -1002,7 +1016,7 @@ class _Lowering:
             }
         }
 
-    def wide_int(self, bits: int, signed: bool, order: str | None) -> Json:
+    def wide_int(self, bits: int, signed: bool, order: ByteOrderName | None) -> Json:
         if bits % 8:
             raise SchemaError(
                 f"a {bits}-bit integer that is not whole bytes is not supported by the runtime"
@@ -1025,7 +1039,7 @@ class _Lowering:
             }
         }
 
-    _current_order: str = "big"
+    _current_order: ByteOrderName = "big"
 
 
 @dataclass
