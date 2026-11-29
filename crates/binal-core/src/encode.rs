@@ -466,10 +466,13 @@ impl<'p> Encoder<'p> {
                 self.w.write_bits(raw, w as u32)
             }
             Node::Float { format, byte_order } => {
-                let Value::Float(v) = value else {
-                    return Err(wrong(format!("expected a float, found {}", value.kind())));
+                let v = match value {
+                    Value::Float(v) => *v,
+                    // An integer is accepted where it is exactly a float.
+                    Value::Int(i) if i.unsigned_abs() <= 1 << 53 => *i as f64,
+                    _ => return Err(wrong(format!("expected a float, found {}", value.kind()))),
                 };
-                let bytes = scalar::float_to_bytes(*v, *format, order.get(*byte_order)?).map_err(wrong)?;
+                let bytes = scalar::float_to_bytes(v, *format, order.get(*byte_order)?).map_err(wrong)?;
                 self.w.write_bytes(&bytes)
             }
             Node::Bool => match value {
@@ -512,6 +515,10 @@ impl<'p> Encoder<'p> {
                         e.value
                     }
                     Value::Int(v) => *v,
+                    Value::Str(name) => match plan.variants.iter().find(|(n, _)| &**n == name) {
+                        Some((_, v)) => *v,
+                        None => return Err(wrong(format!("`{name}` is not a variant of `{}`", self.prog.types[*id].name))),
+                    },
                     other => return Err(wrong(format!("expected an enum value, found {}", other.kind()))),
                 };
                 if plan.value(raw).is_none() {

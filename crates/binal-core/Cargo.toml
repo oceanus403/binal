@@ -17,7 +17,7 @@ half = "2.7"
 num-bigint = "0.5"
 num-traits = "0.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["arbitrary_precision", "preserve_order"] }
 stacker = "0.1"
 thiserror = "2.0"
 

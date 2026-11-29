@@ -31,6 +31,7 @@ mod encode;
 mod error;
 mod eval;
 mod io;
+mod json;
 pub mod parse;
 pub mod print;
 mod scalar;

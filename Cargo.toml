@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/binal-core"]
+members = ["crates/binal-core", "crates/binal-cli"]
 
 [workspace.package]
 authors = ["Oceanus <295322314+oceanus403@users.noreply.github.com>"]

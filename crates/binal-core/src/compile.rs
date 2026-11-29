@@ -1068,11 +1068,10 @@ impl Program {
                             MemberPlan::ByteOrder(_) | MemberPlan::Let(..) => {}
                             MemberPlan::Field(slot) => {
                                 let f = &plan.fields[*slot];
-                                if f.condition.is_some() || f.align.is_some() {
+                                // Positioned data lies outside the sequence,
+                                // wherever the value puts it.
+                                if f.condition.is_some() || f.align.is_some() || f.position.is_some() {
                                     return None;
-                                }
-                                if f.position.is_some() {
-                                    continue;
                                 }
                                 let b = self.fixed_bits_at(&f.node, depth + 1)?;
                                 // A whole-byte field after a partial byte
