@@ -981,6 +981,9 @@ fn a_field_cannot_be_read_by_way_of_itself() {
         "struct S { n: u8, b: bytes size len(b) }",
     ] {
         let err = Program::from_source(src).unwrap_err();
-        assert!(err.to_string().contains("cannot depend on `b` itself"), "{err}");
+        assert!(
+            err.to_string().contains("cannot depend on `b` itself"),
+            "{err}"
+        );
     }
 }
