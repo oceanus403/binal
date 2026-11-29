@@ -91,6 +91,7 @@ EXPECTED_ALL = [
     "Float64",
     "Float80",
     "Float128",
+    "Follow",
     "Format",
     "Greedy",
     "HostPart",

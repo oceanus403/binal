@@ -1482,11 +1482,55 @@ def _compile_fields_inner(cls: Any, hints: dict[str, Any]) -> list[FieldSpec]:
         if not name.startswith("_")
     ]
 
+    specs = _mark_pieces(cls, specs)
     _validate_dataclass_field_values(cls, specs)
     _validate_constructor(cls, specs)
     _validate_dependencies(cls, specs)
     _validate_offsets(cls, specs)
     _validate_bit_storage(cls, specs)
+    return specs
+
+
+def _gathered(spec: FieldSpec) -> ModelType | None:
+    """The field's type when it is a gathered space."""
+    btype = unwrap(spec.btype)
+    if isinstance(btype, ModelType) and btype.space is not None and btype.space.gather:
+        return btype
+    return None
+
+
+def _mark_pieces(cls: Any, specs: list[FieldSpec]) -> list[FieldSpec]:
+    """The fields a gathered space's pieces are in become derived:
+    encoding fills them from the space's model."""
+    by_name = {s.name: i for i, s in enumerate(specs)}
+    for i, spec in enumerate(specs):
+        gathered = _gathered(spec)
+        if gathered is None:
+            continue
+        assert gathered.space is not None
+        if spec.when is not None or spec.align is not None or spec.offset is not None:
+            raise SchemaError(
+                f"Field '{spec.name}': a gathered Space occupies no bytes, so it "
+                "takes no When, Align, or Offset"
+            )
+        if gathered.frame is not None:
+            raise SchemaError(
+                f"Field '{spec.name}': a gathered Space occupies no bytes, so it "
+                "takes no Sized, Prefixed, or Padded"
+            )
+        for piece in gathered.space.pieces:
+            j = by_name.get(piece)
+            if j is None or j >= i:
+                raise SchemaError(
+                    f"Field '{spec.name}': the gather piece '{piece}' must be an "
+                    f"earlier field of {cls.__name__}"
+                )
+            if specs[j].piece_of is not None:
+                raise SchemaError(
+                    f"Field '{spec.name}': '{piece}' is already a piece of "
+                    f"'{specs[j].piece_of}'"
+                )
+            specs[j] = replace(specs[j], is_derived=True, piece_of=spec.name)
     return specs
 
 

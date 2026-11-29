@@ -7,9 +7,7 @@ correctness first, then completeness, then performance.
 
 ## Modeling
 
-- **Scattered storage in Python models.** Expose gathered spaces
-  (`space T gather(...)`) as a model marker, for formats whose records
-  continue in chained blocks (SQLite overflow pages, FAT cluster chains).
+
 - **References to non-model values.** Allow `Ref` to target bytes,
   strings, and arrays directly, without a wrapper model.
 

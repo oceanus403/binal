@@ -559,6 +559,24 @@ type SpaceCodec = Literal["deflate", "zlib"]
 
 
 @dataclass(frozen=True, slots=True)
+class Follow:
+    """A piece of a gathered ``Space``: a chain of objects.
+
+    ``Follow("overflow", content="data", next="next", chunk=1020)``: the
+    ``Ref`` field ``overflow`` points to the first object; each object's
+    ``content`` bytes are the next part of the space, and its ``next``
+    reference points to the following object (``None`` ends the chain).
+    Encoding splits the rest of the space into objects of ``chunk``
+    bytes (a literal, an earlier field's name, or a callable).
+    """
+
+    field: str
+    content: str
+    next: str
+    chunk: IntExpr
+
+
+@dataclass(frozen=True, slots=True)
 class Space:
     """A nested model read from its own address space.
 
@@ -569,15 +587,34 @@ class Space:
     On encode the model is written into a fresh space, compressed, and
     its size computed. An unchanged compressed space in a document keeps
     its original bytes.
+
+    With ``gather``, the space's bytes are stored elsewhere, in pieces:
+    the bytes of earlier ``bytes`` fields (named by a string) and chains
+    of objects (:class:`Follow`), concatenated in order. The space
+    occupies no bytes where it is declared. Its pieces are derived
+    fields (``= field(init=False)``): encoding fills them from the
+    model, as formats with overflow pages or cluster chains require.
     """
 
     codec: SpaceCodec | None = None
+    gather: tuple[str | Follow, ...] = ()
 
     def __post_init__(self) -> None:
         if self.codec not in (None, "deflate", "zlib"):
             raise SchemaError(
                 f"Space codec must be 'deflate', 'zlib', or None, got {self.codec!r}"
             )
+        object.__setattr__(self, "gather", tuple(self.gather))
+        for piece in self.gather:
+            if type(piece) not in (str, Follow):
+                raise SchemaError(
+                    f"a gather piece is a field name or a Follow, got {piece!r}"
+                )
+
+    @property
+    def pieces(self) -> tuple[str, ...]:
+        """The fields holding the gathered pieces, in order."""
+        return tuple(p if isinstance(p, str) else p.field for p in self.gather)
 
 
 __all__ = [
@@ -592,6 +629,7 @@ __all__ = [
     "Const",
     "CountOf",
     "EnumField",
+    "Follow",
     "Greedy",
     "LengthOf",
     "NullTerminated",

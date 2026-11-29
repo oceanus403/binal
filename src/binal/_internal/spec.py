@@ -143,7 +143,9 @@ def class_info(cls: type[BinaryModel]) -> ClassInfo:
             tuple(
                 spec.name
                 for spec in specs
-                if spec.checksum is None and spec.offset is None
+                if spec.checksum is None
+                and spec.offset is None
+                and spec.piece_of is None
             ),
         )
     return info
@@ -152,8 +154,9 @@ def class_info(cls: type[BinaryModel]) -> ClassInfo:
 def stored_values(instance: BinaryModel) -> dict[str, Any]:
     """The instance's field values, without encoding it.
 
-    ``Checksum`` and ``Offset`` values only exist as the result of an
-    encoding, so they are left out; every other field is read.
+    ``Checksum``, ``Offset``, and gather piece values only exist as the
+    result of an encoding, so they are left out; every other field is
+    read.
     """
     return {
         name: getattr(instance, name) for name in class_info(type(instance)).value_names
@@ -193,6 +196,8 @@ class FieldSpec:
     fixed_size: int | None = None
     is_derived: bool = False
     is_context: bool = False
+    #: The gathered ``Space`` field this field holds a piece of.
+    piece_of: str | None = None
 
     @property
     def is_init_field(self) -> bool:

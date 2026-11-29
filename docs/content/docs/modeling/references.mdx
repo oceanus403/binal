@@ -89,3 +89,47 @@ class Archive(BinaryModel, byte_order="big"):
 
 `LengthOf` a space is its stored (compressed) length. In a document,
 an unchanged compressed space keeps its original bytes.
+
+## Gathered spaces
+
+Some formats store one record in scattered pieces: a SQLite cell keeps
+the start of its payload in the page and the rest in a chain of
+overflow pages; a FAT file is a chain of clusters. `Space(gather=...)`
+reads the model from those pieces, concatenated, and occupies no bytes
+where it is declared. A piece is an earlier `bytes` field, named by a
+string, or a chain of objects: `Follow("chain", "content", "next",
+chunk)` starts at the `Ref` field `chain`, takes each object's
+`content` bytes, and moves on through its `next` reference until it is
+`None`.
+
+```python
+class Link(BinaryModel, byte_order="big"):
+    next: Annotated[Link | None, Ref(UInt8, null=0)]
+    content: Annotated[bytes, Prefixed(UInt8)]
+
+
+class Payload(BinaryModel, byte_order="big"):
+    count: Annotated[UInt8, CountOf("items")] = field(init=False)
+    items: Annotated[list[UInt16], Array("count")]
+
+
+class Chained(BinaryModel, byte_order="big"):
+    total: Annotated[UInt8, LengthOf("payload")] = field(init=False)
+    head: Annotated[bytes, Sized(lambda s: min(s["total"], 3))] = field(init=False)
+    chain: Annotated[Link | None, Ref(UInt8), When(lambda s: s["total"] > 3)] = (
+        field(init=False)
+    )
+    payload: Annotated[
+        Payload, Space(gather=("head", Follow("chain", "content", "next", 2)))
+    ]
+
+
+Chained(payload=Payload(items=[1, 2, 3])).encode()
+# b'\x07\x03\x00\x01\x05\t\x02\x00\x02\x00\x02\x00\x03'
+```
+
+The pieces are derived fields, declared `= field(init=False)`: you
+construct the model with the gathered value only, and encoding fills
+the pieces, splitting what does not fit in the earlier pieces into
+objects of `chunk` bytes. Reading a piece on an instance gives what
+encoding writes. In a document, an unchanged chain keeps its objects.

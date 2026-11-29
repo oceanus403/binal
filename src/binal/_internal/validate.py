@@ -867,7 +867,11 @@ def _plan_of(cls: type[BinaryModel]) -> _ModelPlan:
     if plan is None or plan.specs is not specs:
         fields: list[_FieldPlan] = []
         for i, spec in enumerate(specs):
-            if spec.checksum is not None or spec.offset is not None:
+            if (
+                spec.checksum is not None
+                or spec.offset is not None
+                or spec.piece_of is not None
+            ):
                 # Only exist as the result of encoding (see stored_values).
                 continue
             unwrapped = unwrap(spec.btype)

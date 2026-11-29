@@ -23,6 +23,7 @@ from binal import (
     Const,
     Context,
     CountOf,
+    Follow,
     LengthOf,
     Prefixed,
     Ref,
@@ -164,6 +165,50 @@ def test_a_compressed_space_has_its_own_addresses() -> None:
     assert inner == bytes([2, 3, 5, 1]) + b"a" + bytes([2]) + b"bc"
     assert Archive.decode(data) == archive
     assert Archive.open(data).encode() == data
+
+
+class Link(BinaryModel, byte_order="big"):
+    next: Annotated[Link | None, Ref(UInt8, null=0)]
+    content: Annotated[bytes, Prefixed(UInt8)]
+
+
+class Payload(BinaryModel, byte_order="big"):
+    count: Annotated[UInt8, CountOf("items")] = field(init=False)
+    items: Annotated[list[UInt16], Array("count")]
+
+
+class Chained(BinaryModel, byte_order="big"):
+    total: Annotated[UInt8, LengthOf("payload")] = field(init=False)
+    head: Annotated[bytes, Sized(lambda s: min(s["total"], 3))] = field(init=False)
+    chain: Annotated[Link | None, Ref(UInt8), When(lambda s: s["total"] > 3)] = field(
+        init=False
+    )
+    payload: Annotated[
+        Payload, Space(gather=("head", Follow("chain", "content", "next", 2)))
+    ]
+
+
+def test_a_gathered_space_fills_its_pieces_from_the_model() -> None:
+    chained = Chained(payload=Payload(items=[0x0102, 0x0304, 0x0506]))
+    data = chained.encode()
+    # 7 payload bytes: 3 in `head`, then a chain of 2-byte pieces.
+    assert data == bytes.fromhex("07 030102 05 0902 0304 00 02 0506")
+    assert Chained.decode(data) == chained
+    assert Chained.open(data).encode() == data
+    assert chained.head == b"\x03\x01\x02"
+    assert chained.chain == Link(Link(None, b"\x05\x06"), b"\x03\x04")
+    # A payload that fits in `head` needs no chain.
+    small = Chained(payload=Payload(items=[7]))
+    assert small.encode() == bytes([3, 1, 0, 7])
+    assert small.chain is None
+
+
+def test_gather_pieces_are_earlier_fields() -> None:
+    with pytest.raises(SchemaError, match="must be an earlier field"):
+
+        class Later(BinaryModel):
+            payload: Annotated[Payload, Space(gather=("head",))]
+            head: Annotated[bytes, Sized(1)] = field(init=False)
 
 
 # -- TIFF, in Python -----------------------------------------------------

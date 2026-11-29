@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passes them from the enclosing model to a nested model, a list
   element, or a `Ref` target. Names and literals lower to the portable
   schema's type parameters.
+- Gathered spaces: `Space(gather=("head", Follow("chain", "content",
+  "next", chunk)))` reads a nested model from pieces stored elsewhere --
+  earlier `bytes` fields and chains of objects -- as SQLite overflow
+  pages and FAT cluster chains require. The pieces are derived fields
+  that encoding fills from the model.
 
 ## [0.5.1] - 2026-11-28
 

@@ -191,6 +191,11 @@ class BinaryModel:
         cls = type(self)
         specs = specs_of(cls)
         spec = next(s for s in specs if s.name == name)
+        if spec.piece_of is not None:
+            # A piece is what encoding writes: encode, and read it back.
+            context = {s.name: getattr(self, s.name) for s in specs if s.is_context}
+            decoded = cls.decode(self.encode(), context=context)
+            return decoded.__dict__.get(name)
         if spec.when is not None:
             scope = EvalScope(
                 {s.name: getattr(self, s.name) for s in specs if s.is_init_field}

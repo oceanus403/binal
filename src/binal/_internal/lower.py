@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from .. import checksum as checksums
 from ..codecs import Codec
 from ..errors import BinalError, SchemaError
-from ..fields import ByteOrderMark
+from ..fields import ByteOrderMark, Follow
 from ..portable import HostPart, HostPartKind
 from ..types import ByteOrderName, Integer, VarInt
 from .btype import (
@@ -842,6 +842,8 @@ class _Lowering:
                     body: dict[str, Json] = {"inner": model}
                     if space.codec is not None:
                         body["codec"] = space.codec
+                    if space.gather:
+                        body["gather"] = [self.piece(p, path) for p in space.gather]
                     model = {"space": body}
                 return self.framed(model, frame, path)
             case RefType() as ref:
@@ -853,6 +855,18 @@ class _Lowering:
             case ContextType():
                 raise SchemaError(f"{path}: a context type outside a context field")
         raise SchemaError(f"{path}: cannot lower {btype!r}")
+
+    def piece(self, piece: str | Follow, path: str) -> Json:
+        if isinstance(piece, str):
+            return {"field": piece}
+        return {
+            "follow": {
+                "field": piece.field,
+                "content": piece.content,
+                "next": piece.next,
+                "chunk": self.int_expr(piece.chunk, f"{path}: the chunk size"),
+            }
+        }
 
     def reference(self, ref: RefType, path: str) -> Json:
         """``ref(storage, base, unit, null, align, intern) Target``."""

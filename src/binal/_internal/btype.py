@@ -668,7 +668,7 @@ def is_unbounded_greedy(
             return True
         case ListType(element=element):
             return is_unbounded_greedy(element, nested_specs, _seen)
-        case ModelType(space=Space(), frame=None):
+        case ModelType(space=Space(gather=()), frame=None):
             return True
         case ModelType(cls=cls, frame=None):
             if cls in _seen:
