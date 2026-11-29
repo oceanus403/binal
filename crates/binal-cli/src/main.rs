@@ -33,6 +33,11 @@ enum Command {
         /// Decode a value at the start of the file and ignore the rest.
         #[arg(long)]
         prefix: bool,
+        /// Print a document: references as `{"$ref": id}` and every
+        /// object once, with its type, space, and address. Shared and
+        /// cyclic references need this.
+        #[arg(long)]
+        document: bool,
     },
     /// Encode a JSON value (as printed by `decode`) to a file.
     Encode {
@@ -126,7 +131,7 @@ fn run(cli: Cli) -> Result<()> {
             let json = serde_json::to_string_pretty(load(&schema)?.schema()).map_err(|e| e.to_string())?;
             emit(&format!("{json}\n"))?;
         }
-        Command::Decode { schema, r#type, input, args, prefix } => {
+        Command::Decode { schema, r#type, input, args, prefix, document } => {
             let program = load(&schema)?;
             let entry = entry(&program, &r#type, &args)?;
             let file = std::fs::File::open(&input).map_err(|e| format!("cannot open {}: {e}", input.display()))?;
@@ -135,6 +140,25 @@ fn run(cli: Cli) -> Result<()> {
             // beyond what any concurrent reader sees.
             let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", input.display()))?;
             let data = bytes::Bytes::from_owner(map);
+            if document {
+                let mut doc = entry.open(data).map_err(|e| format!("{}: {e}", input.display()))?;
+                doc.resolve_all().map_err(|e| format!("{}: {e}", input.display()))?;
+                let objects: serde_json::Map<String, serde_json::Value> = doc
+                    .objects()
+                    .map(|(id, o)| {
+                        let object = serde_json::json!({
+                            "type": &*o.type_name,
+                            "space": o.space,
+                            "address": o.address,
+                            "size": o.size,
+                            "value": o.value.to_json(),
+                        });
+                        (id.0.to_string(), object)
+                    })
+                    .collect();
+                let json = serde_json::json!({ "root": doc.root().to_json(), "objects": objects });
+                return emit(&format!("{}\n", serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?));
+            }
             let value = if prefix {
                 entry.decode_prefix(data).map(|(v, _)| v)
             } else {

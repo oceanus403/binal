@@ -123,26 +123,40 @@ fn zip() {
     let zip = p.entry("Zip").unwrap().decode(data.clone()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(str_of(at(&zip, "end.comment")), exp["comment"].as_str().unwrap());
     let directory = array(&zip, "directory");
-    let files = array(&zip, "files");
     let expected = exp["files"].as_array().unwrap();
     assert_eq!(directory.len(), expected.len());
-    for ((entry, local), e) in directory.iter().zip(files).zip(expected) {
+    for (entry, e) in directory.iter().zip(expected) {
         assert_eq!(str_of(at(entry, "name")), e["name"].as_str().unwrap());
         assert_eq!(int(entry, "method"), e["method"].as_i64().unwrap() as i128);
         assert_eq!(int(entry, "crc"), e["crc"].as_i64().unwrap() as i128);
         assert_eq!(int(entry, "compressed_size"), e["compressed_size"].as_i64().unwrap() as i128);
         assert_eq!(int(entry, "size"), e["size"].as_i64().unwrap() as i128);
-        assert_eq!(int(entry, "local_offset"), e["offset"].as_i64().unwrap() as i128);
-        assert_eq!(str_of(at(local, "file.name")), e["name"].as_str().unwrap());
+        assert_eq!(str_of(at(entry, "file.name")), e["name"].as_str().unwrap());
     }
-    round_trips(&p, "Zip", &data, &zip);
+    // As a document, each local file is the object a directory entry
+    // refers to, at the offset zipfile reports.
+    let entry = p.entry("Zip").unwrap();
+    let mut doc = entry.open(data.clone()).unwrap();
+    doc.resolve_all().unwrap();
+    let mut offsets: Vec<u64> = doc.objects().map(|(_, o)| o.address).collect();
+    offsets.sort();
+    let mut expected_offsets: Vec<u64> = expected.iter().map(|e| e["offset"].as_u64().unwrap()).collect();
+    expected_offsets.sort();
+    assert_eq!(offsets, expected_offsets);
+    // The archive is fully described: the document re-encodes exactly.
+    assert_eq!(entry.encode_document(&mut doc).unwrap(), data);
+    // A plain value re-encodes to a valid archive with the same files,
+    // laid out by allocation.
+    let rebuilt = entry.encode(&zip).unwrap();
+    let again = entry.decode(rebuilt).unwrap();
+    assert_eq!(at(&again, "directory"), at(&zip, "directory"));
 
     // A flipped byte inside deflated data fails its CRC check.
     let mut corrupt = data.clone();
     let start = (expected[0]["offset"].as_i64().unwrap() + 30 + "readme.txt".len() as i64) as usize;
     corrupt[start + 3] ^= 0x40;
     let err = p.entry("Zip").unwrap().decode(corrupt).unwrap_err();
-    assert!(err.path.starts_with("files[0].file.data"), "{err}");
+    assert!(err.path.contains("data"), "{err}");
 }
 
 #[test]
@@ -187,9 +201,12 @@ fn tiff() {
     assert_eq!(u16::from_le_bytes([inline[0], inline[1]]) as i64, exp["width"].as_i64().unwrap());
     let description = entries.iter().find(|e| int(e, "tag") == 270).unwrap();
     assert_eq!(str_of(at(description, "data")), format!("{}\0", exp["description"].as_str().unwrap()));
-    assert!(at(&tiff, "ifd.next_ifd").is_none());
-    // Pixel strips are not modelled: encoding over the file keeps them.
-    assert_eq!(p.entry("Tiff").unwrap().encode_over(&data, &tiff).unwrap(), data);
+    assert!(at(&tiff, "ifd.next").is_none());
+    // Pixel strips are not modelled: encoding the document over the
+    // file keeps them, and every object goes back where it was.
+    let entry = p.entry("Tiff").unwrap();
+    let mut doc = entry.open(data.clone()).unwrap();
+    assert_eq!(entry.encode_document_over(&data, &mut doc).unwrap(), data);
 }
 
 fn child<'a>(boxes: &'a [Value], kind: &[u8]) -> &'a Value {
@@ -239,7 +256,6 @@ fn mp4() {
 /// Leaf cells of a table b-tree, in key order.
 fn leaf_cells<'a>(page: &'a Value, out: &mut Vec<&'a Value>) {
     for cell in array(page, "cells") {
-        let cell = at(cell, "cell");
         match cell.get("child") {
             Some(child) => leaf_cells(child, out),
             None => out.push(cell),
@@ -309,6 +325,11 @@ fn sqlite() {
         }
         assert_eq!(&Json::from(values), e, "row {rowid}");
     }
-    assert_eq!(table.encode_over(&data, &tree).unwrap(), data);
-    assert_eq!(p.entry("Database").unwrap().encode_over(&data, &db).unwrap(), data);
+    // Free space inside pages is not modelled: encoding the documents
+    // over the file keeps it, and every page and cell goes back in place.
+    let mut doc = table.open(data.clone()).unwrap();
+    assert_eq!(table.encode_document_over(&data, &mut doc).unwrap(), data);
+    let database = p.entry("Database").unwrap();
+    let mut doc = database.open(data.clone()).unwrap();
+    assert_eq!(database.encode_document_over(&data, &mut doc).unwrap(), data);
 }

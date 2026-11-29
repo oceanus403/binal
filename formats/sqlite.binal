@@ -12,14 +12,17 @@ struct Database {
     byte_order big,
     header: Header,
     let page_size = header.page_size == 1 ? 65536 : header.page_size,
-    schema: Page(1, page_size, page_size - header.reserved_space) at 100,
+    schema: Page(true, page_size, page_size - header.reserved_space) at 100,
 }
 
 // One table's b-tree, for a root page found in the schema table.
 struct Table(root: int, page_size: int, usable: int) {
     byte_order big,
-    root_page: Page(root, page_size, usable) at (root - 1) * page_size + (root == 1 ? 100 : 0),
+    root_page: Page(root == 1, page_size, usable) at (root - 1) * page_size + (root == 1 ? 100 : 0),
 }
+
+// A child page, by page number: page n starts at (n - 1) * page_size.
+type PageRef(page_size: int, usable: int) = ref(u32, base -page_size, unit page_size) Page(false, page_size, usable)
 
 struct Header {
     magic: bytes size 16 where magic == b"SQLite format 3\x00",
@@ -47,31 +50,28 @@ struct Header {
     sqlite_version: u32,
 }
 
-struct Page(number: int, page_size: int, usable: int) {
+struct Page(first: bool, page_size: int, usable: int) {
     // Table b-tree pages only: 5 = interior, 13 = leaf.
     type: u8 where type == 5 || type == 13,
     first_freeblock: u16,
     cell_count: u16,
     content_start: u16,
     fragmented_bytes: u8,
-    right_child: u32 if type == 5,
-    cell_pointers: [u16; cell_count],
-    let base = (number - 1) * page_size,
-    cells: [Cell(type, base + cell_pointers[index()], page_size, usable); cell_count],
-    right: Page(right_child, page_size, usable) at (right_child - 1) * page_size if type == 5,
+    right: PageRef(page_size, usable) if type == 5,
+    // Cell pointers are relative to the start of the page, which on
+    // page 1 is the start of the file, before the database header.
+    let page_start = first ? start() - 100 : start(),
+    cells: [ref(u16, base page_start) Cell(type, page_size, usable); cell_count],
 }
 
-struct Cell(type: int, pos: int, page_size: int, usable: int) {
-    cell: match type {
-        5 => InteriorCell(page_size, usable),
-        13 => LeafCell(usable),
-    } at pos,
+type Cell(type: int, page_size: int, usable: int) = match type {
+    5 => InteriorCell(page_size, usable),
+    13 => LeafCell(usable),
 }
 
 struct InteriorCell(page_size: int, usable: int) {
-    left_child: u32,
+    child: PageRef(page_size, usable),
     key: sqlite_varint,
-    child: Page(left_child, page_size, usable) at (left_child - 1) * page_size,
 }
 
 struct LeafCell(usable: int) {

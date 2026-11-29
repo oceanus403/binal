@@ -1,26 +1,27 @@
 // TIFF 6.0 (baseline structure).
 //
 // The first two bytes choose the byte order. Image file directories
-// (IFDs) form a linked list: each ends with the position of the next,
-// or zero. An entry's value is stored in the entry when it fits in four
-// bytes, and at a position the entry gives otherwise. Image data lives
-// at positions given by entry values (strip offsets), which the schema
-// does not interpret: encode over the original file to keep it.
+// (IFDs) form a linked list of references, ending in a null (0) one.
+// An entry's value is stored in the entry when it fits in four bytes,
+// and is referenced otherwise. Objects start on word boundaries, as the
+// specification requires. Image data lives at positions given by entry
+// values (strip offsets), which the schema does not interpret: encode
+// over the original file to keep it.
 
 struct Tiff {
     order: bytes size 2 where order == b"II" || order == b"MM",
     byte_order order == b"II" ? little : big,
     magic: u16 where magic == 42,
-    first_ifd: u32,
-    ifd: Ifd at first_ifd,
+    ifd: ref(u32, align 2) Ifd,
 }
 
 struct Ifd {
     count: u16 = len(entries),
     entries: [Entry; count],
-    next: u32,
-    next_ifd: Ifd at next if next != 0,
+    next: ref(u32, null 0, align 2) Ifd,
 }
+
+type Data(size: int) = bytes size size
 
 struct Entry {
     tag: u16,
@@ -33,6 +34,5 @@ struct Entry {
         : 1,
     let size = count * unit,
     inline: bytes size 4 if size <= 4,
-    offset: u32 if size > 4,
-    data: bytes size size at offset if size > 4,
+    data: ref(u32, align 2) Data(size) if size > 4,
 }

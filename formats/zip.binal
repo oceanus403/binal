@@ -2,14 +2,13 @@
 //
 // A reader starts at the end: the end-of-central-directory record is
 // the last occurrence of its signature. It gives the central directory,
-// whose entries give each local file record. Every file's contents are
-// checked against their CRC-32, inflating deflated (method 8) data.
+// whose entries refer to each local file record. Every file's contents
+// are checked against their CRC-32, inflating deflated (method 8) data.
 
 struct Zip {
     byte_order little,
     end: EndOfCentralDirectory at rfind(b"PK\x05\x06"),
     directory: [CentralEntry; end.entries] at end.directory_offset,
-    files: [LocalFileAt(directory[index()].local_offset); end.entries],
 }
 
 struct EndOfCentralDirectory {
@@ -41,14 +40,10 @@ struct CentralEntry {
     disk: u16,
     internal_attributes: u16,
     external_attributes: u32,
-    local_offset: u32,
+    file: ref(u32) LocalFile,
     name: bytes size name_length,
     extra: bytes size extra_length,
     comment: bytes size comment_length,
-}
-
-struct LocalFileAt(pos: int) {
-    file: LocalFile at pos,
 }
 
 struct LocalFile {

@@ -192,6 +192,16 @@ impl<'p> Entry<'p> {
     /// its address unless it now overlaps other data, in which case it
     /// is moved to the end.
     pub fn encode_document(&self, document: &mut Document<'_>) -> Result<Vec<u8>, Error> {
+        self.encode_document_with(io::Writer::new(self.limits.max_input_size), document)
+    }
+
+    /// Encode a document over existing bytes, such as the file it was
+    /// read from: bytes the schema does not describe keep their contents.
+    pub fn encode_document_over(&self, base: &[u8], document: &mut Document<'_>) -> Result<Vec<u8>, Error> {
+        self.encode_document_with(io::Writer::over(base.to_vec(), self.limits.max_input_size), document)
+    }
+
+    fn encode_document_with(&self, writer: io::Writer, document: &mut Document<'_>) -> Result<Vec<u8>, Error> {
         self.check_args(Phase::Encode)?;
         document.resolve_all()?;
         let d = &document.decoder;
@@ -199,7 +209,7 @@ impl<'p> Entry<'p> {
             .map(|i| d.object(i).map(|o| (o.value.clone(), Some((o.address, o.size)))))
             .collect();
         let canonical = (0..d.object_count()).map(|i| d.canonical(i)).collect();
-        let mut encoder = encode::Encoder::new(self.program, self.limits).with_document(encode::DocumentObjects { objects, canonical });
+        let mut encoder = encode::Encoder::with_writer(self.program, self.limits, writer).with_document(encode::DocumentObjects { objects, canonical });
         encoder.encode_root(self.id, self.args.clone(), &document.root)?;
         Ok(encoder.into_bytes())
     }

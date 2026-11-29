@@ -100,6 +100,9 @@ fn to_python<'py>(py: Python<'py>, v: &Value) -> PyResult<Bound<'py, PyAny>> {
             Some(name) => PyString::new(py, name).into_any(),
             None => e.value.into_pyobject(py)?.into_any(),
         },
+        // `decode` replaces references by their objects; documents,
+        // which keep them, are not exposed to Python yet.
+        Value::Ref(id) => return Err(PyTypeError::new_err(format!("unexpected reference @{}", id.0))),
         Value::None => py.None().into_bound(py),
     })
 }
