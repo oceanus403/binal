@@ -18,20 +18,33 @@
 //!
 //! Every computed value given in the input must equal the computed
 //! one: the encoder checks it, it never overrides it silently.
+//!
+//! Each address space is written by its own level: a `space` value is
+//! encoded into a fresh writer, which is finished -- allocations placed,
+//! patches applied, deferred values verified -- before its bytes, after
+//! the space's codec, are written into the enclosing space.
+//!
+//! A reference's object is **allocated**: appended to its space when the
+//! space is finished, or into the named space when that is written.
+//! Equal objects of one type in one space are stored once. An object
+//! from a decoded [`crate::Document`] is first tried at the address it
+//! was read from, and moved to the end only if that would overlap data
+//! already written -- so an edited document keeps its layout wherever
+//! it can, and relocates what no longer fits.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use bytes::Bytes;
 
-use crate::compile::{Body, CCount, CExpr, CFrame, FieldPlan, MemberPlan, Node, Program, StructPlan, TypeId};
+use crate::compile::{Body, CArg, CCount, CExpr, CFrame, FieldPlan, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
 use crate::decode::{STACK_GROWTH, STACK_RED_ZONE, byte_order_value};
 use crate::error::{Error, ErrorKind, Limits, Phase};
 use crate::eval::{EvalError, EvalResult, Facts, eval, to_u64, truth, values_equal};
 use crate::io::Writer;
 use crate::scalar;
 use crate::schema::{BitOrder, ByteOrder, IntType};
-use crate::value::Value;
+use crate::value::{ObjectId, Value};
 
 fn err(kind: ErrorKind) -> Error {
     Error::new(Phase::Encode, kind)
@@ -57,11 +70,112 @@ struct EFrame<'p> {
     /// Whether `values[slot]` is final. A computed field is unknown
     /// until it is computed.
     known: Vec<bool>,
+    /// Whether the input gave the field at all: a field given as none
+    /// (a null reference, an absent conditional field) is given.
+    given: Vec<bool>,
     spans: Vec<Option<(u64, u64)>>,
     params: Vec<Value>,
+    space_params: Vec<Option<SpaceCell>>,
+    space_cells: Vec<(usize, SpaceCell)>,
     start: u64,
+    /// The level (address space) the struct is written in.
+    level: usize,
     /// `None` for the frame of a type alias, which has no fields.
     plan: Option<&'p StructPlan>,
+}
+
+/// An address space's state while encoding, shared by the references
+/// that point into it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SpaceState {
+    NotYet,
+    Open(usize),
+    Closed,
+}
+
+type SpaceCell = Rc<RefCell<SpaceState>>;
+
+#[derive(Default)]
+struct EArgs {
+    values: Vec<Value>,
+    spaces: Vec<Option<SpaceCell>>,
+}
+
+/// Where an object is allocated.
+enum Dest {
+    /// The space of the level with this id.
+    Level(usize),
+    /// A named space, when it is written.
+    Cell(SpaceCell),
+}
+
+struct EObject {
+    target: TypeId,
+    args: EArgs,
+    value: Value,
+    dest: Dest,
+    order: Option<ByteOrder>,
+    bit_order: BitOrder,
+    align: u64,
+    /// Its address must be `base + n * unit` for the reference that
+    /// allocated it.
+    base: i128,
+    unit: i128,
+    /// Where a decoded document read it and how large it was, to keep it
+    /// there if it still fits.
+    preferred: Option<(u64, u64)>,
+    address: Option<u64>,
+    document_id: Option<usize>,
+}
+
+/// A reference's reserved storage, filled once its object is placed.
+struct PointerPatch {
+    start_bit: u64,
+    storage: IntType,
+    order: Option<ByteOrder>,
+    bit_order: BitOrder,
+    base: i128,
+    unit: i128,
+    object: usize,
+    applied: bool,
+}
+
+/// One address space being written.
+struct Level<'p> {
+    id: usize,
+    w: Writer,
+    patches: Vec<Patch<'p>>,
+    placements: Vec<Placement<'p>>,
+    deferred: Vec<Deferred<'p>>,
+    pointers: Vec<PointerPatch>,
+    /// Set once every byte is written: input-dependent expressions such
+    /// as `rfind` then read the output, as a decoder would read it.
+    finished: bool,
+    /// The named space this level writes, if any.
+    cell: Option<SpaceCell>,
+}
+
+impl Level<'_> {
+    fn new(id: usize, w: Writer, cell: Option<SpaceCell>) -> Self {
+        Level {
+            id,
+            w,
+            patches: Vec::new(),
+            placements: Vec::new(),
+            deferred: Vec::new(),
+            pointers: Vec::new(),
+            finished: false,
+            cell,
+        }
+    }
+}
+
+/// The objects of a decoded document, for `encode_document`.
+pub(crate) struct DocumentObjects {
+    /// By object id: the value and address, for objects of the input space.
+    pub objects: Vec<Option<(Value, Option<(u64, u64)>)>>,
+    /// By object id: the id of the object it is another reference to.
+    pub canonical: Vec<usize>,
 }
 
 type FrameRef<'p> = Rc<RefCell<EFrame<'p>>>;
@@ -103,22 +217,36 @@ struct Deferred<'p> {
 pub(crate) struct Encoder<'p> {
     prog: &'p Program,
     limits: Limits,
-    pub w: Writer,
+    /// The space being written, and the spaces enclosing it.
+    cur: Level<'p>,
+    outer: Vec<Level<'p>>,
+    next_level: usize,
     depth: u32,
-    patches: Vec<Patch<'p>>,
-    placements: Vec<Placement<'p>>,
-    deferred: Vec<Deferred<'p>>,
     /// The path of the field being encoded, for deferred errors.
     path: Vec<String>,
-    /// Set once every byte is written: input-dependent expressions such
-    /// as `rfind` then read the output, as a decoder would read it.
-    finished: bool,
+    objects: Vec<EObject>,
+    document: Option<DocumentObjects>,
+    /// Document object id to allocated object.
+    document_map: std::collections::HashMap<usize, usize>,
+    /// The handle of the `space` field being written, for its node.
+    field_space: Option<SpaceCell>,
+    /// Nesting of `measure` calls, to bound sizes that depend on each other.
+    measuring: std::cell::Cell<u32>,
 }
 
 struct Scope<'a, 'p> {
     frame: &'a EFrame<'p>,
+    /// The frame itself, to measure fields by encoding them.
+    frame_ref: Option<&'a FrameRef<'p>>,
     enc: &'a Encoder<'p>,
     index: Option<u64>,
+}
+
+impl<'a, 'p> Scope<'a, 'p> {
+    /// The level the frame's struct is written in.
+    fn level(&self) -> &'a Level<'p> {
+        self.enc.level(self.frame.level)
+    }
 }
 
 impl Facts for Scope<'_, '_> {
@@ -141,11 +269,18 @@ impl Facts for Scope<'_, '_> {
         if let Some((s, e)) = self.frame.spans[slot] {
             return Ok(e.div_ceil(8) - s / 8);
         }
-        // Not written yet: the size may still follow from the value.
+        // Not written yet: the size may still follow from the value, or
+        // from encoding the value on its own.
         let field = &self.frame.plan().fields[slot];
         if self.frame.known[slot] && field.position.is_none() && field.align.is_none() {
-            if let Some(bits) = self.enc.prog.value_bits(&field.node, &self.frame.values[slot]) {
+            let value = &self.frame.values[slot];
+            if let Some(bits) = self.enc.prog.value_bits(&field.node, value) {
                 return Ok(bits.div_ceil(8));
+            }
+            if let Some(frame) = self.frame_ref
+                && let Some(bytes) = self.enc.measure(&field.node, value, frame)
+            {
+                return Ok(bytes);
             }
         }
         Err(EvalError::Unresolved)
@@ -156,13 +291,13 @@ impl Facts for Scope<'_, '_> {
     fn bytesof(&self, slot: usize) -> EvalResult<Bytes> {
         let (s, e) = self.frame.spans[slot].ok_or(EvalError::Unresolved)?;
         // Bytes still waiting for a patch are not final.
-        if self.enc.patches.iter().any(|p| !p.applied && p.start_bit < e && s < p.start_bit + p.bits) {
+        if self.level().patches.iter().any(|p| !p.applied && p.start_bit < e && s < p.start_bit + p.bits) {
             return Err(EvalError::Unresolved);
         }
-        Ok(Bytes::copy_from_slice(&self.enc.w.buf[(s / 8) as usize..e.div_ceil(8) as usize]))
+        Ok(Bytes::copy_from_slice(&self.level().w.buf[(s / 8) as usize..e.div_ceil(8) as usize]))
     }
     fn input(&self) -> Option<&[u8]> {
-        self.enc.finished.then_some(&self.enc.w.buf[..])
+        self.level().finished.then_some(&self.level().w.buf[..])
     }
     fn max_field_length(&self) -> u64 {
         self.enc.limits.max_field_length
@@ -191,34 +326,101 @@ impl<'p> Encoder<'p> {
         Encoder {
             prog,
             limits,
-            w,
+            cur: Level::new(0, w, None),
+            outer: Vec::new(),
+            next_level: 1,
             depth: 0,
-            patches: Vec::new(),
-            placements: Vec::new(),
-            deferred: Vec::new(),
             path: Vec::new(),
-            finished: false,
+            objects: Vec::new(),
+            document: None,
+            document_map: std::collections::HashMap::new(),
+            field_space: None,
+            measuring: std::cell::Cell::new(0),
         }
     }
 
+    /// The encoded size in bytes of `value` as `node`, by encoding it on
+    /// its own; `None` if that needs something not known yet. Sizes do
+    /// not depend on byte order or on reserved values, so neither
+    /// matters here.
+    fn measure(&self, node: &'p Node, value: &Value, frame: &FrameRef<'p>) -> Option<u64> {
+        // A space's contents include objects allocated into it later.
+        if self.measuring.get() >= 8 || contains_space(node) {
+            return None;
+        }
+        self.measuring.set(self.measuring.get() + 1);
+        let mut scratch = Encoder::new(self.prog, self.limits);
+        scratch.measuring.set(self.measuring.get());
+        scratch.cur.w.bit_order = self.cur.w.bit_order;
+        let result = scratch.encode_node(node, value, frame, None, Order(Some(ByteOrder::Big)));
+        self.measuring.set(self.measuring.get() - 1);
+        result.ok()?;
+        Some(scratch.cur.w.pos.div_ceil(8))
+    }
+
+    pub fn with_document(mut self, document: DocumentObjects) -> Self {
+        self.document = Some(document);
+        self
+    }
+
     pub fn encode_root(&mut self, id: TypeId, args: Vec<Value>, value: &Value) -> Result<(), Error> {
-        self.encode_type(id, args, value, Order(None))?;
-        self.place_allocated()?;
+        self.encode_type(id, EArgs { values: args, spaces: Vec::new() }, value, Order(None))?;
+        self.finish_level()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.cur.w.into_bytes()
+    }
+
+    fn level(&self, id: usize) -> &Level<'p> {
+        if self.cur.id == id {
+            return &self.cur;
+        }
+        self.outer.iter().find(|l| l.id == id).expect("a frame's level is open while the frame is in use")
+    }
+
+    /// Place everything allocated into the current space, fill in every
+    /// reserved value, and verify what was deferred.
+    fn finish_level(&mut self) -> Result<(), Error> {
+        loop {
+            let placed = self.place_allocated()?;
+            let objects = self.place_objects()?;
+            if !placed && !objects {
+                break;
+            }
+        }
         self.apply_patches()?;
-        self.finished = true;
+        self.cur.finished = true;
         self.verify_deferred()
+    }
+
+    fn eval_args(&self, args: &[CArg], frame: &FrameRef<'p>, index: Option<u64>) -> Result<EArgs, Error> {
+        let mut out = EArgs::default();
+        for a in args {
+            match a {
+                CArg::Value(e) => {
+                    out.values.push(self.eval_now(e, frame, index)?);
+                    out.spaces.push(None);
+                }
+                CArg::Space(r) => {
+                    out.values.push(Value::None);
+                    out.spaces.push(Some(space_cell(&frame.borrow(), *r)));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn eval(&self, e: &CExpr, frame: &FrameRef<'p>, index: Option<u64>) -> EvalResult<Value> {
         let f = frame.borrow();
-        eval(e, &Scope { frame: &f, enc: self, index })
+        eval(e, &Scope { frame: &f, frame_ref: Some(frame), enc: self, index })
     }
 
     fn eval_now(&self, e: &CExpr, frame: &FrameRef<'p>, index: Option<u64>) -> Result<Value, Error> {
         self.eval(e, frame, index).map_err(from_eval)
     }
 
-    fn encode_type(&mut self, id: TypeId, args: Vec<Value>, value: &Value, order: Order) -> Result<(), Error> {
+    fn encode_type(&mut self, id: TypeId, args: EArgs, value: &Value, order: Order) -> Result<(), Error> {
         if self.depth >= self.limits.max_nesting_depth {
             return Err(err(ErrorKind::Limit {
                 limit: "max_nesting_depth",
@@ -234,9 +436,13 @@ impl<'p> Encoder<'p> {
                 let frame = Rc::new(RefCell::new(EFrame {
                     values: Vec::new(),
                     known: Vec::new(),
+                    given: Vec::new(),
                     spans: Vec::new(),
-                    params: args,
-                    start: self.w.byte_pos(),
+                    params: args.values,
+                    space_params: args.spaces,
+                    space_cells: Vec::new(),
+                    start: self.cur.w.byte_pos(),
+                    level: self.cur.id,
                     plan: None,
                 }));
                 self.encode_node(node, value, &frame, None, order)
@@ -247,7 +453,7 @@ impl<'p> Encoder<'p> {
         result
     }
 
-    fn encode_struct(&mut self, plan: &'p StructPlan, params: Vec<Value>, value: &Value, inherited: Order) -> Result<(), Error> {
+    fn encode_struct(&mut self, plan: &'p StructPlan, args: EArgs, value: &Value, inherited: Order) -> Result<(), Error> {
         let Value::Struct(given) = value else {
             return Err(wrong(format!("expected a struct, found {}", value.kind())));
         };
@@ -259,27 +465,33 @@ impl<'p> Encoder<'p> {
         let n = plan.fields.len();
         let mut values = Vec::with_capacity(n);
         let mut known = Vec::with_capacity(n);
+        let mut present = Vec::with_capacity(n);
         for f in &plan.fields {
             let v = if f.anonymous { None } else { given.get(&f.name) };
             values.push(v.cloned().unwrap_or(Value::None));
             // A computed field is known once computed; a given value
             // for it is only checked against the computed one.
             known.push(f.value.is_none() && v.is_some());
+            present.push(v.is_some());
         }
         let frame = Rc::new(RefCell::new(EFrame {
             values,
             known,
+            given: present,
             spans: vec![None; n],
-            params,
-            start: self.w.byte_pos(),
+            params: args.values,
+            space_params: args.spaces,
+            space_cells: plan.space_slots.iter().map(|&s| (s, Rc::new(RefCell::new(SpaceState::NotYet)))).collect(),
+            start: self.cur.w.byte_pos(),
+            level: self.cur.id,
             plan: Some(plan),
         }));
-        let entry_bit_order = self.w.bit_order;
+        let entry_bit_order = self.cur.w.bit_order;
         let mut order = inherited;
         for member in &plan.members {
             match member {
                 MemberPlan::ByteOrder(e) => order = Order(Some(byte_order_value(&self.eval_now(e, &frame, None)?)?)),
-                MemberPlan::BitOrder(o) => self.w.set_bit_order(*o),
+                MemberPlan::BitOrder(o) => self.cur.w.set_bit_order(*o),
                 MemberPlan::Let(slot, e) => {
                     let v = self.eval_now(e, &frame, None).map_err(|e| e.within(&plan.fields[*slot].name))?;
                     let mut f = frame.borrow_mut();
@@ -295,7 +507,7 @@ impl<'p> Encoder<'p> {
                 }
             }
         }
-        self.w.set_bit_order(entry_bit_order);
+        self.cur.w.set_bit_order(entry_bit_order);
         // Checks that can be decided now are; the rest wait for patches.
         for (slot, field) in plan.fields.iter().enumerate() {
             for (check, text) in &field.checks {
@@ -308,7 +520,7 @@ impl<'p> Encoder<'p> {
                             return Err(err(ErrorKind::CheckFailed(text.clone())).within(&field.name));
                         }
                     }
-                    Err(EvalError::Unresolved) => self.deferred.push(Deferred {
+                    Err(EvalError::Unresolved) => self.cur.deferred.push(Deferred {
                         frame: frame.clone(),
                         expr: check,
                         actual: Value::Bool(true),
@@ -341,26 +553,26 @@ impl<'p> Encoder<'p> {
             frame.borrow_mut().known[slot] = true;
             return Ok(());
         }
-        if field.value.is_none() && given.is_none() {
+        if field.value.is_none() && !frame.borrow().given[slot] && !is_pool(&field.node) {
             return Err(wrong("a value is required"));
         }
         if let Some(pos) = &field.position {
             match self.eval(pos, frame, None) {
                 Ok(at) => {
                     let at = to_u64(&at, "the position").map_err(from_eval)?;
-                    let (saved, saved_order) = (self.w.pos, self.w.bit_order);
-                    self.w.pos = at * 8;
+                    let (saved, saved_order) = (self.cur.w.pos, self.cur.w.bit_order);
+                    self.cur.w.pos = at * 8;
                     let result = self.write_field(field, slot, frame, order);
-                    self.w.pos = saved;
-                    self.w.bit_order = saved_order;
+                    self.cur.w.pos = saved;
+                    self.cur.w.bit_order = saved_order;
                     return result;
                 }
                 Err(EvalError::Unresolved) => {
-                    self.placements.push(Placement {
+                    self.cur.placements.push(Placement {
                         frame: frame.clone(),
                         slot,
                         order: order.0,
-                        bit_order: self.w.bit_order,
+                        bit_order: self.cur.w.bit_order,
                     });
                     return Ok(());
                 }
@@ -377,9 +589,9 @@ impl<'p> Encoder<'p> {
             if n == 0 {
                 return Err(wrong("the alignment is zero"));
             }
-            self.w.align();
-            let pad = (n - self.w.byte_pos() % n) % n;
-            self.w.write_bytes(&vec![0; pad as usize])?;
+            self.cur.w.align();
+            let pad = (n - self.cur.w.byte_pos() % n) % n;
+            self.cur.w.write_bytes(&vec![0; pad as usize])?;
         }
         if let Some(expr) = &field.value {
             match self.eval(expr, frame, None) {
@@ -391,32 +603,33 @@ impl<'p> Encoder<'p> {
                         )));
                     };
                     if !self.prog.starts_bit_packed(&field.node) {
-                        self.w.align();
+                        self.cur.w.align();
                     }
-                    let start = self.w.pos;
+                    let start = self.cur.w.pos;
                     self.reserve(bits)?;
-                    self.patches.push(Patch {
+                    self.cur.patches.push(Patch {
                         frame: frame.clone(),
                         slot,
                         start_bit: start,
                         bits,
-                        bit_order: self.w.bit_order,
+                        bit_order: self.cur.w.bit_order,
                         order: order.0,
                         applied: false,
                     });
-                    frame.borrow_mut().spans[slot] = Some((start, self.w.pos));
+                    frame.borrow_mut().spans[slot] = Some((start, self.cur.w.pos));
                     return Ok(());
                 }
                 Err(e) => return Err(from_eval(e)),
             }
         }
         let value = frame.borrow().values[slot].clone();
-        let outer_first = self.w.first.take();
+        self.field_space = frame.borrow().space_cells.iter().find(|(s, _)| *s == slot).map(|(_, c)| c.clone());
+        let outer_first = self.cur.w.first.take();
         let result = self.encode_node(&field.node, &value, frame, None, order);
-        let start = self.w.first.unwrap_or(self.w.pos);
-        self.w.first = outer_first.or(self.w.first);
+        let start = self.cur.w.first.unwrap_or(self.cur.w.pos);
+        self.cur.w.first = outer_first.or(self.cur.w.first);
         result?;
-        frame.borrow_mut().spans[slot] = Some((start, self.w.pos));
+        frame.borrow_mut().spans[slot] = Some((start, self.cur.w.pos));
         Ok(())
     }
 
@@ -424,7 +637,7 @@ impl<'p> Encoder<'p> {
         let mut remaining = bits;
         while remaining > 0 {
             let chunk = remaining.min(128) as u32;
-            self.w.write_bits(0, chunk)?;
+            self.cur.w.write_bits(0, chunk)?;
             remaining -= chunk as u64;
         }
         Ok(())
@@ -445,7 +658,7 @@ impl<'p> Encoder<'p> {
     }
 
     fn defer(&mut self, frame: &FrameRef<'p>, expr: &'p CExpr, actual: Value, what: &'static str) {
-        self.deferred.push(Deferred {
+        self.cur.deferred.push(Deferred {
             frame: frame.clone(),
             expr,
             actual,
@@ -463,7 +676,7 @@ impl<'p> Encoder<'p> {
                     return Err(wrong(format!("the bit width {w} is not between 1 and 128")));
                 }
                 let raw = scalar::int_to_raw(value, w as u32, *signed).ok_or_else(|| wrong(format!("{value} does not fit {w} bits")))?;
-                self.w.write_bits(raw, w as u32)
+                self.cur.w.write_bits(raw, w as u32)
             }
             Node::Float { format, byte_order } => {
                 let v = match value {
@@ -473,19 +686,19 @@ impl<'p> Encoder<'p> {
                     _ => return Err(wrong(format!("expected a float, found {}", value.kind()))),
                 };
                 let bytes = scalar::float_to_bytes(v, *format, order.get(*byte_order)?).map_err(wrong)?;
-                self.w.write_bytes(&bytes)
+                self.cur.w.write_bytes(&bytes)
             }
             Node::Bool => match value {
-                Value::Bool(b) => self.w.write_bytes(&[*b as u8]),
+                Value::Bool(b) => self.cur.w.write_bytes(&[*b as u8]),
                 _ => Err(wrong(format!("expected a boolean, found {}", value.kind()))),
             },
             Node::Flag => match value {
-                Value::Bool(b) => self.w.write_bits(*b as u128, 1),
+                Value::Bool(b) => self.cur.w.write_bits(*b as u128, 1),
                 _ => Err(wrong(format!("expected a boolean, found {}", value.kind()))),
             },
             Node::VarInt(kind) => {
                 let bytes = scalar::varint_encode(value, *kind).map_err(wrong)?;
-                self.w.write_bytes(&bytes)
+                self.cur.w.write_bytes(&bytes)
             }
             Node::Bytes => match value {
                 Value::Bytes(b) => self.write_limited(b),
@@ -500,9 +713,14 @@ impl<'p> Encoder<'p> {
             },
             Node::Array { element, count } => self.encode_array(element, count, value, frame, order),
             Node::Type { id, args } => {
-                let args = args.iter().map(|a| self.eval_now(a, frame, index)).collect::<Result<Vec<_>, _>>()?;
+                let args = self.eval_args(args, frame, index)?;
                 self.encode_type(*id, args, value, order)
             }
+            Node::Space { codec, inner } => {
+                let cell = self.field_space.take();
+                self.encode_space(*codec, inner, value, frame, index, order, cell)
+            }
+            Node::Ref(node) => self.encode_ref(node, value, frame, index, order),
             Node::Enum { id } => {
                 let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
                 let raw = match value {
@@ -538,15 +756,229 @@ impl<'p> Encoder<'p> {
         }
     }
 
+    /// Encode `inner` into a new address space, finish it, and write its
+    /// bytes (through the codec) here.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_space(&mut self, codec: Option<crate::schema::Codec>, inner: &'p Node, value: &Value, frame: &FrameRef<'p>, index: Option<u64>, order: Order, cell: Option<SpaceCell>) -> Result<(), Error> {
+        let id = self.next_level;
+        self.next_level += 1;
+        let mut w = Writer::new(self.limits.max_input_size);
+        w.bit_order = self.cur.w.bit_order;
+        if let Some(c) = &cell {
+            *c.borrow_mut() = SpaceState::Open(id);
+        }
+        let outer = std::mem::replace(&mut self.cur, Level::new(id, w, cell.clone()));
+        self.outer.push(outer);
+        // A pool left out is empty apart from what is allocated into it.
+        let empty = Value::bytes(Vec::new());
+        let value = if value.is_none() && matches!(inner, Node::Bytes) { &empty } else { value };
+        let result = self.encode_node(inner, value, frame, index, order).and_then(|()| self.finish_level());
+        let level = std::mem::replace(&mut self.cur, self.outer.pop().expect("pushed above"));
+        if let Some(c) = &cell {
+            *c.borrow_mut() = SpaceState::Closed;
+        }
+        result?;
+        let bytes = level.w.into_bytes();
+        let stored = match codec {
+            None => bytes,
+            Some(codec) => crate::codec::encode(codec, &bytes),
+        };
+        self.write_limited(&stored)
+    }
+
+    /// Reserve a reference's storage and allocate its object.
+    fn encode_ref(&mut self, node: &'p RefNode, value: &Value, frame: &FrameRef<'p>, index: Option<u64>, order: Order) -> Result<(), Error> {
+        if value.is_none() {
+            return match node.null {
+                Some(null) => self.write_int(node.storage, &Value::Int(null), order),
+                None => Err(wrong("the reference has no null value, so it needs an object")),
+            };
+        }
+        let base = match &node.base {
+            Some(b) => self.eval_now(b, frame, index)?.as_int().ok_or_else(|| wrong("the base is not an integer"))?,
+            None => 0,
+        };
+        let dest = match node.space {
+            None => Dest::Level(self.cur.id),
+            Some(r) => {
+                let cell = space_cell(&frame.borrow(), r);
+                if *cell.borrow() == SpaceState::Closed {
+                    return Err(err(ErrorKind::Unsupported(
+                        "the reference points into a space that is already written; declare references before the space they point into".into(),
+                    )));
+                }
+                Dest::Cell(cell)
+            }
+        };
+        let unit = match &node.unit {
+            Some(u) => to_u64(&self.eval_now(u, frame, index)?, "the unit").map_err(from_eval)? as i128,
+            None => 1,
+        };
+        if unit == 0 {
+            return Err(wrong("the reference's unit is zero"));
+        }
+        let args = self.eval_args(&node.args, frame, index)?;
+        let object = self.object_for(node, value, args, dest, order, (base, unit))?;
+        if node.storage.bits % 8 == 0 {
+            self.cur.w.align();
+        }
+        let start_bit = self.cur.w.pos;
+        self.reserve(node.storage.bits as u64)?;
+        self.cur.pointers.push(PointerPatch {
+            start_bit,
+            storage: node.storage,
+            order: order.0,
+            bit_order: self.cur.w.bit_order,
+            base,
+            unit,
+            object,
+            applied: false,
+        });
+        Ok(())
+    }
+
+    /// The allocated object a reference value stands for: a document
+    /// object (shared by every reference to it), or an inline value,
+    /// stored once per equal value.
+    fn object_for(&mut self, node: &'p RefNode, value: &Value, args: EArgs, dest: Dest, order: Order, (base, unit): (i128, i128)) -> Result<usize, Error> {
+        let (value, preferred, document_id) = match value {
+            Value::Ref(ObjectId(id)) => {
+                let id = &self.document.as_ref().and_then(|d| d.canonical.get(*id).copied()).unwrap_or(*id);
+                if let Some(&existing) = self.document_map.get(id) {
+                    return Ok(existing);
+                }
+                let Some((v, address)) = self.document.as_ref().and_then(|d| d.objects.get(*id).cloned().flatten()) else {
+                    return Err(wrong(format!("@{id} is not an object of the document being encoded")));
+                };
+                (v, address, Some(*id))
+            }
+            other => (other.clone(), None, None),
+        };
+        if document_id.is_none()
+            && let Some(i) = self.objects.iter().position(|o| {
+                o.document_id.is_none()
+                    && o.target == node.target
+                    && same_dest(&o.dest, &dest)
+                    && o.args.values.len() == args.values.len()
+                    && o.args.values.iter().zip(&args.values).all(|(a, b)| values_equal(a, b))
+                    && values_equal(&o.value, &value)
+            })
+        {
+            return Ok(i);
+        }
+        if self.objects.len() as u64 >= self.limits.max_collection_size {
+            return Err(err(ErrorKind::Limit {
+                limit: "max_collection_size",
+                max: self.limits.max_collection_size,
+                actual: self.objects.len() as u64 + 1,
+            }));
+        }
+        self.objects.push(EObject {
+            target: node.target,
+            args,
+            value,
+            dest,
+            order: order.0,
+            bit_order: self.cur.w.bit_order,
+            align: node.align.unwrap_or(1),
+            base,
+            unit,
+            preferred,
+            address: None,
+            document_id,
+        });
+        let i = self.objects.len() - 1;
+        if let Some(d) = document_id {
+            self.document_map.insert(d, i);
+        }
+        Ok(i)
+    }
+
+    /// Place the objects allocated into the current space; returns
+    /// whether any was placed.
+    fn place_objects(&mut self) -> Result<bool, Error> {
+        // Objects with a previous address go back first, so new and
+        // grown objects cannot take their places.
+        let mut placed = false;
+        for with_address in [true, false] {
+            let mut i = 0;
+            while i < self.objects.len() {
+                let o = &self.objects[i];
+                let mine = o.address.is_none()
+                    && o.preferred.is_some() == with_address
+                    && match &o.dest {
+                        Dest::Level(l) => *l == self.cur.id,
+                        Dest::Cell(c) => self.cur.cell.as_ref().is_some_and(|mine| Rc::ptr_eq(mine, c)),
+                    };
+                if mine {
+                    self.place_object(i)?;
+                    placed = true;
+                }
+                i += 1;
+            }
+        }
+        Ok(placed)
+    }
+
+    fn place_object(&mut self, i: usize) -> Result<(), Error> {
+        let (target, order, bit_order, align, preferred, base, unit) = {
+            let o = &self.objects[i];
+            (o.target, o.order, o.bit_order, o.align, o.preferred, o.base, o.unit)
+        };
+        let value = self.objects[i].value.clone();
+        let type_name = self.prog.types[target].name.clone();
+        let saved_depth = std::mem::replace(&mut self.depth, 0);
+        // Where the document read it, if it still fits there: an object
+        // that grew, or would overlap data already written, moves.
+        if let Some((at, size)) = preferred {
+            let marks = (self.cur.patches.len(), self.cur.placements.len(), self.cur.deferred.len(), self.cur.pointers.len(), self.objects.len());
+            self.cur.w.begin_trial();
+            self.objects[i].address = Some(at);
+            self.cur.w.pos = at * 8;
+            self.cur.w.bit_order = bit_order;
+            let args = std::mem::take(&mut self.objects[i].args);
+            let result = self.encode_type(target, clone_args(&args), &value, Order(order));
+            self.objects[i].args = args;
+            let fits = self.cur.w.pos.div_ceil(8) <= at + size;
+            match result {
+                Ok(()) if fits => {
+                    self.cur.w.commit_trial();
+                    self.depth = saved_depth;
+                    return Ok(());
+                }
+                _ => {
+                    self.cur.w.rollback_trial();
+                    self.cur.patches.truncate(marks.0);
+                    self.cur.placements.truncate(marks.1);
+                    self.cur.deferred.truncate(marks.2);
+                    self.cur.pointers.truncate(marks.3);
+                    self.objects.truncate(marks.4);
+                    self.document_map.retain(|_, v| *v < marks.4);
+                    self.objects[i].address = None;
+                }
+            }
+        }
+        let at = allocation_address(self.cur.w.buf.len() as u64, align, base, unit)
+            .ok_or_else(|| err(ErrorKind::Unsupported(format!("no address satisfies both the alignment {align} and the unit {unit}"))))?;
+        self.objects[i].address = Some(at);
+        self.cur.w.pos = at * 8;
+        self.cur.w.bit_order = bit_order;
+        let args = std::mem::take(&mut self.objects[i].args);
+        let result = self.encode_type(target, clone_args(&args), &value, Order(order));
+        self.objects[i].args = args;
+        self.depth = saved_depth;
+        result.map_err(|e| e.within(&format!("<{type_name}>")))
+    }
+
     fn write_int(&mut self, t: IntType, value: &Value, order: Order) -> Result<(), Error> {
         let raw = scalar::int_to_raw(value, t.bits, t.signed).ok_or_else(|| {
             wrong(format!("{value} does not fit a{} {}-bit integer", if t.signed { " signed" } else { "n unsigned" }, t.bits))
         })?;
         if t.bits % 8 == 0 {
             let o = if t.bits == 8 { ByteOrder::Big } else { order.get(t.byte_order)? };
-            self.w.write_bytes(&scalar::int_to_bytes(raw, t.bits as usize / 8, o))
+            self.cur.w.write_bytes(&scalar::int_to_bytes(raw, t.bits as usize / 8, o))
         } else {
-            self.w.write_bits(raw, t.bits)
+            self.cur.w.write_bits(raw, t.bits)
         }
     }
 
@@ -558,18 +990,18 @@ impl<'p> Encoder<'p> {
                 actual: bytes.len() as u64,
             }));
         }
-        self.w.write_bytes(bytes)
+        self.cur.w.write_bytes(bytes)
     }
 
     fn encode_framed(&mut self, inner: &'p Node, f: &'p CFrame, value: &Value, frame: &FrameRef<'p>, index: Option<u64>, order: Order) -> Result<(), Error> {
         match f {
             CFrame::Size(size) => {
                 let size = self.eval(size, frame, index);
-                self.w.align();
-                let start = self.w.byte_pos();
+                self.cur.w.align();
+                let start = self.cur.w.byte_pos();
                 self.encode_node(inner, value, frame, index, order)?;
-                self.w.align();
-                let actual = self.w.byte_pos() - start;
+                self.cur.w.align();
+                let actual = self.cur.w.byte_pos() - start;
                 match size {
                     Ok(v) => {
                         let expected = to_u64(&v, "the size").map_err(from_eval)?;
@@ -603,33 +1035,33 @@ impl<'p> Encoder<'p> {
                 }
                 let mut out = raw;
                 out.resize(size as usize, *pad);
-                self.w.write_bytes(&out)
+                self.cur.w.write_bytes(&out)
             }
             CFrame::Prefix(prefix) => {
                 if let Some(bits) = self.prog.fixed_bits(prefix) {
                     // Reserve the prefix, write the data, then fill it in.
-                    self.w.align();
-                    let at = self.w.pos;
-                    let saved_order = self.w.bit_order;
+                    self.cur.w.align();
+                    let at = self.cur.w.pos;
+                    let saved_order = self.cur.w.bit_order;
                     self.reserve(bits)?;
-                    let start = self.w.byte_pos();
+                    let start = self.cur.w.byte_pos();
                     self.encode_node(inner, value, frame, index, order)?;
-                    self.w.align();
-                    let len = Value::Int((self.w.byte_pos() - start) as i128);
+                    self.cur.w.align();
+                    let len = Value::Int((self.cur.w.byte_pos() - start) as i128);
                     self.write_over(at, prefix, &len, saved_order, order, frame)
                 } else {
                     // A varint prefix's width depends on the length:
                     // measure the data first, then write both.
                     let mut scratch = Encoder::new(self.prog, self.limits);
-                    scratch.w.bit_order = self.w.bit_order;
+                    scratch.cur.w.bit_order = self.cur.w.bit_order;
                     scratch.encode_node(inner, value, frame, index, order)?;
                     scratch.apply_patches()?;
-                    let len = Value::Int(scratch.w.buf.len() as i128);
+                    let len = Value::Int(scratch.cur.w.buf.len() as i128);
                     self.encode_node(prefix, &len, frame, index, order)?;
-                    let start = self.w.byte_pos();
+                    let start = self.cur.w.byte_pos();
                     self.encode_node(inner, value, frame, index, order)?;
-                    self.w.align();
-                    if self.w.byte_pos() - start != scratch.w.buf.len() as u64 {
+                    self.cur.w.align();
+                    if self.cur.w.byte_pos() - start != scratch.cur.w.buf.len() as u64 {
                         return Err(err(ErrorKind::Unsupported(
                             "the data's size depends on its position, which a varint length prefix cannot accommodate".into(),
                         )));
@@ -638,15 +1070,15 @@ impl<'p> Encoder<'p> {
                 }
             }
             CFrame::Terminated { terminator, unit } => {
-                self.w.align();
-                let start = self.w.byte_pos() as usize;
+                self.cur.w.align();
+                let start = self.cur.w.byte_pos() as usize;
                 self.encode_node(inner, value, frame, index, order)?;
-                self.w.align();
-                let data = &self.w.buf[start..self.w.byte_pos() as usize];
+                self.cur.w.align();
+                let data = &self.cur.w.buf[start..self.cur.w.byte_pos() as usize];
                 if (0..data.len()).step_by(*unit).any(|i| data[i..].starts_with(terminator)) {
                     return Err(wrong(format!("the value contains its terminator {}", Value::bytes(terminator.clone()))));
                 }
-                self.w.write_bytes(terminator)
+                self.cur.w.write_bytes(terminator)
             }
         }
     }
@@ -747,7 +1179,7 @@ impl<'p> Encoder<'p> {
         }
         let f = frame.borrow();
         let scope = WithIt {
-            inner: Scope { frame: &f, enc: self, index: Some(i) },
+            inner: Scope { frame: &f, frame_ref: Some(frame), enc: self, index: Some(i) },
             it: item,
         };
         truth(&eval(cond, &scope).map_err(from_eval)?).map_err(from_eval)
@@ -756,13 +1188,26 @@ impl<'p> Encoder<'p> {
     /// Write a fixed-width value over bits reserved at `at`.
     fn write_over(&mut self, at: u64, node: &'p Node, value: &Value, bit_order: BitOrder, order: Order, frame: &FrameRef<'p>) -> Result<(), Error> {
         let mut scratch = Encoder::new(self.prog, self.limits);
-        scratch.w.bit_order = bit_order;
-        scratch.w.pos = at % 8;
+        scratch.cur.w.bit_order = bit_order;
+        scratch.cur.w.pos = at % 8;
         scratch.encode_node(node, value, frame, None, order)?;
-        let bits = scratch.w.pos - at % 8;
-        // Copy the scratch bits over the reservation, bit by bit at the
-        // edges and byte by byte in between.
-        let src = &scratch.w.buf;
+        self.copy_bits(at, &scratch.cur.w, bit_order);
+        Ok(())
+    }
+
+    fn write_int_over(&mut self, at: u64, t: IntType, value: &Value, bit_order: BitOrder, order: Order) -> Result<(), Error> {
+        let mut scratch = Encoder::new(self.prog, self.limits);
+        scratch.cur.w.bit_order = bit_order;
+        scratch.cur.w.pos = at % 8;
+        scratch.write_int(t, value, order)?;
+        self.copy_bits(at, &scratch.cur.w, bit_order);
+        Ok(())
+    }
+
+    /// Copy what `scratch` wrote (from bit `at % 8`) over bits reserved at `at`.
+    fn copy_bits(&mut self, at: u64, scratch: &Writer, bit_order: BitOrder) {
+        let bits = scratch.pos - at % 8;
+        let src = &scratch.buf;
         for bit in 0..bits {
             let s = at % 8 + bit;
             let d = at + bit;
@@ -773,22 +1218,22 @@ impl<'p> Encoder<'p> {
                 }
             };
             let set = src[(s / 8) as usize] & mask_of(s) != 0;
-            let byte = &mut self.w.buf[(d / 8) as usize];
+            let byte = &mut self.cur.w.buf[(d / 8) as usize];
             if set {
                 *byte |= mask_of(d);
             } else {
                 *byte &= !mask_of(d);
             }
         }
-        Ok(())
     }
 
     /// Append every allocated field after all data written so far.
-    fn place_allocated(&mut self) -> Result<(), Error> {
+    fn place_allocated(&mut self) -> Result<bool, Error> {
         let mut next = 0;
-        while next < self.placements.len() {
+        let any = !self.cur.placements.is_empty();
+        while next < self.cur.placements.len() {
             let Placement { frame, slot, order, bit_order } = {
-                let p = &self.placements[next];
+                let p = &self.cur.placements[next];
                 Placement {
                     frame: p.frame.clone(),
                     slot: p.slot,
@@ -799,15 +1244,15 @@ impl<'p> Encoder<'p> {
             next += 1;
             let plan = frame.borrow().plan();
             let field = &plan.fields[slot];
-            self.w.pos = self.w.buf.len() as u64 * 8;
-            self.w.bit_order = bit_order;
-            let at = self.w.pos / 8;
+            self.cur.w.pos = self.cur.w.buf.len() as u64 * 8;
+            self.cur.w.bit_order = bit_order;
+            let at = self.cur.w.pos / 8;
             self.write_field(field, slot, &frame, Order(order)).map_err(|e| e.within(&field.name))?;
             // The position must agree with where the field landed,
             // once every computed value is known.
             let actual = frame.borrow().spans[slot].map_or(at, |(s, _)| s / 8);
             let expr = field.position.as_ref().expect("placements are positioned fields");
-            self.deferred.push(Deferred {
+            self.cur.deferred.push(Deferred {
                 frame: frame.clone(),
                 expr,
                 actual: Value::Int(actual as i128),
@@ -815,28 +1260,51 @@ impl<'p> Encoder<'p> {
                 path: field.name.to_string(),
             });
         }
-        Ok(())
+        // Every placement is done; ones queued while placing these were
+        // placed by the same loop.
+        self.cur.placements.clear();
+        Ok(any)
     }
 
     fn apply_patches(&mut self) -> Result<(), Error> {
+        for i in 0..self.cur.pointers.len() {
+            let p = &self.cur.pointers[i];
+            if p.applied {
+                continue;
+            }
+            let Some(address) = self.objects[p.object].address else {
+                return Err(err(ErrorKind::Unsupported(
+                    "a reference inside a space points to an object outside it, which is placed after the space is written".into(),
+                )));
+            };
+            let (start_bit, storage, bit_order, order) = (p.start_bit, p.storage, p.bit_order, p.order);
+            let offset = address as i128 - p.base;
+            if offset % p.unit != 0 {
+                return Err(wrong(format!("the object at {address} is not a whole number of {}-byte units from the reference's base", p.unit)));
+            }
+            let stored = offset / p.unit;
+            self.write_int_over(start_bit, storage, &Value::Int(stored), bit_order, Order(order))
+                .map_err(|_| wrong(format!("the object's address {address} does not fit the reference's {}-bit storage", storage.bits)))?;
+            self.cur.pointers[i].applied = true;
+        }
         loop {
             let mut progress = false;
             let mut pending = 0;
-            for i in 0..self.patches.len() {
-                if self.patches[i].applied {
+            for i in 0..self.cur.patches.len() {
+                if self.cur.patches[i].applied {
                     continue;
                 }
-                let (frame, slot) = (self.patches[i].frame.clone(), self.patches[i].slot);
+                let (frame, slot) = (self.cur.patches[i].frame.clone(), self.cur.patches[i].slot);
                 let plan = frame.borrow().plan();
                 let field = &plan.fields[slot];
                 let expr = field.value.as_ref().expect("patches are computed fields");
                 match self.eval(expr, &frame, None) {
                     Ok(v) => {
                         self.set_computed(&frame, slot, v.clone()).map_err(|e| e.within(&field.name))?;
-                        let p = &self.patches[i];
+                        let p = &self.cur.patches[i];
                         let (at, bit_order, order) = (p.start_bit, p.bit_order, p.order);
                         self.write_over(at, &field.node, &v, bit_order, Order(order), &frame).map_err(|e| e.within(&field.name))?;
-                        self.patches[i].applied = true;
+                        self.cur.patches[i].applied = true;
                         progress = true;
                     }
                     Err(EvalError::Unresolved) => pending += 1,
@@ -848,6 +1316,7 @@ impl<'p> Encoder<'p> {
             }
             if !progress {
                 let names: Vec<String> = self
+                    .cur
                     .patches
                     .iter()
                     .filter(|p| !p.applied)
@@ -862,7 +1331,7 @@ impl<'p> Encoder<'p> {
     }
 
     fn verify_deferred(&mut self) -> Result<(), Error> {
-        for d in &self.deferred {
+        for d in &self.cur.deferred {
             let v = self.eval(d.expr, &d.frame, None).map_err(|e| from_eval(e).within_path(&d.path))?;
             if !values_equal(&v, &d.actual) {
                 let kind = if d.what == "check" {
@@ -886,5 +1355,59 @@ impl Error {
             self.path = if self.path.is_empty() { path.to_string() } else { format!("{path}.{}", self.path) };
         }
         self
+    }
+}
+
+fn space_cell(frame: &EFrame<'_>, r: SpaceRef) -> SpaceCell {
+    match r {
+        SpaceRef::Field(slot) => frame.space_cells.iter().find(|(s, _)| *s == slot).expect("space slots are planned").1.clone(),
+        SpaceRef::Param(i) => frame.space_params.get(i).cloned().flatten().expect("space arguments are supplied"),
+    }
+}
+
+fn same_dest(a: &Dest, b: &Dest) -> bool {
+    match (a, b) {
+        (Dest::Level(x), Dest::Level(y)) => x == y,
+        (Dest::Cell(x), Dest::Cell(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+fn clone_args(a: &EArgs) -> EArgs {
+    EArgs {
+        values: a.values.clone(),
+        spaces: a.spaces.clone(),
+    }
+}
+
+/// The first address at or after `end` that is a multiple of `align`
+/// and lies a whole number of `unit`s from `base`.
+fn allocation_address(end: u64, align: u64, base: i128, unit: i128) -> Option<u64> {
+    let mut at = end.div_ceil(align) * align;
+    // The two constraints repeat with period lcm(align, unit).
+    for _ in 0..(align as i128 * unit).min(1 << 20) {
+        if (at as i128 - base).rem_euclid(unit) == 0 {
+            return Some(at);
+        }
+        at += align;
+    }
+    None
+}
+
+/// A `space bytes` field: raw bytes that objects can be allocated into,
+/// which may be left out when encoding.
+fn is_pool(node: &Node) -> bool {
+    match node {
+        Node::Space { inner, .. } => matches!(**inner, Node::Bytes),
+        Node::Framed { inner, .. } => is_pool(inner),
+        _ => false,
+    }
+}
+
+fn contains_space(node: &Node) -> bool {
+    match node {
+        Node::Space { .. } => true,
+        Node::Framed { inner, .. } => contains_space(inner),
+        _ => false,
     }
 }

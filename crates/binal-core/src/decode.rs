@@ -1,34 +1,107 @@
 //! Decoding: bytes to [`Value`]s, by walking the compiled program.
 //!
-//! The input is one address space. Each struct reads its fields in
-//! order from a cursor; a positioned field (`at`) reads from a copy of
-//! the cursor moved to its position, leaving the sequential cursor
-//! where it was. A frame bounds its value to a region of the input,
-//! and the value must cover the whole region. Decoded `bytes` share
-//! the input buffer.
+//! The input is the root address space; a `space` value opens another
+//! over its bytes. Each struct reads its fields in order from a cursor;
+//! a positioned field (`at`) reads from a copy of the cursor moved to
+//! its position, leaving the sequential cursor where it was. A frame
+//! bounds its value to a region, and the value must cover the whole
+//! region. Decoded `bytes` share the input buffer.
+//!
+//! A reference does not read its object: it records where the object
+//! is, and the object is read afterwards, on demand ([`Document`]). An
+//! object is identified by its space, address, type, and arguments, so
+//! references to one object share it and cycles are representable.
+//! Reading objects one at a time, never recursively, is what lets a
+//! reference chain be arbitrarily long or cyclic.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::compile::{Body, CCount, CExpr, CFrame, FieldPlan, MemberPlan, Node, Program, StructPlan, TypeId};
+use crate::compile::{Body, CArg, CCount, CExpr, CFrame, FieldPlan, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
 use crate::error::{Error, ErrorKind, Limits, Phase};
 use crate::eval::{EvalError, EvalResult, Facts, eval, to_u64, truth, values_equal};
 use crate::io::Reader;
 use crate::scalar;
-use crate::schema::{ByteOrder, VarIntKind};
-use crate::value::{StructValue, Value};
+use crate::schema::{BitOrder, ByteOrder, Codec, VarIntKind};
+use crate::value::{ObjectId, StructValue, Value};
 
 pub(crate) const STACK_RED_ZONE: usize = 128 * 1024;
 pub(crate) const STACK_GROWTH: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Decoder<'p> {
     prog: &'p Program,
+    /// The bytes of every address space; 0 is the input.
+    spaces: Vec<Bytes>,
+    /// The space being read, and its bytes.
+    space: usize,
     input: Bytes,
     limits: Limits,
     depth: u32,
-    /// The furthest byte any read reached.
-    pub extent: u64,
-    /// Positioned reads in progress, to reject cyclic references.
+    /// The furthest byte any read reached, per space.
+    extents: Vec<u64>,
+    /// Positioned reads in progress, to reject cyclic positioning.
     in_flight: Vec<(usize, u64)>,
+    /// The space a `space` node just opened, for its field to record.
+    last_space: Option<usize>,
+    objects: Vec<Slot>,
+    /// Objects by (space, type, address), each with its arguments.
+    memo: HashMap<(usize, TypeId, u64), Vec<(Vec<Value>, usize)>>,
+}
+
+/// A handle to an address space that may not have been read yet: a
+/// `space` field fills it when its turn comes.
+pub(crate) type SpaceCell = Rc<Cell<Option<usize>>>;
+
+/// Values and space handles for a type's parameters.
+#[derive(Default)]
+pub(crate) struct Args {
+    values: Vec<Value>,
+    spaces: Vec<Option<SpaceCell>>,
+}
+
+impl Args {
+    pub fn values(values: Vec<Value>) -> Self {
+        Args { values, spaces: Vec::new() }
+    }
+}
+
+enum Where {
+    Space(usize),
+    Cell(SpaceCell),
+}
+
+/// What is known about an object a reference points to.
+struct Pending {
+    target: TypeId,
+    args: Args,
+    space: Where,
+    address: u64,
+    order: Option<ByteOrder>,
+    bit_order: BitOrder,
+}
+
+enum Slot {
+    Pending(Pending),
+    /// Another reference to an object already known by `id`.
+    Alias(usize),
+    Done(Object),
+}
+
+/// An object read through references.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Object {
+    pub value: Value,
+    /// The object's type.
+    pub type_name: Arc<str>,
+    /// The address space it is in (0 is the input).
+    pub space: usize,
+    pub address: u64,
+    /// Bytes from `address` to the end of what the object read.
+    pub size: u64,
 }
 
 fn err(kind: ErrorKind) -> Error {
@@ -52,16 +125,31 @@ pub(crate) struct Frame {
     /// Bit range of each field that has been read.
     spans: Vec<Option<(u64, u64)>>,
     params: Vec<Value>,
+    space_params: Vec<Option<SpaceCell>>,
+    /// Handles of the struct's `space` fields, by slot.
+    space_cells: Vec<(usize, SpaceCell)>,
     start: u64,
+    /// The address space the struct is read from.
+    space: usize,
 }
 
 impl Frame {
-    fn new(n: usize, params: Vec<Value>, start: u64) -> Self {
+    fn new(n: usize, args: Args, start: u64, space: usize, space_slots: &[usize]) -> Self {
         Frame {
             values: vec![Value::None; n],
             spans: vec![None; n],
-            params,
+            params: args.values,
+            space_params: args.spaces,
+            space_cells: space_slots.iter().map(|&s| (s, Rc::new(Cell::new(None)))).collect(),
             start,
+            space,
+        }
+    }
+
+    fn space_cell(&self, r: SpaceRef) -> SpaceCell {
+        match r {
+            SpaceRef::Field(slot) => self.space_cells.iter().find(|(s, _)| *s == slot).expect("space slots are planned").1.clone(),
+            SpaceRef::Param(i) => self.space_params.get(i).cloned().flatten().expect("space arguments are supplied"),
         }
     }
 }
@@ -134,15 +222,21 @@ impl<'p> Decoder<'p> {
     pub fn new(prog: &'p Program, input: Bytes, limits: Limits) -> Self {
         Decoder {
             prog,
+            spaces: vec![input.clone()],
+            space: 0,
             input,
             limits,
             depth: 0,
-            extent: 0,
+            extents: vec![0],
             in_flight: Vec::new(),
+            last_space: None,
+            objects: Vec::new(),
+            memo: HashMap::new(),
         }
     }
 
-    pub fn decode_root(&mut self, id: TypeId, args: Vec<Value>, reader: &mut Reader) -> Result<Value, Error> {
+    /// Read the root value; objects it refers to are read on demand.
+    pub fn decode_root(&mut self, id: TypeId, args: Vec<Value>) -> Result<Value, Error> {
         if self.input.len() as u64 > self.limits.max_input_size {
             return Err(err(ErrorKind::Limit {
                 limit: "max_input_size",
@@ -150,19 +244,43 @@ impl<'p> Decoder<'p> {
                 actual: self.input.len() as u64,
             }));
         }
-        let value = self.decode_type(id, args, reader, Order(None))?;
-        self.extent = self.extent.max(reader.byte_pos());
+        let mut reader = Reader::new(self.input.len() as u64);
+        let value = self.decode_type(id, Args::values(args), &mut reader, Order(None))?;
+        self.extents[0] = self.extents[0].max(reader.byte_pos());
         Ok(value)
+    }
+
+    /// How far into the input the root value and every object read so
+    /// far extend.
+    pub fn extent(&self) -> u64 {
+        self.extents[0]
     }
 
     fn scope<'a>(&'a self, frame: &'a Frame, index: Option<u64>) -> Scope<'a> {
         Scope {
             frame,
-            input: &self.input,
+            input: &self.spaces[frame.space],
             it: None,
             index,
             limits: &self.limits,
         }
+    }
+
+    fn eval_args(&self, args: &[CArg], frame: &Frame, index: Option<u64>) -> Result<Args, Error> {
+        let mut out = Args::default();
+        for a in args {
+            match a {
+                CArg::Value(e) => {
+                    out.values.push(self.eval(e, frame, index)?);
+                    out.spaces.push(None);
+                }
+                CArg::Space(r) => {
+                    out.values.push(Value::None);
+                    out.spaces.push(Some(frame.space_cell(*r)));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn eval(&self, e: &CExpr, frame: &Frame, index: Option<u64>) -> Result<Value, Error> {
@@ -174,7 +292,7 @@ impl<'p> Decoder<'p> {
         to_u64(&v, what).map_err(from_eval)
     }
 
-    fn decode_type(&mut self, id: TypeId, args: Vec<Value>, r: &mut Reader, order: Order) -> Result<Value, Error> {
+    fn decode_type(&mut self, id: TypeId, args: Args, r: &mut Reader, order: Order) -> Result<Value, Error> {
         if self.depth >= self.limits.max_nesting_depth {
             return Err(err(ErrorKind::Limit {
                 limit: "max_nesting_depth",
@@ -190,7 +308,7 @@ impl<'p> Decoder<'p> {
         let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || match &prog.types[id].body {
             Body::Struct(plan) => self.decode_struct(plan, args, r, order),
             Body::Alias(node) => {
-                let frame = Frame::new(0, args, r.byte_pos());
+                let frame = Frame::new(0, args, r.byte_pos(), self.space, &[]);
                 self.decode_node(node, r, &frame, None, order)
             }
             Body::Enum(_) => unreachable!("enums are decoded as Node::Enum"),
@@ -199,9 +317,9 @@ impl<'p> Decoder<'p> {
         result
     }
 
-    fn decode_struct(&mut self, plan: &StructPlan, params: Vec<Value>, r: &mut Reader, inherited: Order) -> Result<Value, Error> {
+    fn decode_struct(&mut self, plan: &StructPlan, args: Args, r: &mut Reader, inherited: Order) -> Result<Value, Error> {
         let entry_bit_order = r.bit_order;
-        let mut frame = Frame::new(plan.fields.len(), params, r.byte_pos());
+        let mut frame = Frame::new(plan.fields.len(), args, r.byte_pos(), self.space, &plan.space_slots);
         let mut order = inherited;
         for member in &plan.members {
             match member {
@@ -278,9 +396,14 @@ impl<'p> Decoder<'p> {
         })();
         if let Some(c) = &cursor {
             self.in_flight.pop();
-            self.extent = self.extent.max(c.byte_pos());
+            self.extents[self.space] = self.extents[self.space].max(c.byte_pos());
         }
         let (value, start, end) = result?;
+        if let Some(sid) = self.last_space.take()
+            && let Some((_, cell)) = frame.space_cells.iter().find(|(s, _)| *s == slot)
+        {
+            cell.set(Some(sid));
+        }
         frame.values[slot] = value;
         frame.spans[slot] = Some((start, end));
         Ok(())
@@ -371,9 +494,11 @@ impl<'p> Decoder<'p> {
             }
             Node::Array { element, count } => self.decode_array(element, count, r, frame, order)?,
             Node::Type { id, args } => {
-                let args = args.iter().map(|a| self.eval(a, frame, index)).collect::<Result<Vec<_>, _>>()?;
+                let args = self.eval_args(args, frame, index)?;
                 self.decode_type(*id, args, r, order)?
             }
+            Node::Space { codec, inner } => self.decode_space(*codec, inner, r, frame, index, order)?,
+            Node::Ref(node) => self.decode_ref(node, r, frame, index, order)?,
             Node::Enum { id } => {
                 let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
                 let raw = self.decode_node(&Node::Int(plan.repr), r, frame, index, order)?;
@@ -394,6 +519,204 @@ impl<'p> Decoder<'p> {
                 }
             }
             Node::Framed { inner, frame: f } => self.decode_framed(inner, f, r, frame, index, order)?,
+        })
+    }
+
+    /// Open an address space over the rest of the region and read
+    /// `inner` in it; the value must cover the whole space.
+    fn decode_space(&mut self, codec: Option<Codec>, inner: &Node, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
+        let at = r.byte_pos();
+        let raw = self.rest(r)?;
+        let data = match codec {
+            None => raw,
+            Some(codec) => Bytes::from(crate::codec::decode(codec, &raw, self.limits.max_input_size).map_err(|m| invalid(m).at(at))?),
+        };
+        let id = self.spaces.len();
+        self.spaces.push(data.clone());
+        self.extents.push(0);
+        let outer = (std::mem::replace(&mut self.input, data), self.space);
+        self.space = id;
+        let mut sub = Reader::new(self.input.len() as u64);
+        sub.bit_order = r.bit_order;
+        let result = self.decode_node(inner, &mut sub, frame, index, order);
+        self.space = outer.1;
+        self.input = outer.0;
+        let value = result?;
+        let covered = self.extents[id].max(sub.byte_pos());
+        let len = self.spaces[id].len() as u64;
+        if covered != len {
+            return Err(err(ErrorKind::RegionMismatch { expected: len, actual: covered }).at(at));
+        }
+        self.last_space = Some(id);
+        Ok(value)
+    }
+
+    /// Read a reference: its object is recorded, to be read later.
+    fn decode_ref(&mut self, node: &RefNode, r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
+        let at = r.byte_pos();
+        let stored = self.decode_node(&Node::Int(node.storage), r, frame, index, order)?;
+        let stored = stored.as_int().expect("reference storage fits i128");
+        if node.null == Some(stored) {
+            return Ok(Value::None);
+        }
+        let base = match &node.base {
+            Some(b) => self.eval(b, frame, index)?.as_int().ok_or_else(|| invalid("the base is not an integer"))?,
+            None => 0,
+        };
+        let unit = match &node.unit {
+            Some(u) => self.eval_u64(u, frame, index, "the unit")? as i128,
+            None => 1,
+        };
+        let address = stored.checked_mul(unit).and_then(|x| x.checked_add(base)).ok_or_else(|| invalid("the address overflows").at(at))?;
+        let address = u64::try_from(address).map_err(|_| invalid(format!("the address {address} is negative")).at(at))?;
+        let space = match node.space {
+            None => Where::Space(self.space),
+            Some(s) => Where::Cell(frame.space_cell(s)),
+        };
+        if self.objects.len() as u64 >= self.limits.max_collection_size {
+            return Err(err(ErrorKind::Limit {
+                limit: "max_collection_size",
+                max: self.limits.max_collection_size,
+                actual: self.objects.len() as u64 + 1,
+            }));
+        }
+        let args = self.eval_args(&node.args, frame, index)?;
+        self.objects.push(Slot::Pending(Pending {
+            target: node.target,
+            args,
+            space,
+            address,
+            order: order.0,
+            bit_order: r.bit_order,
+        }));
+        Ok(Value::Ref(ObjectId(self.objects.len() - 1)))
+    }
+
+    /// The canonical id of an object: references to one object share it.
+    pub fn canonical(&self, mut id: usize) -> usize {
+        while let Some(Slot::Alias(next)) = self.objects.get(id) {
+            id = *next;
+        }
+        id
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Read the object `id` if it has not been read yet.
+    pub fn resolve(&mut self, id: usize) -> Result<usize, Error> {
+        let id = self.canonical(id);
+        let Some(Slot::Pending(_)) = self.objects.get(id) else {
+            return Ok(id);
+        };
+        let Slot::Pending(p) = std::mem::replace(&mut self.objects[id], Slot::Alias(id)) else { unreachable!() };
+        let space = match &p.space {
+            Where::Space(s) => *s,
+            Where::Cell(cell) => cell.get().ok_or_else(|| invalid("a reference points into an address space that is absent"))?,
+        };
+        let key = (space, p.target, p.address);
+        if let Some(entries) = self.memo.get(&key)
+            && let Some((_, canonical)) = entries.iter().find(|(a, _)| a.len() == p.args.values.len() && a.iter().zip(&p.args.values).all(|(x, y)| values_equal(x, y)))
+        {
+            self.objects[id] = Slot::Alias(*canonical);
+            return Ok(*canonical);
+        }
+        self.memo.entry(key).or_default().push((p.args.values.clone(), id));
+        let len = self.spaces[space].len() as u64;
+        let type_name = self.prog.types[p.target].name.clone();
+        if p.address > len {
+            return Err(invalid(format!("a reference to `{type_name}` points to {}, past the end of its {len}-byte space", p.address)).at(p.address));
+        }
+        let outer = (std::mem::replace(&mut self.input, self.spaces[space].clone()), self.space, self.depth);
+        self.space = space;
+        self.depth = 0;
+        let mut reader = Reader::at(p.address, len, p.bit_order);
+        let result = self.decode_type(p.target, p.args, &mut reader, Order(p.order));
+        self.input = outer.0;
+        self.space = outer.1;
+        self.depth = outer.2;
+        let value = result.map_err(|e| e.within(&format!("<{type_name} at {}>", p.address)))?;
+        let end = reader.byte_pos();
+        self.extents[space] = self.extents[space].max(end);
+        self.objects[id] = Slot::Done(Object {
+            value,
+            type_name,
+            space,
+            address: p.address,
+            size: end - p.address,
+        });
+        Ok(id)
+    }
+
+    /// Read every object, including those found while reading others.
+    pub fn resolve_all(&mut self) -> Result<(), Error> {
+        let mut i = 0;
+        while i < self.objects.len() {
+            self.resolve(i)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Every object read so far, by canonical id.
+    pub fn objects(&self) -> impl Iterator<Item = (usize, &Object)> {
+        self.objects.iter().enumerate().filter_map(|(i, s)| match s {
+            Slot::Done(o) => Some((i, o)),
+            _ => None,
+        })
+    }
+
+    pub fn object(&self, id: usize) -> Option<&Object> {
+        match &self.objects[self.canonical(id)] {
+            Slot::Done(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// The value with every reference replaced by its object, read on
+    /// demand. Shared objects are copied; a cycle is an error.
+    pub fn expand(&mut self, value: Value) -> Result<Value, Error> {
+        let mut budget = self.limits.max_collection_size;
+        self.expand_inner(value, &mut Vec::new(), &mut budget)
+    }
+
+    fn expand_inner(&mut self, value: Value, stack: &mut Vec<usize>, budget: &mut u64) -> Result<Value, Error> {
+        Ok(match value {
+            Value::Ref(ObjectId(id)) => {
+                let id = self.resolve(id)?;
+                if stack.contains(&id) {
+                    let o = self.object(id).expect("resolved");
+                    return Err(invalid(format!(
+                        "the references form a cycle through `{}` at {}; decode a document to keep cyclic references",
+                        o.type_name, o.address
+                    )));
+                }
+                // Copying shared objects can grow exponentially in a
+                // hostile input: bound the copies.
+                if *budget == 0 {
+                    return Err(err(ErrorKind::Limit {
+                        limit: "max_collection_size",
+                        max: self.limits.max_collection_size,
+                        actual: self.limits.max_collection_size + 1,
+                    }));
+                }
+                *budget -= 1;
+                stack.push(id);
+                let inner = self.object(id).expect("resolved").value.clone();
+                let expanded = self.expand_inner(inner, stack, budget);
+                stack.pop();
+                expanded?
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(|v| self.expand_inner(v, stack, budget)).collect::<Result<_, _>>()?),
+            Value::Struct(s) => {
+                let mut out = StructValue::with_capacity(s.len());
+                for (name, v) in s.into_fields() {
+                    out.push(name, self.expand_inner(v, stack, budget)?);
+                }
+                Value::Struct(out)
+            }
+            other => other,
         })
     }
 

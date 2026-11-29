@@ -23,9 +23,15 @@ pub enum Value {
     Array(Vec<Value>),
     Struct(StructValue),
     Enum(EnumValue),
-    /// The value of a conditional field that is absent.
+    /// A reference to an object of a [`crate::Document`].
+    Ref(ObjectId),
+    /// The value of a conditional field that is absent, or a null reference.
     None,
 }
+
+/// Identifies an object of a [`crate::Document`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(pub usize);
 
 impl Value {
     /// An integer, normalized to `Int` when it fits.
@@ -104,6 +110,7 @@ impl Value {
             Value::Array(_) => "an array",
             Value::Struct(_) => "a struct",
             Value::Enum(_) => "an enum value",
+            Value::Ref(_) => "a reference",
             Value::None => "an absent value",
         }
     }
@@ -220,6 +227,10 @@ impl StructValue {
         self.fields.len()
     }
 
+    pub(crate) fn into_fields(self) -> Vec<(Arc<str>, Value)> {
+        self.fields
+    }
+
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
     }
@@ -283,6 +294,7 @@ impl fmt::Display for Value {
                 Some(name) => write!(f, "{name}"),
                 None => write!(f, "{}", e.value),
             },
+            Value::Ref(id) => write!(f, "@{}", id.0),
             Value::None => f.write_str("none"),
         }
     }

@@ -409,10 +409,11 @@ impl Parser {
                 Tok::Ident(k) if k == "bool" => ValueKind::Bool,
                 Tok::Ident(k) if k == "bytes" => ValueKind::Bytes,
                 Tok::Ident(k) if k == "str" => ValueKind::Str,
+                Tok::Ident(k) if k == "space" => ValueKind::Space,
                 _ => {
                     return Err(SchemaError::at(
                         p.tokens[p.pos - 1].span,
-                        "a parameter is `int`, `bool`, `bytes`, or `str`",
+                        "a parameter is `int`, `bool`, `bytes`, `str`, or `space`",
                     ));
                 }
             };
@@ -503,6 +504,14 @@ impl Parser {
         }
     }
 
+    fn int_literal(&mut self) -> Result<i128, SchemaError> {
+        let negative = self.eat_punct("-");
+        match self.bump() {
+            Tok::Int(v) => Ok(if negative { -v } else { v }),
+            _ => Err(SchemaError::at(self.tokens[self.pos - 1].span, "expected an integer literal")),
+        }
+    }
+
     fn byte_literal(&mut self) -> Result<Vec<u8>, SchemaError> {
         match self.bump() {
             Tok::Bytes(b) => Ok(b),
@@ -570,6 +579,69 @@ impl Parser {
                 } else {
                     Ok(Type::Str(Encoding::Utf8))
                 }
+            }
+            "space" => {
+                let codec = if self.eat_punct("(") {
+                    let span = self.span();
+                    let name = self.name("a codec")?;
+                    self.expect_punct(")")?;
+                    Some(match name.as_str() {
+                        "deflate" => Codec::Deflate,
+                        "zlib" => Codec::Zlib,
+                        _ => return Err(SchemaError::at(span, format!("unknown codec `{name}`; supported: deflate, zlib"))),
+                    })
+                } else {
+                    None
+                };
+                // Frames after the inner type bound the space itself.
+                Ok(Type::Space {
+                    codec,
+                    inner: Box::new(self.ty_primary()?),
+                })
+            }
+            "ref" => {
+                self.expect_punct("(")?;
+                let storage_span = self.span();
+                let storage = match self.ty_primary()? {
+                    Type::Int(t) if !t.signed => t,
+                    _ => return Err(SchemaError::at(storage_span, "a reference is stored as an unsigned integer such as `u32`")),
+                };
+                let mut r = RefType {
+                    storage,
+                    target: String::new(),
+                    args: Vec::new(),
+                    base: None,
+                    unit: None,
+                    null: None,
+                    space: None,
+                    align: None,
+                };
+                while self.eat_punct(",") {
+                    let span = self.span();
+                    if self.eat_word("base") {
+                        r.base = Some(self.expr()?);
+                    } else if self.eat_word("unit") {
+                        r.unit = Some(self.expr()?);
+                    } else if self.eat_word("null") {
+                        r.null = Some(self.int_literal()?);
+                    } else if self.eat_word("in") {
+                        r.space = Some(self.name("a space")?);
+                    } else if self.eat_word("align") {
+                        r.align = Some(self.int_literal()?.try_into().map_err(|_| SchemaError::at(span, "the alignment is positive"))?);
+                    } else {
+                        return Err(SchemaError::at(span, format!("expected `base`, `unit`, `null`, `in`, or `align`, found {}", self.found())));
+                    }
+                }
+                self.expect_punct(")")?;
+                let target_span = self.span();
+                match self.ty_primary()? {
+                    Type::Named { name, args } => {
+                        r.target = name;
+                        r.args = args;
+                    }
+                    _ => return Err(SchemaError::at(target_span, "a reference points to a named type; declare `type Name = ...` for other types")),
+                }
+                Ok(Type::Ref(Box::new(r)))
             }
             "match" => {
                 let selector = self.expr()?;

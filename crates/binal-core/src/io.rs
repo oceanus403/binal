@@ -160,6 +160,17 @@ pub(crate) struct Writer {
     /// The first bit written since this was last reset (see [`Reader::first`]).
     pub first: Option<u64>,
     max_size: u64,
+    /// While a trial write is in progress: the original contents of each
+    /// byte changed, so the trial can be undone.
+    journal: Option<Journal>,
+}
+
+struct Journal {
+    len: usize,
+    pos: u64,
+    bit_order: BitOrder,
+    first: Option<u64>,
+    changed: Vec<(usize, u8, u8)>,
 }
 
 impl Writer {
@@ -171,6 +182,7 @@ impl Writer {
             bit_order: BitOrder::Msb,
             first: None,
             max_size,
+            journal: None,
         }
     }
 
@@ -186,6 +198,47 @@ impl Writer {
         if order != self.bit_order {
             self.align();
             self.bit_order = order;
+        }
+    }
+
+    /// Start a trial: writes until [`Writer::rollback`] can be undone.
+    pub fn begin_trial(&mut self) {
+        debug_assert!(self.journal.is_none(), "trials do not nest");
+        self.journal = Some(Journal {
+            len: self.buf.len(),
+            pos: self.pos,
+            bit_order: self.bit_order,
+            first: self.first,
+            changed: Vec::new(),
+        });
+    }
+
+    /// Keep the trial's writes.
+    pub fn commit_trial(&mut self) {
+        self.journal = None;
+    }
+
+    /// Undo every write since [`Writer::begin_trial`].
+    pub fn rollback_trial(&mut self) {
+        let j = self.journal.take().expect("a trial is in progress");
+        for &(i, byte, claimed) in j.changed.iter().rev() {
+            if i < j.len {
+                self.buf[i] = byte;
+                self.claimed[i] = claimed;
+            }
+        }
+        self.buf.truncate(j.len);
+        self.claimed.truncate(j.len);
+        self.pos = j.pos;
+        self.bit_order = j.bit_order;
+        self.first = j.first;
+    }
+
+    fn record(&mut self, i: usize) {
+        if let Some(j) = &mut self.journal
+            && i < j.len
+        {
+            j.changed.push((i, self.buf[i], self.claimed[i]));
         }
     }
 
@@ -224,6 +277,11 @@ impl Writer {
             self.first.get_or_insert(self.pos);
         }
         let s = start as usize;
+        if self.journal.is_some() {
+            for i in s..s + data.len() {
+                self.record(i);
+            }
+        }
         let dst = &mut self.buf[s..s + data.len()];
         let claimed = &mut self.claimed[s..s + data.len()];
         for (i, ((d, c), &b)) in dst.iter_mut().zip(claimed.iter_mut()).zip(data).enumerate() {
@@ -255,6 +313,7 @@ impl Writer {
             };
             let mask = chunk_mask << shift;
             let bits = chunk << shift;
+            self.record(index);
             let (d, c) = (&mut self.buf[index], &mut self.claimed[index]);
             if *c & mask != 0 && (*d ^ bits) & *c & mask != 0 {
                 return Err(Self::conflict(index as u64));

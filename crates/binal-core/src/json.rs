@@ -11,6 +11,7 @@
 //! | struct           | object, fields in declaration order    |
 //! | enum value       | variant name, or the number if unnamed |
 //! | absent           | `null`                                 |
+//! | reference        | `{"$ref": 3}` (an object id of a document) |
 //!
 //! Keys starting with `$` cannot be field names, so the two tagged
 //! objects never collide with a struct. An enum value read back from
@@ -44,6 +45,11 @@ impl Value {
                 Some(name) => Json::String(name.to_string()),
                 None => number(&e.value.to_string()),
             },
+            Value::Ref(id) => {
+                let mut map = Map::new();
+                map.insert("$ref".into(), Json::from(id.0));
+                Json::Object(map)
+            }
             Value::None => Json::Null,
         }
     }
@@ -67,6 +73,10 @@ impl Value {
                 if let Some(hex) = single(map, "$hex") {
                     let hex = hex.as_str().ok_or("`$hex` takes a string")?;
                     return Ok(Value::bytes(parse_hex(hex)?));
+                }
+                if let Some(r) = single(map, "$ref") {
+                    let id = r.as_u64().ok_or("`$ref` takes an object id")?;
+                    return Ok(Value::Ref(crate::value::ObjectId(id as usize)));
                 }
                 if let Some(f) = single(map, "$float") {
                     return Ok(Value::Float(match f.as_str() {

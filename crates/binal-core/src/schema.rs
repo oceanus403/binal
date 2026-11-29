@@ -76,6 +76,9 @@ pub enum ValueKind {
     Bool,
     Bytes,
     Str,
+    /// An address space: a `space` field of the caller, or its own
+    /// `space` parameter, which `ref(..., in name)` can point into.
+    Space,
 }
 
 /// A sequence of members decoded in order.
@@ -220,6 +223,59 @@ pub enum Type {
     Match { selector: Expr, arms: Vec<Arm> },
     /// The inner type is decoded within a byte region.
     Framed { inner: Box<Type>, frame: Frame },
+    /// The bytes of the enclosing region, passed through `codec` when one
+    /// is given, form a new address space in which `inner` is read:
+    /// positions and references inside are relative to it.
+    Space {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<Codec>,
+        inner: Box<Type>,
+    },
+    /// A reference: an integer address of an object stored elsewhere.
+    Ref(Box<RefType>),
+}
+
+/// A reference to an object of a named type.
+///
+/// The `storage` integer holds the object's address relative to `base`,
+/// in the current address space or in the space `space` names. Objects
+/// are identified by space, address, type, and arguments: references to
+/// the same object share it, and references may form cycles. Objects
+/// are read after the structure that refers to them, which is what makes
+/// them lazy, and on encoding they are allocated, so their addresses
+/// are always computed, never given.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RefType {
+    pub storage: IntType,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<Expr>,
+    /// Added to the stored integer, scaled by `unit`, to give the address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<Expr>,
+    /// The size of what the stored integer counts: a page or block
+    /// number addresses `base + number * unit`. Bytes when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<Expr>,
+    /// The stored integer that means "no object".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null: Option<i128>,
+    /// The `space` field or parameter the object lives in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    /// Allocated objects start at a multiple of this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<u64>,
+}
+
+/// A reversible transformation of a space's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    /// Raw DEFLATE (RFC 1951).
+    Deflate,
+    /// zlib (RFC 1950).
+    Zlib,
 }
 
 impl Type {

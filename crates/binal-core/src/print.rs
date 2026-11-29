@@ -33,6 +33,7 @@ fn type_def(out: &mut String, def: &TypeDef) {
                     ValueKind::Bool => "bool",
                     ValueKind::Bytes => "bytes",
                     ValueKind::Str => "str",
+                    ValueKind::Space => "space",
                 };
                 format!("{}: {kind}", p.name)
             })
@@ -158,6 +159,34 @@ pub fn ty(t: &Type) -> String {
                 })
                 .collect();
             format!("match {} {{ {} }}", expr(selector), arms.join(", "))
+        }
+        Type::Space { codec, inner } => {
+            let codec = match codec {
+                None => "",
+                Some(Codec::Deflate) => "(deflate)",
+                Some(Codec::Zlib) => "(zlib)",
+            };
+            format!("space{codec} {}", ty(inner))
+        }
+        Type::Ref(r) => {
+            let mut opts = vec![ty(&Type::Int(r.storage))];
+            if let Some(b) = &r.base {
+                opts.push(format!("base {}", expr(b)));
+            }
+            if let Some(u) = &r.unit {
+                opts.push(format!("unit {}", expr(u)));
+            }
+            if let Some(n) = r.null {
+                opts.push(format!("null {n}"));
+            }
+            if let Some(s) = &r.space {
+                opts.push(format!("in {s}"));
+            }
+            if let Some(a) = r.align {
+                opts.push(format!("align {a}"));
+            }
+            let target = ty(&Type::Named { name: r.target.clone(), args: r.args.clone() });
+            format!("ref({}) {target}", opts.join(", "))
         }
         Type::Framed { inner, frame } => {
             // A frame binds to the type before it; a match or framed
@@ -312,6 +341,8 @@ mod tests {
                 next: [Kind; terminated Kind.ack],
                 let double = len * 2,
                 x: u8 = len > 3 ? 1 : 2,
+                pool: space(zlib) bytes size 4,
+                p: ref(u32, base start(), unit 4, null 0, in pool, align 2) Word(true),
             }
         "#;
         let schema = parse(src).unwrap();

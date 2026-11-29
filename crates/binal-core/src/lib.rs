@@ -25,6 +25,7 @@
 //! assert_eq!(decoded.get("length"), Some(&Value::Int(2)));
 //! ```
 
+mod codec;
 mod compile;
 mod decode;
 mod encode;
@@ -44,7 +45,8 @@ pub use compile::{Program, compile};
 pub use error::{Error, ErrorKind, Limits, Phase, SchemaError};
 pub use parse::parse;
 pub use schema::Schema;
-pub use value::{EnumValue, StructValue, Value};
+pub use decode::Object;
+pub use value::{EnumValue, ObjectId, StructValue, Value};
 
 use compile::TypeId;
 use schema::ValueKind;
@@ -106,6 +108,13 @@ impl<'p> Entry<'p> {
                 ValueKind::Bool => matches!(arg, Value::Bool(_)),
                 ValueKind::Bytes => matches!(arg, Value::Bytes(_)),
                 ValueKind::Str => matches!(arg, Value::Str(_)),
+                // A space is part of the data it is decoded with.
+                ValueKind::Space => {
+                    return Err(SchemaError::new(format!(
+                        "parameter `{}` is an address space, which only a schema can supply; decode a type that contains `{}`",
+                        param.name, ty.name
+                    )));
+                }
             };
             if !ok {
                 return Err(SchemaError::new(format!("argument `{}` must be {:?}, not {}", param.name, param.kind, arg.kind())));
@@ -131,8 +140,10 @@ impl<'p> Entry<'p> {
         Ok(())
     }
 
-    /// Decode the whole input as one value. Bytes no field covers past
-    /// the end of the value are an error.
+    /// Decode the whole input as one value, with every reference
+    /// replaced by its object. Bytes past the end of everything the
+    /// value covers are an error. Use [`Entry::open`] to keep shared and
+    /// cyclic references, or to read objects only when they are needed.
     pub fn decode(&self, data: impl Into<Bytes>) -> Result<Value, Error> {
         let data = data.into();
         let len = data.len() as u64;
@@ -147,23 +158,50 @@ impl<'p> Entry<'p> {
         Ok(value)
     }
 
-    /// Decode one value from the start of the input; returns it and
-    /// how many bytes it extends over (including positioned data).
+    /// Decode one value from the start of the input, with references
+    /// replaced by their objects; returns it and how many bytes the value
+    /// and its objects extend over.
     pub fn decode_prefix(&self, data: impl Into<Bytes>) -> Result<(Value, u64), Error> {
-        self.check_args(Phase::Decode)?;
-        let data = data.into();
-        let mut reader = io::Reader::new(data.len() as u64);
-        let mut decoder = decode::Decoder::new(self.program, data, self.limits);
-        let value = decoder.decode_root(self.id, self.args.clone(), &mut reader)?;
-        Ok((value, decoder.extent))
+        let mut doc = self.open(data)?;
+        let root = std::mem::replace(&mut doc.root, Value::None);
+        let value = doc.decoder.expand(root)?;
+        doc.decoder.resolve_all()?;
+        Ok((value, doc.decoder.extent()))
     }
 
-    /// Encode a value.
+    /// Read the root value; the objects its references point to are read
+    /// when asked for, through the [`Document`].
+    pub fn open(&self, data: impl Into<Bytes>) -> Result<Document<'p>, Error> {
+        self.check_args(Phase::Decode)?;
+        let mut decoder = decode::Decoder::new(self.program, data.into(), self.limits);
+        let root = decoder.decode_root(self.id, self.args.clone())?;
+        Ok(Document { decoder, root })
+    }
+
+    /// Encode a value. A reference's value is its object, which is
+    /// allocated; equal objects of one type in one space are stored once.
     pub fn encode(&self, value: &Value) -> Result<Vec<u8>, Error> {
         self.check_args(Phase::Encode)?;
         let mut encoder = encode::Encoder::new(self.program, self.limits);
         encoder.encode_root(self.id, self.args.clone(), value)?;
-        Ok(encoder.w.into_bytes())
+        Ok(encoder.into_bytes())
+    }
+
+    /// Encode a document: references to one object stay shared, cycles
+    /// are kept, and every object read from the input is written back at
+    /// its address unless it now overlaps other data, in which case it
+    /// is moved to the end.
+    pub fn encode_document(&self, document: &mut Document<'_>) -> Result<Vec<u8>, Error> {
+        self.check_args(Phase::Encode)?;
+        document.resolve_all()?;
+        let d = &document.decoder;
+        let objects = (0..d.object_count())
+            .map(|i| d.object(i).map(|o| (o.value.clone(), Some((o.address, o.size)))))
+            .collect();
+        let canonical = (0..d.object_count()).map(|i| d.canonical(i)).collect();
+        let mut encoder = encode::Encoder::new(self.program, self.limits).with_document(encode::DocumentObjects { objects, canonical });
+        encoder.encode_root(self.id, self.args.clone(), &document.root)?;
+        Ok(encoder.into_bytes())
     }
 
     /// Encode a value over existing bytes, such as the file it was
@@ -176,7 +214,7 @@ impl<'p> Entry<'p> {
         let writer = io::Writer::over(base.to_vec(), self.limits.max_input_size);
         let mut encoder = encode::Encoder::with_writer(self.program, self.limits, writer);
         encoder.encode_root(self.id, self.args.clone(), value)?;
-        Ok(encoder.w.into_bytes())
+        Ok(encoder.into_bytes())
     }
 
     /// The encoded size in bytes, if every value of this type has the same size.
@@ -186,5 +224,61 @@ impl<'p> Entry<'p> {
             args: Vec::new(),
         };
         self.program.fixed_bits(&node).map(|b| b.div_ceil(8))
+    }
+}
+
+/// A decoded input whose references keep their identity.
+///
+/// The root value holds [`Value::Ref`]s; each names an [`Object`], read
+/// the first time it is asked for. References to one object -- the same
+/// type and arguments at the same address of the same space -- share it,
+/// and references may form cycles.
+pub struct Document<'p> {
+    decoder: decode::Decoder<'p>,
+    root: Value,
+}
+
+impl Document<'_> {
+    pub fn root(&self) -> &Value {
+        &self.root
+    }
+
+    /// Replace the root value, to encode an edited document.
+    pub fn set_root(&mut self, root: Value) {
+        self.root = root;
+    }
+
+    /// The object a reference names, read now if it has not been.
+    pub fn object(&mut self, id: ObjectId) -> Result<&Object, Error> {
+        let canonical = self.object_id(id)?;
+        Ok(self.decoder.object(canonical).expect("resolved"))
+    }
+
+    /// Whether two references name the same object (reading both).
+    pub fn same(&mut self, a: ObjectId, b: ObjectId) -> Result<bool, Error> {
+        Ok(self.object_id(a)? == self.object_id(b)?)
+    }
+
+    fn object_id(&mut self, id: ObjectId) -> Result<usize, Error> {
+        if id.0 >= self.decoder.object_count() {
+            return Err(Error::new(Phase::Decode, ErrorKind::Invalid(format!("@{} is not an object of this document", id.0))));
+        }
+        self.decoder.resolve(id.0)
+    }
+
+    /// Read every object, including objects only other objects refer to.
+    pub fn resolve_all(&mut self) -> Result<(), Error> {
+        self.decoder.resolve_all()
+    }
+
+    /// The objects read so far, each once.
+    pub fn objects(&self) -> impl Iterator<Item = (ObjectId, &Object)> {
+        self.decoder.objects().map(|(i, o)| (ObjectId(i), o))
+    }
+
+    /// How many bytes of the input the root value and the objects read
+    /// so far extend over.
+    pub fn extent(&self) -> u64 {
+        self.decoder.extent()
     }
 }

@@ -69,6 +69,9 @@ pub(crate) enum Body {
 pub(crate) struct StructPlan {
     pub members: Vec<MemberPlan>,
     pub fields: Vec<FieldPlan>,
+    /// Slots of fields that are address spaces, which references and
+    /// space arguments can name.
+    pub space_slots: Vec<usize>,
     /// Fields with a computed value or checks, verified after decoding.
     pub has_deferred: bool,
 }
@@ -131,10 +134,39 @@ pub(crate) enum Node {
     Str(Encoding),
     Array { element: Box<Node>, count: CCount },
     /// A struct or alias, with arguments for its parameters.
-    Type { id: TypeId, args: Vec<CExpr> },
+    Type { id: TypeId, args: Vec<CArg> },
     Enum { id: TypeId },
     Match { selector: CExpr, arms: Vec<(Option<Value>, Node)> },
     Framed { inner: Box<Node>, frame: CFrame },
+    Space { codec: Option<Codec>, inner: Box<Node> },
+    Ref(Box<RefNode>),
+}
+
+#[derive(Debug)]
+pub(crate) struct RefNode {
+    pub storage: IntType,
+    pub target: TypeId,
+    pub args: Vec<CArg>,
+    pub base: Option<CExpr>,
+    pub unit: Option<CExpr>,
+    pub null: Option<i128>,
+    pub space: Option<SpaceRef>,
+    pub align: Option<u64>,
+}
+
+/// An argument: a value, or a handle to an address space.
+#[derive(Debug)]
+pub(crate) enum CArg {
+    Value(CExpr),
+    Space(SpaceRef),
+}
+
+/// Where an address space comes from: a `space` field of the struct
+/// (declared anywhere in it), or a `space` parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpaceRef {
+    Field(usize),
+    Param(usize),
 }
 
 #[derive(Debug)]
@@ -185,6 +217,11 @@ enum Kind {
     Struct(TypeId),
     Array(Box<Kind>),
     Enum(TypeId),
+    /// A reference: opaque to expressions, since its object is read
+    /// after the structure that holds it.
+    Ref,
+    /// An address space handle (a `space` parameter).
+    Space,
     /// Not known statically (a `match` whose arms differ).
     Any,
 }
@@ -232,7 +269,7 @@ pub fn compile(schema: &Schema) -> Result<Program> {
 }
 
 fn scalar_name(name: &str) -> bool {
-    crate::parse::scalar_type(name).is_some() || matches!(name, "str" | "bits" | "sbits" | "match")
+    crate::parse::scalar_type(name).is_some() || matches!(name, "str" | "bits" | "sbits" | "match" | "space" | "ref")
 }
 
 impl SchemaError {
@@ -276,6 +313,7 @@ struct Slot {
     name: String,
     kind: Kind,
     is_let: bool,
+    is_space: bool,
 }
 
 impl Compiler<'_> {
@@ -356,6 +394,7 @@ impl Compiler<'_> {
                     name: f.name.clone(),
                     kind: self.type_kind(&f.ty, &mut Vec::new()).map_err(|e| e.or_span(f.span))?,
                     is_let: false,
+                    is_space: is_space_type(&f.ty),
                 },
                 Member::Let { name, value } => {
                     let scope = Scope {
@@ -370,6 +409,7 @@ impl Compiler<'_> {
                         name: name.clone(),
                         kind,
                         is_let: true,
+                        is_space: false,
                     }
                 }
                 _ => unreachable!(),
@@ -417,9 +457,11 @@ impl Compiler<'_> {
                 }
             }
         }
+        let space_slots = kinds.iter().enumerate().filter(|(_, k)| k.is_space).map(|(i, _)| i).collect();
         Ok(StructPlan {
             members,
             fields,
+            space_slots,
             has_deferred,
         })
     }
@@ -530,11 +572,7 @@ impl Compiler<'_> {
                         args.len()
                     )));
                 }
-                let args = args
-                    .iter()
-                    .zip(&def.params.clone())
-                    .map(|(a, p)| self.expr_of(a, scope, &param_kind(p.kind), &format!("argument `{}`", p.name)))
-                    .collect::<Result<_>>()?;
+                let args = self.args(args, &def.params.clone(), scope)?;
                 Node::Type { id, args }
             }
             Type::Match { selector, arms } => {
@@ -567,6 +605,39 @@ impl Compiler<'_> {
                     compiled.push((pattern, self.node(&arm.ty, scope)?));
                 }
                 Node::Match { selector, arms: compiled }
+            }
+            Type::Space { codec, inner } => Node::Space {
+                codec: *codec,
+                inner: Box::new(self.node(inner, scope)?),
+            },
+            Type::Ref(r) => {
+                let target = self.lookup(&r.target)?;
+                let def = &self.schema.types[target];
+                if let TypeBody::Enum(_) = def.body {
+                    return Err(SchemaError::new(format!("a reference points to a struct or type alias, and `{}` is an enum", r.target)));
+                }
+                if r.args.len() != def.params.len() {
+                    return Err(SchemaError::new(format!("type `{}` takes {} argument(s), {} given", r.target, def.params.len(), r.args.len())));
+                }
+                if r.align == Some(0) {
+                    return Err(SchemaError::new("a reference's alignment is at least 1"));
+                }
+                if let Some(n) = r.null
+                    && !int_fits(&r.storage, n)
+                {
+                    return Err(SchemaError::new(format!("the null value {n} does not fit the reference's storage")));
+                }
+                check_int(&r.storage)?;
+                Node::Ref(Box::new(RefNode {
+                    storage: r.storage,
+                    target,
+                    args: self.args(&r.args, &def.params.clone(), scope)?,
+                    base: r.base.as_ref().map(|b| self.expr_of(b, scope, &Kind::Int, "the base")).transpose()?,
+                    unit: r.unit.as_ref().map(|u| self.expr_of(u, scope, &Kind::Int, "the unit")).transpose()?,
+                    null: r.null,
+                    space: r.space.as_ref().map(|n| self.space_ref(n, scope)).transpose()?,
+                    align: r.align,
+                }))
             }
             Type::Framed { inner, frame } => {
                 let inner_node = self.node(inner, scope)?;
@@ -615,6 +686,38 @@ impl Compiler<'_> {
         })
     }
 
+    fn args(&self, args: &[Expr], params: &[Param], scope: &Scope) -> Result<Vec<CArg>> {
+        args.iter()
+            .zip(params)
+            .map(|(a, p)| {
+                if p.kind == ValueKind::Space {
+                    let Expr::Name(n) = a else {
+                        return Err(SchemaError::new(format!("argument `{}` is an address space: name a `space` field or parameter", p.name)));
+                    };
+                    Ok(CArg::Space(self.space_ref(n, scope)?))
+                } else {
+                    Ok(CArg::Value(self.expr_of(a, scope, &param_kind(p.kind), &format!("argument `{}`", p.name))?))
+                }
+            })
+            .collect()
+    }
+
+    /// A space field (declared anywhere in the struct) or space parameter.
+    fn space_ref(&self, name: &str, scope: &Scope) -> Result<SpaceRef> {
+        if let Some(i) = scope.params.iter().position(|p| p.name == name) {
+            return if scope.params[i].kind == ValueKind::Space {
+                Ok(SpaceRef::Param(i))
+            } else {
+                Err(SchemaError::new(format!("parameter `{name}` is not a `space` parameter")))
+            };
+        }
+        match scope.fields.iter().position(|k| k.name == name) {
+            Some(i) if scope.fields[i].is_space => Ok(SpaceRef::Field(i)),
+            Some(_) => Err(SchemaError::new(format!("field `{name}` is not an address space; declare it as `space ...`"))),
+            None => Err(SchemaError::new(format!("unknown address space `{name}`"))),
+        }
+    }
+
     /// A node that must be an integer (for length and count prefixes).
     fn int_node(&mut self, ty: &Type, scope: &Scope, what: &str) -> Result<Node> {
         match ty {
@@ -633,7 +736,8 @@ impl Compiler<'_> {
             Type::Bytes => Kind::Bytes,
             Type::Str(_) => Kind::Str,
             Type::Array { element, .. } => Kind::Array(Box::new(self.type_kind(element, visiting)?)),
-            Type::Framed { inner, .. } => self.type_kind(inner, visiting)?,
+            Type::Framed { inner, .. } | Type::Space { inner, .. } => self.type_kind(inner, visiting)?,
+            Type::Ref(_) => Kind::Ref,
             Type::Named { name, .. } => {
                 let id = self.lookup(name)?;
                 match &self.schema.types[id].body {
@@ -991,6 +1095,16 @@ fn param_kind(k: ValueKind) -> Kind {
         ValueKind::Bool => Kind::Bool,
         ValueKind::Bytes => Kind::Bytes,
         ValueKind::Str => Kind::Str,
+        ValueKind::Space => Kind::Space,
+    }
+}
+
+/// Whether a field's type is an address space, possibly framed.
+fn is_space_type(ty: &Type) -> bool {
+    match ty {
+        Type::Space { .. } => true,
+        Type::Framed { inner, .. } => is_space_type(inner),
+        _ => false,
     }
 }
 
@@ -1021,6 +1135,8 @@ fn kind_name(k: &Kind) -> String {
         Kind::Struct(_) => "a struct".into(),
         Kind::Array(_) => "an array".into(),
         Kind::Enum(_) => "an enum value".into(),
+        Kind::Ref => "a reference (its object is read later, so expressions cannot look into it)".into(),
+        Kind::Space => "an address space".into(),
         Kind::Any => "a value".into(),
     }
 }
@@ -1041,6 +1157,7 @@ impl Program {
         };
         match node {
             Node::Int(t) => Some(t.bits as u64),
+            Node::Ref(r) => Some(r.storage.bits as u64),
             Node::Bits { width, .. } => constant(width),
             Node::Float { format, .. } => Some(format.bits() as u64),
             Node::Bool => Some(8),
@@ -1135,6 +1252,7 @@ impl Program {
     pub(crate) fn starts_bit_packed(&self, node: &Node) -> bool {
         match node {
             Node::Int(t) => t.bits % 8 != 0,
+            Node::Ref(r) => r.storage.bits % 8 != 0,
             Node::Bits { .. } | Node::Flag => true,
             Node::Enum { id } => matches!(&self.types[*id].body, Body::Enum(e) if e.repr.bits % 8 != 0),
             Node::Array { element, count } => !matches!(count, CCount::Prefix(_)) && self.starts_bit_packed(element),
