@@ -259,6 +259,22 @@ Measured on one machine; `cargo bench -p binal-core` and
 | `message` (nested, enum, UUID, list) | 5.5k / 4.0k | 8.8k / 8.3k |
 | `samples` (256 × u16) | 96k / 34k | 87k / 33k |
 
+Against `struct` (hand-written for each format, no validation) and
+Construct, ops/s, from `benchmarks/bench_compare.py` (the three must
+produce identical bytes before anything is timed):
+
+| Scenario | struct enc / dec | Construct enc / dec | Binal enc / dec |
+|---|---|---|---|
+| `packet` | 7.3M / 6.3M | 233k / 222k | 228k / 251k |
+| `flat` (7 scalars) | 8.9M / 12.8M | 151k / 158k | 169k / 192k |
+| `points` (16 structs) | 646k / 904k | 21k / 22k | 13k / 15k |
+| `samples` (256 × u16) | 410k / 571k | 12k / 13k | 39k / 95k |
+
+Binal is on par with Construct for small records, 3-8x faster for
+scalar arrays, and slower for arrays of structs, where every element
+becomes a model instance. `struct` is 30-60x faster than either: it
+interprets nothing and checks nothing.
+
 What made the difference, found by profiling (callgrind):
 
 - Arrays share their elements (`Arc<[Value]>`), so the encoder's
