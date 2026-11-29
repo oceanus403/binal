@@ -55,6 +55,7 @@ impl Program {
 pub(crate) struct CompiledType {
     pub name: Arc<str>,
     pub params: Vec<Param>,
+    pub param_names: Arc<[Arc<str>]>,
     pub body: Body,
 }
 
@@ -69,6 +70,8 @@ pub(crate) enum Body {
 pub(crate) struct StructPlan {
     pub members: Vec<MemberPlan>,
     pub fields: Vec<FieldPlan>,
+    /// Field names by slot, shared with every frame (for host functions).
+    pub names: Arc<[Arc<str>]>,
     /// Slots of fields that are address spaces, which references and
     /// space arguments can name.
     pub space_slots: Vec<usize>,
@@ -144,6 +147,8 @@ pub(crate) enum Node {
     Ref(Box<RefNode>),
     /// A gathered space: a field's whole type, occupying no bytes.
     Gather(Box<GatherNode>),
+    Either(Vec<Node>),
+    Host { codec: u32, storage: Box<Node> },
 }
 
 #[derive(Debug)]
@@ -224,6 +229,7 @@ pub(crate) enum CExpr {
     Offsetof(usize),
     Bytesof(Vec<usize>),
     Call(Builtin, Vec<CExpr>),
+    Host(u32),
 }
 
 /// The static kind of an expression's value.
@@ -279,6 +285,7 @@ pub fn compile(schema: &Schema) -> Result<Program> {
         types.push(CompiledType {
             name: def.name.as_str().into(),
             params: def.params.clone(),
+            param_names: def.params.iter().map(|p| Arc::from(p.name.as_str())).collect(),
             body,
         });
     }
@@ -503,9 +510,11 @@ impl Compiler<'_> {
                 }
             }
         }
+        let names = fields.iter().map(|f| f.name.clone()).collect();
         Ok(StructPlan {
             members,
             fields,
+            names,
             space_slots,
             piece_of,
             has_deferred,
@@ -727,6 +736,11 @@ impl Compiler<'_> {
                 }
                 Node::Match { selector, arms: compiled }
             }
+            Type::Either(arms) => Node::Either(arms.iter().map(|t| self.node(t, scope)).collect::<Result<_>>()?),
+            Type::Host { codec, storage } => Node::Host {
+                codec: *codec,
+                storage: Box::new(self.node(storage, scope)?),
+            },
             Type::Space { gather, .. } if !gather.is_empty() => {
                 return Err(SchemaError::new("a gathered space must be a field's whole type"));
             }
@@ -863,6 +877,18 @@ impl Compiler<'_> {
             Type::Array { element, .. } => Kind::Array(Box::new(self.type_kind(element, visiting)?)),
             Type::Framed { inner, .. } | Type::Space { inner, .. } => self.type_kind(inner, visiting)?,
             Type::Ref(_) => Kind::Ref,
+            Type::Either(arms) => {
+                let mut kinds = arms.iter().map(|t| self.type_kind(t, visiting));
+                let first = kinds.next().transpose()?.unwrap_or(Kind::Any);
+                let mut result = first;
+                for k in kinds {
+                    if k? != result {
+                        result = Kind::Any;
+                    }
+                }
+                result
+            }
+            Type::Host { .. } => Kind::Any,
             Type::Named { name, .. } => {
                 let id = self.lookup(name)?;
                 match &self.schema.types[id].body {
@@ -1080,6 +1106,7 @@ impl Compiler<'_> {
                 }
             }
             Expr::Call(builtin, args) => self.call_kind(*builtin, args, scope)?,
+            Expr::Host(_) => Kind::Any,
         })
     }
 
@@ -1187,6 +1214,7 @@ impl Compiler<'_> {
                 CExpr::Bytesof(args.iter().map(|a| self.field_slot(a, scope, "bytesof")).collect::<Result<_>>()?)
             }
             Expr::Call(b, args) => CExpr::Call(*b, args.iter().map(|a| self.expr(a, scope)).collect::<Result<_>>()?),
+            Expr::Host(id) => CExpr::Host(*id),
             Expr::Int(_) | Expr::Bool(_) | Expr::Bytes(_) | Expr::Str(_) | Expr::Variant { .. } => unreachable!("constants are folded above"),
         })
     }

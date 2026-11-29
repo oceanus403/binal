@@ -238,6 +238,13 @@ pub enum Type {
     },
     /// A reference: an integer address of an object stored elsewhere.
     Ref(Box<RefType>),
+    /// The first of these types that decodes. Encoding chooses the type
+    /// the value says it is (a struct value carries its type's name).
+    Either(Vec<Type>),
+    /// A value the host (a language binding) converts to and from its
+    /// `storage` type: a host object such as a `uuid.UUID`. A schema
+    /// with host conversions is not portable.
+    Host { codec: u32, storage: Box<Type> },
 }
 
 /// A reference to an object of a named type.
@@ -302,6 +309,9 @@ pub enum Codec {
     Deflate,
     /// zlib (RFC 1950).
     Zlib,
+    /// The bytes in reverse order (a register's bit fields stored in a
+    /// little-endian integer).
+    Reverse,
 }
 
 impl Type {
@@ -493,6 +503,9 @@ pub enum Expr {
     /// `condition ? then : otherwise`
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(Builtin, Vec<Expr>),
+    /// A function the host (a language binding) evaluates with the
+    /// fields read so far and the parameters. Not portable.
+    Host(u32),
 }
 
 impl Expr {

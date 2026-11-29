@@ -46,7 +46,8 @@ pub use error::{Error, ErrorKind, Limits, Phase, SchemaError};
 pub use parse::parse;
 pub use schema::Schema;
 pub use decode::Object;
-pub use value::{EnumValue, ObjectId, StructValue, Value};
+pub use eval::{Host, HostScope};
+pub use value::{EnumValue, HostValue, ObjectId, StructValue, Value};
 
 use compile::TypeId;
 use schema::ValueKind;
@@ -77,17 +78,30 @@ impl Program {
             id,
             args: Vec::new(),
             limits: Limits::default(),
+            host: None,
         })
     }
 }
 
 /// One type of a program, with the arguments and limits to run it with.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Entry<'p> {
     program: &'p Program,
     id: TypeId,
     args: Vec<Value>,
     limits: Limits,
+    host: Option<std::sync::Arc<dyn Host>>,
+}
+
+impl std::fmt::Debug for Entry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("type", &self.program.types[self.id].name)
+            .field("args", &self.args)
+            .field("limits", &self.limits)
+            .field("host", &self.host.is_some())
+            .finish()
+    }
 }
 
 impl<'p> Entry<'p> {
@@ -122,6 +136,13 @@ impl<'p> Entry<'p> {
         }
         self.args = args;
         Ok(self)
+    }
+
+    /// The host that evaluates the schema's host functions and
+    /// conversions, for a schema built by a language binding.
+    pub fn with_host(mut self, host: std::sync::Arc<dyn Host>) -> Self {
+        self.host = Some(host);
+        self
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -173,7 +194,7 @@ impl<'p> Entry<'p> {
     /// when asked for, through the [`Document`].
     pub fn open(&self, data: impl Into<Bytes>) -> Result<Document<'p>, Error> {
         self.check_args(Phase::Decode)?;
-        let mut decoder = decode::Decoder::new(self.program, data.into(), self.limits);
+        let mut decoder = decode::Decoder::new(self.program, data.into(), self.limits).with_host(self.host.clone());
         let root = decoder.decode_root(self.id, self.args.clone())?;
         Ok(Document { decoder, root })
     }
@@ -182,7 +203,7 @@ impl<'p> Entry<'p> {
     /// allocated; equal objects of one type in one space are stored once.
     pub fn encode(&self, value: &Value) -> Result<Vec<u8>, Error> {
         self.check_args(Phase::Encode)?;
-        let mut encoder = encode::Encoder::new(self.program, self.limits);
+        let mut encoder = encode::Encoder::new(self.program, self.limits).with_host(self.host.clone());
         encoder.encode_root(self.id, self.args.clone(), value)?;
         Ok(encoder.into_bytes())
     }
@@ -215,7 +236,7 @@ impl<'p> Entry<'p> {
             .collect();
         let positions = d.positions().clone();
         let document_objects = encode::DocumentObjects { objects, canonical, spaces, positions, contents };
-        let mut encoder = encode::Encoder::new(self.program, self.limits).with_document(document_objects);
+        let mut encoder = encode::Encoder::new(self.program, self.limits).with_host(self.host.clone()).with_document(document_objects);
         encoder.encode_root(self.id, self.args.clone(), &document.root)?;
         Ok(encoder.into_bytes())
     }
@@ -228,7 +249,7 @@ impl<'p> Entry<'p> {
     pub fn encode_over(&self, base: &[u8], value: &Value) -> Result<Vec<u8>, Error> {
         self.check_args(Phase::Encode)?;
         let writer = io::Writer::over(base.to_vec(), self.limits.max_input_size);
-        let mut encoder = encode::Encoder::with_writer(self.program, self.limits, writer);
+        let mut encoder = encode::Encoder::with_writer(self.program, self.limits, writer).with_host(self.host.clone());
         encoder.encode_root(self.id, self.args.clone(), value)?;
         Ok(encoder.into_bytes())
     }

@@ -12,6 +12,7 @@
 //! | enum value       | variant name, or the number if unnamed |
 //! | absent           | `null`                                 |
 //! | reference        | `{"$ref": 3}` (an object id of a document) |
+//! | host object      | `{"$host": null}`: not representable; reading it back is an error |
 //!
 //! Keys starting with `$` cannot be field names, so the two tagged
 //! objects never collide with a struct. An enum value read back from
@@ -48,6 +49,11 @@ impl Value {
             Value::Ref(id) => {
                 let mut map = Map::new();
                 map.insert("$ref".into(), Json::from(id.0));
+                Json::Object(map)
+            }
+            Value::Host(_) => {
+                let mut map = Map::new();
+                map.insert("$host".into(), Json::Null);
                 Json::Object(map)
             }
             Value::None => Json::Null,

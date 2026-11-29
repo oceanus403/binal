@@ -23,7 +23,7 @@ use bytes::Bytes;
 
 use crate::compile::{Body, CArg, CCount, CExpr, CFrame, CPiece, FieldPlan, GatherNode, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
 use crate::error::{Error, ErrorKind, Limits, Phase};
-use crate::eval::{EvalError, EvalResult, Facts, eval, to_u64, truth, values_equal};
+use crate::eval::{EvalError, EvalResult, Facts, Host, HostScope, eval, to_u64, truth, values_equal};
 use crate::io::Reader;
 use crate::scalar;
 use crate::schema::{BitOrder, ByteOrder, Codec, VarIntKind};
@@ -43,6 +43,7 @@ pub(crate) struct Decoder<'p> {
     depth: u32,
     /// The furthest byte any read reached, per space.
     extents: Vec<u64>,
+    host: Option<Arc<dyn Host>>,
     /// Positioned reads in progress, to reject cyclic positioning.
     in_flight: Vec<(usize, u64)>,
     /// The space a `space` node just opened, for its field to record.
@@ -164,11 +165,19 @@ pub(crate) struct Frame {
     space: usize,
     /// The size of each gathered space read: what `sizeof` gives for it.
     gathered: Vec<(usize, u64)>,
+    /// Slot and parameter names, and how many slots have been reached,
+    /// for the scope a host function sees.
+    names: Option<Arc<[Arc<str>]>>,
+    param_names: Arc<[Arc<str>]>,
+    reached: usize,
 }
 
 impl Frame {
-    fn new(n: usize, args: Args, start: u64, space: usize, space_slots: &[usize]) -> Self {
+    fn new(n: usize, args: Args, start: u64, space: usize, space_slots: &[usize], names: Option<Arc<[Arc<str>]>>, param_names: Arc<[Arc<str>]>) -> Self {
         Frame {
+            names,
+            param_names,
+            reached: 0,
             values: vec![Value::None; n],
             spans: vec![None; n],
             params: args.values,
@@ -195,9 +204,23 @@ struct Scope<'a> {
     it: Option<&'a Value>,
     index: Option<u64>,
     limits: &'a Limits,
+    host: Option<&'a dyn Host>,
 }
 
 impl Facts for Scope<'_> {
+    fn host(&self) -> Option<(&dyn Host, HostScope)> {
+        let host = self.host?;
+        let mut values = Vec::new();
+        if let Some(names) = &self.frame.names {
+            for (slot, name) in names.iter().enumerate().take(self.frame.reached) {
+                values.push((name.clone(), self.frame.values[slot].clone()));
+            }
+        }
+        for (name, value) in self.frame.param_names.iter().zip(&self.frame.params) {
+            values.push((name.clone(), value.clone()));
+        }
+        Some((host, HostScope { values, it: None }))
+    }
     fn field(&self, slot: usize) -> EvalResult<Value> {
         Ok(self.frame.values[slot].clone())
     }
@@ -265,6 +288,7 @@ impl<'p> Decoder<'p> {
             input,
             limits,
             depth: 0,
+            host: None,
             extents: vec![0],
             in_flight: Vec::new(),
             last_space: None,
@@ -280,6 +304,11 @@ impl<'p> Decoder<'p> {
 
     pub fn positions(&self) -> &HashMap<SpaceKey, (u64, u64)> {
         &self.positions
+    }
+
+    pub fn with_host(mut self, host: Option<Arc<dyn Host>>) -> Self {
+        self.host = host;
+        self
     }
 
     pub fn space_count(&self) -> usize {
@@ -323,6 +352,7 @@ impl<'p> Decoder<'p> {
             it: None,
             index,
             limits: &self.limits,
+            host: self.host.as_deref(),
         }
     }
 
@@ -366,9 +396,9 @@ impl<'p> Decoder<'p> {
         // Nesting is bounded by `max_nesting_depth`, not by the native
         // stack: grow it when a deeply nested input needs more.
         let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || match &prog.types[id].body {
-            Body::Struct(plan) => self.decode_struct(plan, args, r, order),
+            Body::Struct(plan) => self.decode_struct(id, plan, args, r, order),
             Body::Alias(node) => {
-                let frame = Frame::new(0, args, r.byte_pos(), self.space, &[]);
+                let frame = Frame::new(0, args, r.byte_pos(), self.space, &[], None, prog.types[id].param_names.clone());
                 self.decode_node(node, r, &frame, None, order)
             }
             Body::Enum(_) => unreachable!("enums are decoded as Node::Enum"),
@@ -377,9 +407,10 @@ impl<'p> Decoder<'p> {
         result
     }
 
-    fn decode_struct(&mut self, plan: &StructPlan, args: Args, r: &mut Reader, inherited: Order) -> Result<Value, Error> {
+    fn decode_struct(&mut self, id: TypeId, plan: &StructPlan, args: Args, r: &mut Reader, inherited: Order) -> Result<Value, Error> {
         let entry_bit_order = r.bit_order;
-        let mut frame = Frame::new(plan.fields.len(), args, r.byte_pos(), self.space, &plan.space_slots);
+        let ty = &self.prog.types[id];
+        let mut frame = Frame::new(plan.fields.len(), args, r.byte_pos(), self.space, &plan.space_slots, Some(plan.names.clone()), ty.param_names.clone());
         let mut order = inherited;
         for member in &plan.members {
             match member {
@@ -390,6 +421,7 @@ impl<'p> Decoder<'p> {
                 MemberPlan::Let(slot, e) => {
                     let v = self.eval(e, &frame, None).map_err(|e| e.within(&plan.fields[*slot].name))?;
                     frame.values[*slot] = v;
+                    frame.reached = slot + 1;
                 }
                 MemberPlan::Field(slot) => {
                     let field = &plan.fields[*slot];
@@ -404,6 +436,7 @@ impl<'p> Decoder<'p> {
             }
         }
         let mut out = StructValue::with_capacity(plan.fields.len());
+        out.set_type(self.prog.types[id].name.clone());
         for (field, value) in plan.fields.iter().zip(frame.values) {
             if !field.anonymous {
                 out.push(field.name.clone(), value);
@@ -416,6 +449,7 @@ impl<'p> Decoder<'p> {
         self.path.push(Seg::Field(slot as u32));
         let result = self.decode_field_at(field, slot, frame, r, order);
         self.path.pop();
+        frame.reached = slot + 1;
         result
     }
 
@@ -577,6 +611,15 @@ impl<'p> Decoder<'p> {
             Node::Space { codec, inner } => self.decode_space(*codec, inner, r, frame, index, order)?,
             Node::Ref(node) => self.decode_ref(node, r, frame, index, order)?,
             Node::Gather(_) => unreachable!("a gathered space is a field's whole type, read by its field"),
+            Node::Either(arms) => self.decode_either(arms, r, frame, index, order)?,
+            Node::Host { codec, storage } => {
+                let stored = self.decode_node(storage, r, frame, index, order)?;
+                let scope = self.scope(frame, index);
+                let Some((host, hs)) = scope.host() else {
+                    return Err(err(ErrorKind::Unsupported("the schema uses host conversions, and no host was given".into())));
+                };
+                host.decode(*codec, stored, &hs).map_err(|m| invalid(m).at(at))?
+            }
             Node::Enum { id } => {
                 let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
                 let raw = self.decode_node(&Node::Int(plan.repr), r, frame, index, order)?;
@@ -689,6 +732,29 @@ impl<'p> Decoder<'p> {
         let value = result?;
         self.extents[id] = self.extents[id].max(sub.byte_pos());
         Ok((value, size))
+    }
+
+    /// The first alternative that decodes. A failed attempt leaves no
+    /// trace: the cursor, objects, and spaces are restored.
+    fn decode_either(&mut self, arms: &[Node], r: &mut Reader, frame: &Frame, index: Option<u64>, order: Order) -> Result<Value, Error> {
+        let mut last = None;
+        for arm in arms {
+            let saved = (*r, self.objects.len(), self.spaces.len());
+            match self.decode_node(arm, r, frame, index, order) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    *r = saved.0;
+                    self.objects.truncate(saved.1);
+                    self.spaces.truncate(saved.2);
+                    self.stored.truncate(saved.2);
+                    self.space_keys.truncate(saved.2);
+                    self.extents.truncate(saved.2);
+                    last = Some(e);
+                }
+            }
+        }
+        let e = last.expect("an either has alternatives");
+        Err(invalid(format!("no alternative decodes; the last failed with: {}", e.reason())).at(r.byte_pos()))
     }
 
     /// Read a reference: its object is recorded, to be read later.
@@ -859,7 +925,11 @@ impl<'p> Decoder<'p> {
             Value::Array(items) => Value::Array(items.into_iter().map(|v| self.expand_inner(v, stack, budget)).collect::<Result<_, _>>()?),
             Value::Struct(s) => {
                 let mut out = StructValue::with_capacity(s.len());
-                for (name, v) in s.into_fields() {
+                let (fields, ty) = s.into_parts();
+                if let Some(ty) = ty {
+                    out.set_type(ty);
+                }
+                for (name, v) in fields {
                     out.push(name, self.expand_inner(v, stack, budget)?);
                 }
                 Value::Struct(out)

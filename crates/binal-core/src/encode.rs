@@ -35,13 +35,14 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
 use crate::compile::{Body, CArg, CCount, CExpr, CFrame, CPiece, FieldPlan, GatherNode, MemberPlan, Node, Program, RefNode, SpaceRef, StructPlan, TypeId};
 use crate::decode::{Owner, STACK_GROWTH, STACK_RED_ZONE, Seg, SpaceKey, byte_order_value};
 use crate::error::{Error, ErrorKind, Limits, Phase};
-use crate::eval::{EvalError, EvalResult, Facts, eval, to_u64, truth, values_equal};
+use crate::eval::{EvalError, EvalResult, Facts, Host, HostScope, eval, to_u64, truth, values_equal};
 use crate::io::Writer;
 use crate::scalar;
 use crate::schema::{BitOrder, ByteOrder, IntType};
@@ -67,6 +68,7 @@ fn from_eval(e: EvalError) -> Error {
 /// A struct being encoded. Shared, because backpatches and allocated
 /// fields complete it after its turn in the sequence has passed.
 struct EFrame<'p> {
+    param_names: Arc<[Arc<str>]>,
     values: Vec<Value>,
     /// Whether `values[slot]` is final. A computed field is unknown
     /// until it is computed.
@@ -235,6 +237,7 @@ struct Deferred<'p> {
 pub(crate) struct Encoder<'p> {
     prog: &'p Program,
     limits: Limits,
+    host: Option<Arc<dyn Host>>,
     /// The space being written, and the spaces enclosing it.
     cur: Level<'p>,
     outer: Vec<Level<'p>>,
@@ -271,6 +274,21 @@ impl<'a, 'p> Scope<'a, 'p> {
 }
 
 impl Facts for Scope<'_, '_> {
+    fn host(&self) -> Option<(&dyn Host, HostScope)> {
+        let host = self.enc.host.as_deref()?;
+        let mut values = Vec::new();
+        if let Some(plan) = self.frame.plan {
+            for (slot, name) in plan.names.iter().enumerate() {
+                if self.frame.known[slot] && !plan.fields[slot].anonymous {
+                    values.push((name.clone(), self.frame.values[slot].clone()));
+                }
+            }
+        }
+        for (name, value) in self.frame.param_names.iter().zip(&self.frame.params) {
+            values.push((name.clone(), value.clone()));
+        }
+        Some((host, HostScope { values, it: None }))
+    }
     fn field(&self, slot: usize) -> EvalResult<Value> {
         if self.frame.known[slot] { Ok(self.frame.values[slot].clone()) } else { Err(EvalError::Unresolved) }
     }
@@ -359,6 +377,7 @@ impl<'p> Encoder<'p> {
             document: None,
             document_map: std::collections::HashMap::new(),
             field_space: None,
+            host: None,
             measuring: std::cell::Cell::new(0),
             owner: Owner::Root,
             vpath: Vec::new(),
@@ -375,7 +394,7 @@ impl<'p> Encoder<'p> {
             return None;
         }
         self.measuring.set(self.measuring.get() + 1);
-        let mut scratch = Encoder::new(self.prog, self.limits);
+        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
         scratch.measuring.set(self.measuring.get());
         scratch.cur.w.bit_order = self.cur.w.bit_order;
         let result = scratch.encode_node(node, value, frame, None, Order(Some(ByteOrder::Big)));
@@ -386,6 +405,11 @@ impl<'p> Encoder<'p> {
 
     /// Re-encode a document: the root space is written over the
     /// original input, so bytes the schema does not describe are kept.
+    pub fn with_host(mut self, host: Option<Arc<dyn Host>>) -> Self {
+        self.host = host;
+        self
+    }
+
     pub fn with_document(mut self, document: DocumentObjects) -> Self {
         let base = document.contents[0].0.to_vec();
         self.cur.w = Writer::over(base, self.limits.max_input_size);
@@ -462,9 +486,10 @@ impl<'p> Encoder<'p> {
         self.depth += 1;
         let prog = self.prog;
         let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || match &prog.types[id].body {
-            Body::Struct(plan) => self.encode_struct(plan, args, value, order),
+            Body::Struct(plan) => self.encode_struct(id, plan, args, value, order),
             Body::Alias(node) => {
                 let frame = Rc::new(RefCell::new(EFrame {
+                    param_names: prog.types[id].param_names.clone(),
                     values: Vec::new(),
                     known: Vec::new(),
                     given: Vec::new(),
@@ -485,7 +510,7 @@ impl<'p> Encoder<'p> {
         result
     }
 
-    fn encode_struct(&mut self, plan: &'p StructPlan, args: EArgs, value: &Value, inherited: Order) -> Result<(), Error> {
+    fn encode_struct(&mut self, id: TypeId, plan: &'p StructPlan, args: EArgs, value: &Value, inherited: Order) -> Result<(), Error> {
         let Value::Struct(given) = value else {
             return Err(wrong(format!("expected a struct, found {}", value.kind())));
         };
@@ -507,6 +532,7 @@ impl<'p> Encoder<'p> {
             present.push(v.is_some());
         }
         let frame = Rc::new(RefCell::new(EFrame {
+            param_names: self.prog.types[id].param_names.clone(),
             values,
             known,
             given: present,
@@ -786,6 +812,34 @@ impl<'p> Encoder<'p> {
             }
             Node::Ref(node) => self.encode_ref(node, value, frame, index, order),
             Node::Gather(_) => unreachable!("a gathered space is a field's whole type, written by its field"),
+            Node::Either(arms) => {
+                // The alternative the value says it is.
+                let named = match value {
+                    Value::Struct(s) => s.type_name(),
+                    _ => None,
+                };
+                let arm = named.and_then(|name| {
+                    arms.iter().find(|a| matches!(a, Node::Type { id, .. } if &*self.prog.types[*id].name == name))
+                });
+                match arm {
+                    Some(arm) => self.encode_node(arm, value, frame, index, order),
+                    None => Err(wrong(match named {
+                        Some(name) => format!("`{name}` is not one of the alternatives"),
+                        None => "a value of an `either` names its type (a struct value with a type name)".into(),
+                    })),
+                }
+            }
+            Node::Host { codec, storage } => {
+                let stored = {
+                    let f = frame.borrow();
+                    let scope = Scope { frame: &f, frame_ref: Some(frame), enc: self, index };
+                    let Some((host, hs)) = scope.host() else {
+                        return Err(err(ErrorKind::Unsupported("the schema uses host conversions, and no host was given".into())));
+                    };
+                    host.encode(*codec, value, &hs).map_err(wrong)?
+                };
+                self.encode_node(storage, &stored, frame, index, order)
+            }
             Node::Enum { id } => {
                 let Body::Enum(plan) = &self.prog.types[*id].body else { unreachable!() };
                 let raw = match value {
@@ -871,7 +925,7 @@ impl<'p> Encoder<'p> {
     /// address space, then through its codec.
     fn gather_bytes(&mut self, g: &'p GatherNode, value: &Value, frame: &FrameRef<'p>, order: Order) -> Result<Vec<u8>, Error> {
         let args = self.eval_args(&g.args, frame, None)?;
-        let mut scratch = Encoder::new(self.prog, self.limits);
+        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
         scratch.cur.w.bit_order = self.cur.w.bit_order;
         scratch.encode_type(g.target, args, value, order)?;
         scratch.finish_level()?;
@@ -1266,7 +1320,7 @@ impl<'p> Encoder<'p> {
                 } else {
                     // A varint prefix's width depends on the length:
                     // measure the data first, then write both.
-                    let mut scratch = Encoder::new(self.prog, self.limits);
+                    let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
                     scratch.cur.w.bit_order = self.cur.w.bit_order;
                     scratch.encode_node(inner, value, frame, index, order)?;
                     scratch.apply_patches()?;
@@ -1404,7 +1458,7 @@ impl<'p> Encoder<'p> {
 
     /// Write a fixed-width value over bits reserved at `at`.
     fn write_over(&mut self, at: u64, node: &'p Node, value: &Value, bit_order: BitOrder, order: Order, frame: &FrameRef<'p>) -> Result<(), Error> {
-        let mut scratch = Encoder::new(self.prog, self.limits);
+        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
         scratch.cur.w.bit_order = bit_order;
         scratch.cur.w.pos = at % 8;
         scratch.encode_node(node, value, frame, None, order)?;
@@ -1413,7 +1467,7 @@ impl<'p> Encoder<'p> {
     }
 
     fn write_int_over(&mut self, at: u64, t: IntType, value: &Value, bit_order: BitOrder, order: Order) -> Result<(), Error> {
-        let mut scratch = Encoder::new(self.prog, self.limits);
+        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
         scratch.cur.w.bit_order = bit_order;
         scratch.cur.w.pos = at % 8;
         scratch.write_int(t, value, order)?;

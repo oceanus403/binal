@@ -8,6 +8,7 @@ use crate::schema::Codec;
 pub(crate) fn decode(codec: Codec, data: &[u8], limit: u64) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let read = match codec {
+        Codec::Reverse => return Ok(data.iter().rev().copied().collect()),
         Codec::Deflate => flate2::read::DeflateDecoder::new(data).take(limit + 1).read_to_end(&mut out),
         Codec::Zlib => flate2::read::ZlibDecoder::new(data).take(limit + 1).read_to_end(&mut out),
     };
@@ -22,6 +23,7 @@ pub(crate) fn decode(codec: Codec, data: &[u8], limit: u64) -> Result<Vec<u8>, S
 pub(crate) fn encode(codec: Codec, data: &[u8]) -> Vec<u8> {
     let level = flate2::Compression::default();
     let result = match codec {
+        Codec::Reverse => return data.iter().rev().copied().collect(),
         Codec::Deflate => {
             let mut e = flate2::write::DeflateEncoder::new(Vec::new(), level);
             e.write_all(data).and_then(|()| e.finish())

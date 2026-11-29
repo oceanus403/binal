@@ -38,6 +38,25 @@ fn invalid(message: impl Into<String>) -> EvalError {
     EvalError::Failed(ErrorKind::Invalid(message.into()))
 }
 
+/// A language binding's part of a schema: functions it evaluates and
+/// conversions between host objects and stored values. A schema that
+/// uses them runs only where the binding does.
+pub trait Host: Send + Sync {
+    /// Evaluate host function `function`.
+    fn evaluate(&self, function: u32, scope: &HostScope) -> Result<Value, String>;
+    /// Convert a stored value to a host value.
+    fn decode(&self, codec: u32, stored: Value, scope: &HostScope) -> Result<Value, String>;
+    /// Convert a host value to the value to store.
+    fn encode(&self, codec: u32, value: &Value, scope: &HostScope) -> Result<Value, String>;
+}
+
+/// What a host function sees: the struct's fields read (or given) so far
+/// and its parameters, by name, and the element in an `until` condition.
+pub struct HostScope {
+    pub values: Vec<(std::sync::Arc<str>, Value)>,
+    pub it: Option<Value>,
+}
+
 /// What an expression can read.
 pub(crate) trait Facts {
     fn field(&self, slot: usize) -> EvalResult<Value>;
@@ -51,6 +70,10 @@ pub(crate) trait Facts {
     /// The address space being decoded; `None` while encoding.
     fn input(&self) -> Option<&[u8]>;
     fn max_field_length(&self) -> u64;
+    /// The host, and the scope a host function sees.
+    fn host(&self) -> Option<(&dyn Host, HostScope)> {
+        None
+    }
 }
 
 pub(crate) fn eval(e: &CExpr, f: &dyn Facts) -> EvalResult<Value> {
@@ -118,6 +141,13 @@ pub(crate) fn eval(e: &CExpr, f: &dyn Facts) -> EvalResult<Value> {
             }
         }
         CExpr::Call(builtin, args) => call(*builtin, args, f)?,
+        CExpr::Host(function) => {
+            let Some((host, mut scope)) = f.host() else {
+                return Err(EvalError::Failed(ErrorKind::Unsupported("the schema uses host functions, and no host was given".into())));
+            };
+            scope.it = f.it().cloned();
+            host.evaluate(*function, &scope).map_err(invalid)?
+        }
     })
 }
 

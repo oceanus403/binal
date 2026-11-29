@@ -588,7 +588,8 @@ impl Parser {
                     Some(match name.as_str() {
                         "deflate" => Codec::Deflate,
                         "zlib" => Codec::Zlib,
-                        _ => return Err(SchemaError::at(span, format!("unknown codec `{name}`; supported: deflate, zlib"))),
+                        "reverse" => Codec::Reverse,
+                        _ => return Err(SchemaError::at(span, format!("unknown codec `{name}`; supported: deflate, zlib, reverse"))),
                     })
                 } else {
                     None
@@ -666,6 +667,14 @@ impl Parser {
                     _ => return Err(SchemaError::at(target_span, "a reference points to a named type; declare `type Name = ...` for other types")),
                 }
                 Ok(Type::Ref(Box::new(r)))
+            }
+            "either" => {
+                self.expect_punct("(")?;
+                let arms = self.list(")", |p| p.ty())?;
+                if arms.len() < 2 {
+                    return Err(SchemaError::at(span, "`either` needs at least two types"));
+                }
+                Ok(Type::Either(arms))
             }
             "match" => {
                 let selector = self.expr()?;

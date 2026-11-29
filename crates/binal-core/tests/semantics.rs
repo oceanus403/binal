@@ -472,3 +472,72 @@ fn sizes_and_offsets_of_every_kind_of_field() {
     assert_eq!(v.get("st"), Some(&Value::Int(1)), "an empty terminated string occupies its terminator");
     assert_eq!(v.get("ot"), Some(&Value::Int(3)));
 }
+
+#[test]
+fn either_decodes_the_first_alternative_that_fits_and_encodes_the_named_one() {
+    let p = program(
+        "struct A { tag: u8 where tag == 1, x: u8 } struct B { tag: u8 where tag == 2, y: u16le }
+         struct S { item: either(A, B) }",
+    );
+    let e = p.entry("S").unwrap();
+    let v = e.decode(vec![2, 5, 0]).unwrap();
+    assert_eq!(v.get("item").unwrap().as_struct().unwrap().type_name(), Some("B"));
+    assert_eq!(e.encode(&v).unwrap(), [2, 5, 0]);
+    let err = e.decode(vec![3, 0]).unwrap_err();
+    assert!(err.to_string().contains("no alternative"), "{err}");
+    let untyped: Value = s().with("item", s().with("tag", 1).with("x", 1)).into();
+    assert!(e.encode(&untyped).unwrap_err().to_string().contains("names its type"));
+    let typed: Value = s().with("item", StructValue::of_type("A").with("tag", 1).with("x", 9)).into();
+    assert_eq!(e.encode(&typed).unwrap(), [1, 9]);
+}
+
+#[test]
+fn register_bits_stored_in_a_little_endian_word() {
+    // Fields packed msb-first into a 16-bit little-endian register.
+    let p = program("struct Bits { a: u4, b: u12 } struct Reg { bits: space(reverse) Bits size 2 }");
+    let e = p.entry("Reg").unwrap();
+    let v = e.decode(vec![0x34, 0x12]).unwrap();
+    assert_eq!(v.get("bits").unwrap().get("a"), Some(&Value::Int(1)));
+    assert_eq!(v.get("bits").unwrap().get("b"), Some(&Value::Int(0x234)));
+    assert_eq!(e.encode(&v).unwrap(), [0x34, 0x12]);
+}
+
+#[test]
+fn host_functions_and_conversions() {
+    use binal_core::{Host, HostScope, HostValue, schema::*};
+    use std::sync::Arc;
+
+    // A host that doubles a field (function 0) and stores its objects,
+    // `Celsius` floats, as hundredths (codec 0).
+    struct Celsius(f64);
+    struct Test;
+    impl Host for Test {
+        fn evaluate(&self, _: u32, scope: &HostScope) -> Result<Value, String> {
+            let n = scope.values.iter().find(|(k, _)| &**k == "n").unwrap().1.as_int().unwrap();
+            Ok(Value::Int(n * 2))
+        }
+        fn decode(&self, _: u32, stored: Value, _: &HostScope) -> Result<Value, String> {
+            Ok(Value::Host(HostValue(Arc::new(Celsius(stored.as_int().unwrap() as f64 / 100.0)))))
+        }
+        fn encode(&self, _: u32, value: &Value, _: &HostScope) -> Result<Value, String> {
+            let Value::Host(h) = value else { return Err("not a host value".into()) };
+            let c = h.0.downcast_ref::<Celsius>().ok_or("not Celsius")?;
+            Ok(Value::Int((c.0 * 100.0).round() as i128))
+        }
+    }
+    let mut schema = binal_core::parse("struct S { byte_order big, n: u8, data: bytes size n, t: u8 }").unwrap();
+    let TypeBody::Struct(st) = &mut schema.types[0].body else { panic!() };
+    let Member::Field(data) = &mut st.members[2] else { panic!() };
+    data.ty = Type::Bytes.framed(Frame::Size(Expr::Host(0)));
+    let Member::Field(t) = &mut st.members[3] else { panic!() };
+    t.ty = Type::Host { codec: 0, storage: Box::new(Type::Int(IntType { bits: 16, signed: true, byte_order: None })) };
+    let p = binal_core::compile(&schema).unwrap();
+    let e = p.entry("S").unwrap().with_host(Arc::new(Test));
+    let v = e.decode(vec![2, 1, 2, 3, 4, 0x09, 0xc4]).unwrap();
+    assert_eq!(v.get("data"), Some(&b(&[1, 2, 3, 4])));
+    let Some(Value::Host(h)) = v.get("t") else { panic!() };
+    assert_eq!(h.0.downcast_ref::<Celsius>().unwrap().0, 25.0);
+    assert_eq!(e.encode(&v).unwrap(), [2, 1, 2, 3, 4, 0x09, 0xc4]);
+    // Without the host, the schema cannot run.
+    assert!(p.entry("S").unwrap().decode(vec![2, 1, 2, 3, 4, 0, 0]).is_err());
+}

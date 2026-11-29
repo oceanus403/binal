@@ -165,6 +165,7 @@ pub fn ty(t: &Type) -> String {
                 None => "",
                 Some(Codec::Deflate) => "(deflate)",
                 Some(Codec::Zlib) => "(zlib)",
+                Some(Codec::Reverse) => "(reverse)",
             };
             let pieces: Vec<String> = gather
                 .iter()
@@ -199,6 +200,10 @@ pub fn ty(t: &Type) -> String {
             let target = ty(&Type::Named { name: r.target.clone(), args: r.args.clone() });
             format!("ref({}) {target}", opts.join(", "))
         }
+        Type::Either(arms) => format!("either({})", arms.iter().map(ty).collect::<Vec<_>>().join(", ")),
+        // Host conversions have no text form: they exist only in a
+        // binding's schema. Printed as their storage, marked.
+        Type::Host { codec, storage } => format!("/* host codec {codec} */ {}", ty(storage)),
         Type::Framed { inner, frame } => {
             // A frame binds to the type before it; a match or framed
             // prefix type is parenthesis-free because frames only
@@ -325,6 +330,7 @@ fn expr_at(e: &Expr, min: u8) -> String {
             (format!("{} {} {}", expr_at(a, l), symbol(*op), expr_at(b, l + 1)), l)
         }
         Expr::Cond(c, a, b) => (format!("{} ? {} : {}", expr_at(c, 1), expr(a), expr(b)), 0),
+        Expr::Host(id) => (format!("/* host function {id} */ true"), 11),
     };
     if own < min { format!("({text})") } else { text }
 }

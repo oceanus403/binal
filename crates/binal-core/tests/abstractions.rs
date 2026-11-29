@@ -1,7 +1,7 @@
 //! High-level structures built from the core: address spaces and
 //! references, composed with structs, arrays, frames, and `match`.
 
-use binal_core::{ErrorKind, ObjectId, Program, StructValue, Value};
+use binal_core::{ObjectId, Program, StructValue, Value};
 
 fn program(src: &str) -> Program {
     Program::from_source(src).unwrap_or_else(|e| panic!("{}", e.render(src)))

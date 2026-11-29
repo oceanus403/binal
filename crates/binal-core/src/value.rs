@@ -25,8 +25,27 @@ pub enum Value {
     Enum(EnumValue),
     /// A reference to an object of a [`crate::Document`].
     Ref(ObjectId),
+    /// An object of the host language, produced by a host conversion.
+    Host(HostValue),
     /// The value of a conditional field that is absent, or a null reference.
     None,
+}
+
+/// An opaque host-language object. Two host values are equal when they
+/// are the same object.
+#[derive(Clone)]
+pub struct HostValue(pub Arc<dyn std::any::Any + Send + Sync>);
+
+impl PartialEq for HostValue {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for HostValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HostValue")
+    }
 }
 
 /// Identifies an object of a [`crate::Document`].
@@ -111,6 +130,7 @@ impl Value {
             Value::Struct(_) => "a struct",
             Value::Enum(_) => "an enum value",
             Value::Ref(_) => "a reference",
+            Value::Host(_) => "a host object",
             Value::None => "an absent value",
         }
     }
@@ -176,13 +196,23 @@ impl From<StructValue> for Value {
     }
 }
 
-/// The fields of a struct, in declaration order.
+/// The fields of a struct, in declaration order, and the name of its type.
 ///
 /// Anonymous (`_`) fields are not included. Field names are shared
 /// with the compiled program, so decoding a struct allocates no names.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// The type name is where the value came from (or, given to the
+/// encoder, which alternative of an `either` it is); like a source
+/// position, it does not take part in equality.
+#[derive(Clone, Debug, Default)]
 pub struct StructValue {
     fields: Vec<(Arc<str>, Value)>,
+    ty: Option<Arc<str>>,
+}
+
+impl PartialEq for StructValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields == other.fields
+    }
 }
 
 impl StructValue {
@@ -193,7 +223,25 @@ impl StructValue {
     pub(crate) fn with_capacity(n: usize) -> Self {
         StructValue {
             fields: Vec::with_capacity(n),
+            ty: None,
         }
+    }
+
+    /// A struct value of the named type.
+    pub fn of_type(name: &str) -> Self {
+        StructValue {
+            fields: Vec::new(),
+            ty: Some(name.into()),
+        }
+    }
+
+    /// The name of the struct's type, when it is known.
+    pub fn type_name(&self) -> Option<&str> {
+        self.ty.as_deref()
+    }
+
+    pub(crate) fn set_type(&mut self, name: Arc<str>) {
+        self.ty = Some(name);
     }
 
     /// Add a field, builder style.
@@ -227,8 +275,8 @@ impl StructValue {
         self.fields.len()
     }
 
-    pub(crate) fn into_fields(self) -> Vec<(Arc<str>, Value)> {
-        self.fields
+    pub(crate) fn into_parts(self) -> (Vec<(Arc<str>, Value)>, Option<Arc<str>>) {
+        (self.fields, self.ty)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -295,6 +343,7 @@ impl fmt::Display for Value {
                 None => write!(f, "{}", e.value),
             },
             Value::Ref(id) => write!(f, "@{}", id.0),
+            Value::Host(_) => f.write_str("<host object>"),
             Value::None => f.write_str("none"),
         }
     }
