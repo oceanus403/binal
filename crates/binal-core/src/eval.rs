@@ -59,8 +59,8 @@ pub struct HostScope {
 
 /// What an expression can read.
 pub(crate) trait Facts {
-    fn field(&self, slot: usize) -> EvalResult<Value>;
-    fn param(&self, index: usize) -> Value;
+    fn field(&self, slot: usize) -> EvalResult<&Value>;
+    fn param(&self, index: usize) -> &Value;
     fn it(&self) -> Option<&Value>;
     fn index(&self) -> Option<u64>;
     fn start(&self) -> u64;
@@ -77,40 +77,68 @@ pub(crate) trait Facts {
     }
 }
 
-pub(crate) fn eval(e: &CExpr, f: &dyn Facts) -> EvalResult<Value> {
-    Ok(match e {
-        CExpr::Const(v) => v.clone(),
+/// The value a place expression -- a field, parameter, `it`, or a
+/// member or element of one -- names, borrowed rather than copied:
+/// reading `header.page_size` does not copy `header`. `None` for an
+/// expression that computes a new value.
+fn place<'f>(e: &CExpr, f: &'f dyn Facts) -> EvalResult<Option<&'f Value>> {
+    Ok(Some(match e {
         CExpr::Field(slot) => f.field(*slot)?,
         CExpr::Param(i) => f.param(*i),
-        CExpr::It => f
-            .it()
-            .cloned()
-            .ok_or_else(|| invalid("`it` has no value here"))?,
-        CExpr::Member(base, name) => {
-            let base = eval(base, f)?;
-            match &base {
-                Value::Struct(s) => s
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("the struct has no field `{name}`")))?,
-                Value::None => return Err(invalid(format!("`.{name}` of an absent value"))),
-                other => return Err(invalid(format!("`.{name}` of {}", other.kind()))),
+        CExpr::It => f.it().ok_or_else(|| invalid("`it` has no value here"))?,
+        CExpr::Member(base, name) => match place(base, f)? {
+            Some(base) => member(base, name)?,
+            None => return Ok(None),
+        },
+        CExpr::Index(base, index) => match place(base, f)? {
+            Some(base @ Value::Array(_)) => {
+                let i = to_index(&eval(index, f)?)?;
+                element(base, i)?
             }
-        }
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    }))
+}
+
+fn member<'v>(base: &'v Value, name: &str) -> EvalResult<&'v Value> {
+    match base {
+        Value::Struct(s) => s
+            .get(name)
+            .ok_or_else(|| invalid(format!("the struct has no field `{name}`"))),
+        Value::None => Err(invalid(format!("`.{name}` of an absent value"))),
+        other => Err(invalid(format!("`.{name}` of {}", other.kind()))),
+    }
+}
+
+fn element(base: &Value, i: usize) -> EvalResult<&Value> {
+    match base {
+        Value::Array(items) => items.get(i).ok_or_else(|| {
+            invalid(format!(
+                "index {i} is out of range for an array of {} elements",
+                items.len()
+            ))
+        }),
+        other => Err(invalid(format!("cannot index {}", other.kind()))),
+    }
+}
+
+pub(crate) fn eval(e: &CExpr, f: &dyn Facts) -> EvalResult<Value> {
+    if let Some(v) = place(e, f)? {
+        return Ok(v.clone());
+    }
+    Ok(match e {
+        CExpr::Const(v) => v.clone(),
+        CExpr::Field(_) | CExpr::Param(_) | CExpr::It => unreachable!("places"),
+        CExpr::Member(base, name) => member(&eval(base, f)?, name)?.clone(),
         CExpr::Index(base, index) => {
             let base = eval(base, f)?;
             let i = to_index(&eval(index, f)?)?;
             match &base {
-                Value::Array(items) => items.get(i).cloned().ok_or_else(|| {
-                    invalid(format!(
-                        "index {i} is out of range for an array of {} elements",
-                        items.len()
-                    ))
-                })?,
                 Value::Bytes(b) => Value::Int(*b.get(i).ok_or_else(|| {
                     invalid(format!("index {i} is out of range for {} bytes", b.len()))
                 })? as i128),
-                other => return Err(invalid(format!("cannot index {}", other.kind()))),
+                other => element(other, i)?.clone(),
             }
         }
         CExpr::Unary(op, inner) => {

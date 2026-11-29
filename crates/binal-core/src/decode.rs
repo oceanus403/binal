@@ -262,15 +262,15 @@ impl Facts for Scope<'_> {
         }
         Some((host, HostScope { values, it: None }))
     }
-    fn field(&self, slot: usize) -> EvalResult<Value> {
+    fn field(&self, slot: usize) -> EvalResult<&Value> {
         // A field not read yet is not known; it is not "absent".
         if slot >= self.frame.reached {
             return Err(EvalError::Unresolved);
         }
-        Ok(self.frame.values[slot].clone())
+        Ok(&self.frame.values[slot])
     }
-    fn param(&self, index: usize) -> Value {
-        self.frame.params[index].clone()
+    fn param(&self, index: usize) -> &Value {
+        &self.frame.params[index]
     }
     fn it(&self) -> Option<&Value> {
         self.it

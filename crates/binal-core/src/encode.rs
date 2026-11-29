@@ -313,15 +313,15 @@ impl Facts for Scope<'_, '_> {
         }
         Some((host, HostScope { values, it: None }))
     }
-    fn field(&self, slot: usize) -> EvalResult<Value> {
+    fn field(&self, slot: usize) -> EvalResult<&Value> {
         if self.frame.known[slot] {
-            Ok(self.frame.values[slot].clone())
+            Ok(&self.frame.values[slot])
         } else {
             Err(EvalError::Unresolved)
         }
     }
-    fn param(&self, index: usize) -> Value {
-        self.frame.params[index].clone()
+    fn param(&self, index: usize) -> &Value {
+        &self.frame.params[index]
     }
     fn it(&self) -> Option<&Value> {
         None
@@ -1882,10 +1882,10 @@ impl<'p> Encoder<'p> {
             it: &'a Value,
         }
         impl Facts for WithIt<'_, '_> {
-            fn field(&self, slot: usize) -> EvalResult<Value> {
+            fn field(&self, slot: usize) -> EvalResult<&Value> {
                 self.inner.field(slot)
             }
-            fn param(&self, index: usize) -> Value {
+            fn param(&self, index: usize) -> &Value {
                 self.inner.param(index)
             }
             fn it(&self) -> Option<&Value> {
