@@ -22,8 +22,9 @@ from typing import TYPE_CHECKING, Any
 
 from .. import _native
 from ..errors import BinalError, DecodeError, EncodeError, ValidationError
+from ..limits import Limits
 from .lower import Lowered, Opaque, lower
-from .spec import config_of, specs_of
+from .spec import FieldSpec, config_of, specs_of
 from .validate import validate_model
 
 if TYPE_CHECKING:
@@ -36,8 +37,13 @@ class Runtime:
     """A model class compiled for the native runtime."""
 
     lowered: Lowered
-    format: Any
-    specs: tuple[Any, ...]
+    format: _native.Format
+    specs: tuple[FieldSpec, ...]
+    limits: Limits
+    # How many bytes a decode first asks its reader for: all that is
+    # buffered for a record that reads to the end of its input, else
+    # the record's fixed size, or one byte when it has none.
+    first_window: int
 
     @property
     def root(self) -> str:
@@ -63,7 +69,15 @@ def runtime(cls: type[BinaryModel]) -> Runtime:
     fmt = _native.Format.from_json(
         lowered.to_json(), classes=lowered.classes, host=lowered.host
     )
-    built = Runtime(lowered, fmt, specs)
+    from .stream import has_greedy_bytes
+
+    limits = config_of(cls).limits
+    first_window = (
+        limits.max_buffered_input
+        if has_greedy_bytes(cls)
+        else (fmt.fixed_size(lowered.root) or 1)
+    )
+    built = Runtime(lowered, fmt, specs, limits, first_window)
     type.__setattr__(cls, "__binal_runtime__", built)
     return built
 
@@ -94,25 +108,17 @@ def decode_into[ModelT: "BinaryModel"](
     The record is validated (``validate_model``) as a decoded record.
     """
     rt = runtime(cls)
-    config = config_of(cls)
     reader.align_byte()
     start = reader.pos
     args = rt.args(context)
-    from .stream import has_greedy_bytes
-
-    # A record that reads to the end of its input needs all of it.
-    # Fetch exactly what the record needs: a stream must not be read past
-    # it. A record that reads to the end of its input needs all of it.
-    want = (
-        config.limits.max_buffered_input
-        if has_greedy_bytes(cls)
-        else (rt.format.fixed_size(rt.root) or 1)
-    )
+    # Fetch exactly what the record needs: a stream must not be read
+    # past it.
+    want = rt.first_window
     while True:
         data, more = reader.window(start, want)
         try:
-            value, consumed, spans = rt.format.decode_prefix_spans(
-                rt.root, data, *args, limits=config.limits
+            value, consumed = rt.format.decode_prefix(
+                rt.root, data, *args, limits=rt.limits
             )
             break
         except DecodeError as exc:
@@ -127,22 +133,33 @@ def decode_into[ModelT: "BinaryModel"](
             raise
     instance = value["value"] if rt.lowered.wrapped else value
     reader.pos = start + consumed
-    # Validation errors report where the field was read.
-    offsets = (
-        {}
-        if rt.lowered.wrapped
-        else {
-            name: (start + s // 8, start + (e + 7) // 8)
-            for name, (s, e) in spans.items()
-        }
-    )
-    validate_model(
-        instance,
-        path=path or cls.__name__,
-        phase="decode",
-        field_offsets=offsets,
-        context=dict(context or {}),
-    )
+    try:
+        validate_model(
+            instance,
+            path=path or cls.__name__,
+            phase="decode",
+            field_offsets={},
+            context=dict(context or {}),
+        )
+    except ValidationError:
+        if rt.lowered.wrapped:
+            raise
+        # Report where the field was read: decode again, with spans
+        # (only failures pay for them).
+        _, _, spans = rt.format.decode_prefix_spans(
+            rt.root, data, *args, limits=rt.limits
+        )
+        validate_model(
+            instance,
+            path=path or cls.__name__,
+            phase="decode",
+            field_offsets={
+                name: (start + s // 8, start + (e + 7) // 8)
+                for name, (s, e) in spans.items()
+            },
+            context=dict(context or {}),
+        )
+        raise
     return instance
 
 
@@ -152,7 +169,6 @@ def encode_bytes(
     """Encode ``instance``; with ``layout``, also where each field landed."""
     cls = type(instance)
     rt = runtime(cls)
-    config = config_of(cls)
     validate_model(instance, path=cls.__name__, phase="encode", offset=0)
     value: Any = {"value": instance} if rt.lowered.wrapped else instance
     args = rt.args(
@@ -165,7 +181,7 @@ def encode_bytes(
     try:
         if layout:
             data, spans = rt.format.encode_with_layout(
-                rt.root, value, *args, limits=config.limits
+                rt.root, value, *args, limits=rt.limits
             )
             if rt.lowered.wrapped:
                 spans = [
@@ -173,7 +189,7 @@ def encode_bytes(
                     for p, s, e in spans
                 ]
             return data, spans
-        return rt.format.encode(rt.root, value, *args, limits=config.limits), []
+        return rt.format.encode(rt.root, value, *args, limits=rt.limits), []
     except BinalError as exc:
         _prefix_path(exc, cls.__name__)
         raise

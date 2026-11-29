@@ -819,6 +819,31 @@ class _ModelPlan:
     fields: tuple[_FieldPlan, ...]
     context_fields: tuple[tuple[FieldSpec, Any], ...]
     derived: tuple[tuple[int, FieldSpec], ...]
+    # For a model whose validation is only its fields' own checks (no
+    # conditions, derived fields, context, nested models, or hook): the
+    # fields and their checks, run without the walk. None otherwise.
+    flat: tuple[tuple[str, Check | None, Check | None], ...] | None
+
+
+def _flat_checks(
+    cls: type[BinaryModel], fields: list[_FieldPlan]
+) -> tuple[tuple[str, Check | None, Check | None], ...] | None:
+    if getattr(cls, "__binal_validate__", None) is not None:
+        return None
+    for fp in fields:
+        spec = fp.spec
+        if (
+            spec.when is not None
+            or spec.is_context
+            or spec.is_derived
+            or spec.length_of is not None
+            or spec.count_of is not None
+            or spec.const is not None
+            or fp.nested
+            or fp.allows_none
+        ):
+            return None
+    return tuple((fp.spec.name, fp.check, fp.decode_check) for fp in fields)
 
 
 _PLANS: dict[type[Any], _ModelPlan] = {}
@@ -850,6 +875,12 @@ def _plan_of(cls: type[BinaryModel]) -> _ModelPlan:
                     isinstance(unwrapped, ContextType) and unwrapped.allows_none,
                 )
             )
+        has_derived = any(
+            spec.length_of is not None
+            or spec.count_of is not None
+            or spec.const is not None
+            for spec in specs
+        )
         plan = _PLANS[cls] = _ModelPlan(
             specs=specs,
             value_names=class_info(cls).value_names,
@@ -864,8 +895,31 @@ def _plan_of(cls: type[BinaryModel]) -> _ModelPlan:
                 or spec.count_of is not None
                 or spec.const is not None
             ),
+            flat=None if has_derived else _flat_checks(cls, fields),
         )
     return plan
+
+
+def _flat_valid(
+    instance: BinaryModel,
+    flat: tuple[tuple[str, Check | None, Check | None], ...],
+    decode: bool,
+) -> bool:
+    """Whether every field passes its check; False sends the model to
+    the full walk, which raises the exact error."""
+    for name, check, decode_check in flat:
+        value = getattr(instance, name)
+        if value is None:
+            return False
+        run = decode_check if decode else check
+        if run is None:
+            continue
+        try:
+            if not run(value):
+                return False
+        except Exception:  # noqa: BLE001 - diagnosed by the full walk
+            return False
+    return True
 
 
 # -- The validation walk ---------------------------------------------------------
@@ -1139,6 +1193,14 @@ def validate_model(
     visible to ``When`` predicates and codecs during validation.
     """
     ctx: Mapping[str, Any] = context if context is not None else {}
+    flat = _plan_of(type(instance)).flat
+    if (
+        flat is not None
+        and not ctx
+        and _flat_valid(instance, flat, decode=phase == "decode")
+    ):
+        object.__setattr__(instance, "_binal_validated", True)
+        return
     trust_marked = phase != "encode"
     stack: list[_Frame] = [
         _make_frame(instance, path, phase, ctx, origin=offset, field_map=field_offsets)
