@@ -253,6 +253,9 @@ struct Deferred<'p> {
     actual: Value,
     what: &'static str,
     path: String,
+    /// For an `until` condition: the element it judges, its frame, and
+    /// its index.
+    element: Option<(Value, FrameRef<'p>, u64)>,
     /// The frame's cursor when the value was deferred: what `here()`
     /// reads when it is verified.
     cursor: u64,
@@ -283,6 +286,8 @@ pub(crate) struct Encoder<'p> {
     /// Where in the value being written the encoder is.
     owner: Owner,
     vpath: Vec<Seg>,
+    /// The frame of the struct written last.
+    last_frame: Option<FrameRef<'p>>,
 }
 
 struct Scope<'a, 'p> {
@@ -439,6 +444,7 @@ impl<'p> Encoder<'p> {
             measuring: std::cell::Cell::new(0),
             owner: Owner::Root,
             vpath: Vec::new(),
+            last_frame: None,
         }
     }
 
@@ -750,12 +756,14 @@ impl<'p> Encoder<'p> {
                         actual: Value::Bool(true),
                         what: "check",
                         path: self.path_with(&field.name),
+                        element: None,
                         cursor: frame.borrow().cursor,
                     }),
                     Err(e) => return Err(from_eval(e).within(&field.name)),
                 }
             }
         }
+        self.last_frame = Some(frame);
         Ok(())
     }
 
@@ -955,6 +963,7 @@ impl<'p> Encoder<'p> {
             actual,
             what,
             path: self.path.iter().map(|s| &**s).collect::<Vec<_>>().join("."),
+            element: None,
             cursor: frame.borrow().cursor,
         });
     }
@@ -1826,19 +1835,16 @@ impl<'p> Encoder<'p> {
                 }
                 // Decoding stops at the first element the condition
                 // accepts, so it must accept the last one and no other.
+                // A struct's condition may read fields the value leaves
+                // out, so it is decided once the element is written.
                 for (i, item) in items.iter().enumerate() {
-                    let stop = self.until_holds(cond, item, frame, i as u64)?;
-                    let last = i + 1 == items.len();
-                    if stop != last {
-                        return Err(constraint(if last {
-                            "the last element does not satisfy the array's `until` condition"
-                                .to_string()
-                        } else {
-                            format!(
-                                "element {i} satisfies the `until` condition, so decoding would stop there"
-                            )
-                        }));
+                    if matches!(item, Value::Struct(_)) {
+                        continue;
                     }
+                    let stop = self
+                        .until_holds(cond, item, frame, i as u64)
+                        .map_err(from_eval)?;
+                    check_stop(stop, i as u64, i + 1 == items.len())?;
                 }
             }
             CCount::Terminated(sentinel) => {
@@ -1879,17 +1885,52 @@ impl<'p> Encoder<'p> {
             if recording {
                 self.path.push(Arc::from(format!("[{i}]")));
             }
+            self.last_frame = None;
             let r = self.encode_node(element, item, frame, Some(i as u64), order);
             if recording {
                 self.path.pop();
             }
             self.vpath.pop();
             r.map_err(|e| e.within(&format!("[{i}]")))?;
+            if let CCount::Until(cond) = count
+                && matches!(item, Value::Struct(_))
+            {
+                self.check_until(cond, item, frame, i as u64, i + 1 == items.len())?;
+            }
         }
         if let CCount::Terminated(sentinel) = count {
             self.encode_node(element, sentinel, frame, Some(items.len() as u64), order)?;
         }
         Ok(())
+    }
+
+    /// Check that decoding stops after `item`, the struct just written,
+    /// exactly if it is the last element.
+    fn check_until(
+        &mut self,
+        cond: &'p CExpr,
+        item: &Value,
+        frame: &FrameRef<'p>,
+        i: u64,
+        last: bool,
+    ) -> Result<(), Error> {
+        // A host conversion may have written something else.
+        let Some(written) = self.last_frame.clone() else {
+            let stop = self.until_holds(cond, item, frame, i).map_err(from_eval)?;
+            return check_stop(stop, i, last);
+        };
+        let value = completed(item, &written);
+        match self.until_holds(cond, &value, frame, i) {
+            Ok(stop) => check_stop(stop, i, last),
+            // What it reads is patched later.
+            Err(_) if !written.borrow().known.iter().all(|k| *k) => {
+                self.defer(frame, cond, Value::Bool(last), "until");
+                self.cur.deferred.last_mut().expect("just added").element =
+                    Some((item.clone(), written, i));
+                Ok(())
+            }
+            Err(e) => Err(from_eval(e)),
+        }
     }
 
     fn until_holds(
@@ -1898,7 +1939,7 @@ impl<'p> Encoder<'p> {
         item: &Value,
         frame: &FrameRef<'p>,
         i: u64,
-    ) -> Result<bool, Error> {
+    ) -> EvalResult<bool> {
         struct WithIt<'a, 'p> {
             inner: Scope<'a, 'p>,
             it: &'a Value,
@@ -1951,7 +1992,7 @@ impl<'p> Encoder<'p> {
             },
             it: item,
         };
-        truth(&eval(cond, &scope).map_err(from_eval)?).map_err(from_eval)
+        truth(&eval(cond, &scope)?)
     }
 
     /// Write a fixed-width value over bits reserved at `at`.
@@ -2102,6 +2143,7 @@ impl<'p> Encoder<'p> {
                 actual: Value::Int(actual as i128),
                 what: "position",
                 path: field.name.to_string(),
+                element: None,
                 cursor: frame.borrow().cursor,
             });
         }
@@ -2195,10 +2237,19 @@ impl<'p> Encoder<'p> {
     fn verify_deferred(&mut self) -> Result<(), Error> {
         for d in &self.cur.deferred {
             let end = std::mem::replace(&mut d.frame.borrow_mut().cursor, d.cursor);
-            let v = self.eval(d.expr, &d.frame, None);
+            let v = match &d.element {
+                Some((item, written, i)) => self
+                    .until_holds(d.expr, &completed(item, written), &d.frame, *i)
+                    .map(Value::Bool),
+                None => self.eval(d.expr, &d.frame, None),
+            };
             d.frame.borrow_mut().cursor = end;
             let v = v.map_err(|e| from_eval(e).within_path(&d.path))?;
             if !values_equal(&v, &d.actual) {
+                if let Some((_, _, i)) = &d.element {
+                    let last = values_equal(&d.actual, &Value::Bool(true));
+                    return check_stop(!last, *i, last).map_err(|e| e.within_path(&d.path));
+                }
                 let kind = if d.what == "check" {
                     ErrorKind::CheckFailed(String::from("a `where` condition"))
                 } else {
@@ -2225,6 +2276,40 @@ impl Error {
         }
         self
     }
+}
+
+/// `item` with the fields it leaves out, as far as `frame`, which wrote
+/// it, knows them.
+fn completed(item: &Value, frame: &FrameRef<'_>) -> Value {
+    let (Value::Struct(given), f) = (item, frame.borrow()) else {
+        return item.clone();
+    };
+    let fields = &f.plan().fields;
+    if given
+        .iter()
+        .any(|(n, _)| !fields.iter().any(|f| &*f.name == n))
+    {
+        return item.clone();
+    }
+    let mut out = (**given).clone();
+    for (slot, field) in fields.iter().enumerate() {
+        if f.known[slot] && !field.anonymous {
+            out.insert(&field.name, f.values[slot].clone());
+        }
+    }
+    Value::from(out)
+}
+
+/// An `until` array ends at the element that satisfies its condition.
+fn check_stop(stop: bool, i: u64, last: bool) -> Result<(), Error> {
+    if stop == last {
+        return Ok(());
+    }
+    Err(constraint(if last {
+        "the last element does not satisfy the array's `until` condition".to_string()
+    } else {
+        format!("element {i} satisfies the `until` condition, so decoding would stop there")
+    }))
 }
 
 fn space_cell(frame: &EFrame<'_>, r: SpaceRef) -> SpaceCell {

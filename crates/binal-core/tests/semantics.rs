@@ -27,6 +27,28 @@ fn round_trip(p: &Program, ty: &str, value: Value, expected: &[u8]) -> Value {
 }
 
 #[test]
+fn until_reads_fields_the_value_leaves_out() {
+    let chunk = |data: &'static [u8]| Value::from(s().with("data", Value::bytes(data)));
+    let list = |items: Vec<Value>| Value::from(s().with("items", Value::Array(items.into())));
+    // The second length is known only once the element is written.
+    for length in ["sizeof(data) - 1", "offsetof(end) - offsetof(data) - 1"] {
+        let p = program(&format!(
+            "struct S {{ items: [Chunk; until it.length == 0] }}
+             struct Chunk {{ length: u8 = {length}, data: bytes prefix u8, end: u8 = 9 }}"
+        ));
+        let entry = p.entry("S").unwrap();
+        let good = list(vec![chunk(b"ab"), chunk(b"")]);
+        let bytes = entry.encode(&good).unwrap();
+        assert_eq!(bytes[0], 2, "{length}");
+        entry.decode(bytes).unwrap();
+        for bad in [vec![chunk(b"ab")], vec![chunk(b""), chunk(b"")]] {
+            let e = entry.encode(&list(bad)).unwrap_err();
+            assert!(matches!(e.kind, ErrorKind::Constraint(_)), "{e}");
+        }
+    }
+}
+
+#[test]
 fn malformed_string_literals_are_errors() {
     for (literal, message) in [
         (r#"""#, "unterminated string literal"),

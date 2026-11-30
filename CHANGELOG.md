@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compiling it never returned. A malformed escape next to a non-ASCII
   character no longer panics when the error is rendered, and `\x` no
   longer accepts a sign as a digit.
+- An `until` condition can read fields the value leaves out, such as
+  computed lengths; encoding such an array failed.
 
 ## [0.6.1] - 2026-11-30
 
