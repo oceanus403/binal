@@ -220,26 +220,28 @@ fn lex_string(src: &str, open: usize) -> Result<(Vec<u8>, usize), SchemaError> {
             b'"' => return Ok((out, i + 1)),
             b'\\' => {
                 let esc_start = i;
-                let Some(&e) = bytes.get(i + 1) else {
+                i += 1;
+                let Some(e) = src[i..].chars().next() else {
                     continue;
                 };
-                i += 2;
+                i += e.len_utf8();
                 match e {
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'0' => out.push(0),
-                    b'\\' => out.push(b'\\'),
-                    b'"' => out.push(b'"'),
-                    b'x' => {
+                    'n' => out.push(b'\n'),
+                    'r' => out.push(b'\r'),
+                    't' => out.push(b'\t'),
+                    '0' => out.push(0),
+                    '\\' => out.push(b'\\'),
+                    '"' => out.push(b'"'),
+                    'x' => {
                         let hex = src
                             .get(i..i + 2)
+                            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
                             .and_then(|h| u8::from_str_radix(h, 16).ok());
                         let Some(v) = hex else {
                             return Err(SchemaError::at(
                                 Span {
                                     start: esc_start,
-                                    end: (i + 2).min(src.len()),
+                                    end: i,
                                 },
                                 "`\\x` needs two hex digits",
                             ));
@@ -253,7 +255,7 @@ fn lex_string(src: &str, open: usize) -> Result<(Vec<u8>, usize), SchemaError> {
                                 start: esc_start,
                                 end: i,
                             },
-                            format!("unknown escape `\\{}`", e as char),
+                            format!("unknown escape `\\{e}`"),
                         ));
                     }
                 }

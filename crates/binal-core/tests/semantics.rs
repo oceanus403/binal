@@ -27,6 +27,24 @@ fn round_trip(p: &Program, ty: &str, value: Value, expected: &[u8]) -> Value {
 }
 
 #[test]
+fn malformed_string_literals_are_errors() {
+    for (literal, message) in [
+        (r#"""#, "unterminated string literal"),
+        (r#""\q""#, r"unknown escape `\q`"),
+        (r#""\é""#, r"unknown escape `\é`"),
+        (r#""\xé""#, r"`\x` needs two hex digits"),
+        (r#""\x1é""#, r"`\x` needs two hex digits"),
+        (r#""\x+f""#, r"`\x` needs two hex digits"),
+        ("\"\\", "unterminated string literal"),
+    ] {
+        let source = format!("struct S {{ a: bytes size 1 where a == b{literal}");
+        let error = Program::from_source(&source).err().unwrap();
+        assert_eq!(error.message, message);
+        error.render(&source);
+    }
+}
+
+#[test]
 fn integers_byte_orders_and_bits() {
     let p =
         program("struct S { byte_order little, a: u16, b: u16be, c: i24, d: u3, e: u5, f: u128 }");

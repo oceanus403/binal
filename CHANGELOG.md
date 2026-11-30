@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A schema that ends in a backslash inside a string literal is an error;
+  compiling it never returned. A malformed escape next to a non-ASCII
+  character no longer panics when the error is rendered, and `\x` no
+  longer accepts a sign as a digit.
+
 ## [0.6.1] - 2026-11-30
 
 ### Fixed
