@@ -4,7 +4,7 @@ members = ["crates/binal-core", "crates/binal-cli", "crates/binal-python"]
 
 [workspace.package]
 authors = ["Oceanus <295322314+oceanus403@users.noreply.github.com>"]
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/oceanus403/binal"

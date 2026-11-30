@@ -1,6 +1,6 @@
 [project]
 name = "binal"
-version = "0.6.1"
+version = "0.6.2"
 description = "Declarative binary modeling for Python. Define a format once. Get encoding, decoding, validation, and layout from the same declaration."
 readme = "README.md"
 license = "MIT"
