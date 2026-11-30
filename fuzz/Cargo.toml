@@ -1,0 +1,33 @@
+[package]
+name = "binal-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+binal-core = { path = "../crates/binal-core" }
+bytes = "1.12"
+libfuzzer-sys = "0.4"
+
+# Its own workspace: fuzzing builds with instrumentation and nightly Rust.
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "formats"
+path = "fuzz_targets/formats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema"
+path = "fuzz_targets/schema.rs"
+test = false
+doc = false
+bench = false

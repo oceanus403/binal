@@ -25,6 +25,11 @@ Benchmarks: `cargo bench -p binal-core` (the engine) and
 `uv run --with construct python benchmarks/bench_compare.py` (against
 `struct` and Construct).
 
+Fuzzing needs nightly Rust and
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz): `cargo +nightly fuzz run schema`
+compiles and runs any schema, and `cargo +nightly fuzz run formats` reads
+any bytes as each format in `formats/`.
+
 ## Releases
 
 Releases are tag-based and use only `0.x.y` versions in this phase. Create a tag such as `v0.1.0` and push it; the `release.yml` workflow builds the distribution and publishes it to PyPI via Trusted Publishing (OIDC, environment `pypi`). No persistent PyPI API tokens are used.
