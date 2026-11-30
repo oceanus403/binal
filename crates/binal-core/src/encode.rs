@@ -904,7 +904,7 @@ impl<'p> Encoder<'p> {
                         self.cur.w.align();
                     }
                     let start = self.cur.w.pos;
-                    self.reserve(bits)?;
+                    self.cur.w.reserve(bits)?;
                     self.cur.patches.push(Patch {
                         frame: frame.clone(),
                         slot,
@@ -955,16 +955,6 @@ impl<'p> Encoder<'p> {
             }
             layout.push((path, origin + start, origin + self.cur.w.pos));
         }
-    }
-
-    fn reserve(&mut self, bits: u64) -> Result<(), Error> {
-        let mut remaining = bits;
-        while remaining > 0 {
-            let chunk = remaining.min(128) as u32;
-            self.cur.w.write_bits(0, chunk)?;
-            remaining -= chunk as u64;
-        }
-        Ok(())
     }
 
     fn set_computed(&self, frame: &FrameRef<'p>, slot: usize, v: Value) -> Result<(), Error> {
@@ -1500,7 +1490,7 @@ impl<'p> Encoder<'p> {
             self.cur.w.align();
         }
         let start_bit = self.cur.w.pos;
-        self.reserve(node.storage.bits as u64)?;
+        self.cur.w.reserve(node.storage.bits as u64)?;
         self.cur.pointers.push(PointerPatch {
             start_bit,
             storage: node.storage,
@@ -1862,7 +1852,7 @@ impl<'p> Encoder<'p> {
                     self.cur.w.align();
                     let at = self.cur.w.pos;
                     let saved_order = self.cur.w.bit_order;
-                    self.reserve(bits)?;
+                    self.cur.w.reserve(bits)?;
                     let start = self.cur.w.byte_pos();
                     self.encode_node(inner, value, frame, index, order)?;
                     self.cur.w.align();
@@ -2120,8 +2110,7 @@ impl<'p> Encoder<'p> {
         scratch.cur.w.bit_order = bit_order;
         scratch.cur.w.pos = at % 8;
         scratch.encode_node(node, value, frame, None, order)?;
-        self.copy_bits(at, &scratch.cur.w, bit_order);
-        Ok(())
+        self.copy_bits(at, &scratch.cur.w, bit_order)
     }
 
     fn write_int_over(
@@ -2136,12 +2125,11 @@ impl<'p> Encoder<'p> {
         scratch.cur.w.bit_order = bit_order;
         scratch.cur.w.pos = at % 8;
         scratch.write_int(t, value, order)?;
-        self.copy_bits(at, &scratch.cur.w, bit_order);
-        Ok(())
+        self.copy_bits(at, &scratch.cur.w, bit_order)
     }
 
     /// Copy what `scratch` wrote (from bit `at % 8`) over bits reserved at `at`.
-    fn copy_bits(&mut self, at: u64, scratch: &Writer, bit_order: BitOrder) {
+    fn copy_bits(&mut self, at: u64, scratch: &Writer, bit_order: BitOrder) -> Result<(), Error> {
         let bits = scratch.pos - at % 8;
         let src = &scratch.buf;
         for bit in 0..bits {
@@ -2154,6 +2142,16 @@ impl<'p> Encoder<'p> {
                 }
             };
             let set = src[(s / 8) as usize] & mask_of(s) != 0;
+            let byte = &self.cur.w.buf[(d / 8) as usize];
+            if (*byte & mask_of(d) != 0) == set {
+                continue;
+            }
+            if self.cur.w.is_shared((d / 8) as usize) {
+                return Err(constraint(
+                    "a computed value or reference changes, and it shares bytes with another value",
+                )
+                .at(d / 8));
+            }
             let byte = &mut self.cur.w.buf[(d / 8) as usize];
             if set {
                 *byte |= mask_of(d);
@@ -2161,6 +2159,7 @@ impl<'p> Encoder<'p> {
                 *byte &= !mask_of(d);
             }
         }
+        Ok(())
     }
 
     /// Append every allocated field after all data written so far.
@@ -2292,7 +2291,10 @@ impl<'p> Encoder<'p> {
                 bit_order,
                 Order(order),
             )
-            .map_err(|_| {
+            .map_err(|e| {
+                if e.offset.is_some() {
+                    return e;
+                }
                 wrong(format!(
                     "the object's address {address} does not fit the reference's {}-bit storage",
                     storage.bits

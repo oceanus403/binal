@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside values with a varint length prefix, and varints stored in a
   longer form than needed. The first two were errors, and the last were
   shortened.
+- Encoding an unedited document no longer moves an object that overlaps
+  a reference or a computed field. An edit that would change bytes they
+  share is an error.
 - Encoding a value with a varint length prefix no longer panics when a
   type argument in it reads the bytes of an earlier field.
 - A schema that ends in a backslash inside a string literal is an error;

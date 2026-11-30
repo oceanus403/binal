@@ -156,6 +156,11 @@ pub(crate) struct Writer {
     /// The first bit written since this was last reset (see [`Reader::first`]).
     pub first: Option<u64>,
     max_size: u64,
+    /// How many bytes were there to begin with.
+    base: usize,
+    /// Over original bytes, for each of them: how often it was reserved
+    /// (from 2 up, in steps of 2), and whether it was written again (1).
+    marks: Vec<u8>,
     /// While a trial write is in progress: the original contents of each
     /// byte changed, so the trial can be undone.
     journal: Option<Journal>,
@@ -166,7 +171,7 @@ struct Journal {
     pos: u64,
     bit_order: BitOrder,
     first: Option<u64>,
-    changed: Vec<(usize, u8, u8)>,
+    changed: Vec<(usize, u8, u8, u8)>,
 }
 
 impl Writer {
@@ -178,6 +183,8 @@ impl Writer {
             bit_order: BitOrder::Msb,
             first: None,
             max_size,
+            base: 0,
+            marks: Vec::new(),
             journal: None,
         }
     }
@@ -217,10 +224,13 @@ impl Writer {
     /// Undo every write since [`Writer::begin_trial`].
     pub fn rollback_trial(&mut self) {
         let j = self.journal.take().expect("a trial is in progress");
-        for &(i, byte, claimed) in j.changed.iter().rev() {
+        for &(i, byte, claimed, mark) in j.changed.iter().rev() {
             if i < j.len {
                 self.buf[i] = byte;
                 self.claimed[i] = claimed;
+                if let Some(m) = self.marks.get_mut(i) {
+                    *m = mark;
+                }
             }
         }
         self.buf.truncate(j.len);
@@ -234,7 +244,8 @@ impl Writer {
         if let Some(j) = &mut self.journal
             && i < j.len
         {
-            j.changed.push((i, self.buf[i], self.claimed[i]));
+            let mark = self.marks.get(i).copied().unwrap_or(0);
+            j.changed.push((i, self.buf[i], self.claimed[i], mark));
         }
     }
 
@@ -286,6 +297,11 @@ impl Writer {
             if *c != 0 && (*d ^ b) & *c != 0 {
                 return Err(Self::conflict(start + i as u64));
             }
+            if *c != 0
+                && let Some(m) = self.marks.get_mut(s + i)
+            {
+                *m |= 1;
+            }
             *d = b;
             *c = 0xff;
         }
@@ -319,6 +335,11 @@ impl Writer {
             if *c & mask != 0 && (*d ^ bits) & *c & mask != 0 {
                 return Err(Self::conflict(index as u64));
             }
+            if *c & mask != 0
+                && let Some(m) = self.marks.get_mut(index)
+            {
+                *m |= 1;
+            }
             *d = (*d & !mask) | bits;
             *c |= mask;
             self.pos += take as u64;
@@ -328,13 +349,47 @@ impl Writer {
     }
 
     /// A writer over existing bytes: gaps keep their original contents.
-    pub fn over(base: Vec<u8>, max_size: u64) -> Self {
-        let claimed = vec![0; base.len()];
+    pub fn over(original: Vec<u8>, max_size: u64) -> Self {
+        let claimed = vec![0; original.len()];
+        let base = original.len();
         Writer {
-            buf: base,
+            buf: original,
             claimed,
+            marks: vec![0; base],
+            base,
             ..Writer::new(max_size)
         }
+    }
+
+    /// Write `width` bits to be decided later: the original ones, where
+    /// there are any, as other values may share them.
+    pub fn reserve(&mut self, width: u64) -> Result<(), Error> {
+        let end = self.pos + width;
+        while self.pos < end {
+            let bit = (self.pos % 8) as u32;
+            let take = ((8 - bit) as u64).min(end - self.pos) as u32;
+            let byte = match self.buf.get((self.pos / 8) as usize) {
+                Some(b) if self.pos / 8 < self.base as u64 => *b,
+                _ => 0,
+            };
+            let shift = match self.bit_order {
+                BitOrder::Msb => 8 - bit - take,
+                BitOrder::Lsb => bit,
+            };
+            let mask = ((1u16 << take) - 1) as u8;
+            let index = (self.pos / 8) as usize;
+            self.write_bits(((byte >> shift) & mask) as u128, take)?;
+            if let Some(m) = self.marks.get_mut(index) {
+                *m = m.saturating_add(2);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the reserved byte `i` also holds a value that is final.
+    /// Two reservations are not: they are filled in to agree.
+    pub fn is_shared(&self, i: usize) -> bool {
+        self.marks.get(i).is_some_and(|m| m & 1 != 0 && *m < 4)
     }
 
     /// Drop the bytes after the last one written.

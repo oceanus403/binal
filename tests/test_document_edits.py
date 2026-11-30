@@ -21,6 +21,7 @@ from binal import (
     UInt8,
     UInt16,
     UInt32,
+    ValidationError,
     When,
 )
 
@@ -166,3 +167,22 @@ def test_editing_an_object_that_overlaps_another_keeps_the_others_value():
     names = fmt.decode("Names", doc.encode())
     assert names["whole"] == {"text": "foobaz"}
     assert names["tail"] == {"text": "bar"}
+
+
+def test_an_object_that_overlaps_a_reference_stays_where_it_is():
+    fmt = Format("""
+    struct Root { a: ref(u8) Word, b: ref(u8) Word }
+    struct Word { value: u16be }
+    """)
+    data = bytes([1, 3, 9, 5, 6])  # `a` is the bytes of `b` and the next one
+    doc = fmt.open("Root", data)
+    assert doc.encode() == data
+
+    doc[doc.root["b"]] = {"value": 0x0102}
+    assert doc.encode() == bytes([1, 3, 9, 1, 2])
+
+    # Moving `b` would change the bytes `a` also covers.
+    doc[doc.root["b"]] = {"value": 0x0102}
+    doc.root = {"a": doc.root["a"], "b": {"value": 7}}
+    with pytest.raises(ValidationError, match="shares bytes"):
+        doc.encode()
