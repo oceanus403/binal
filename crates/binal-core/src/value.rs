@@ -259,7 +259,7 @@ pub struct StructValue {
     ty: Option<Arc<str>>,
 }
 
-// Cloning and dropping recurse once per level of nesting, which input
+// Cloning, comparing, and dropping recurse once per level of nesting, which input
 // decides: they grow the stack, as the decoder and encoder do.
 impl Clone for StructValue {
     fn clone(&self) -> Self {
@@ -285,7 +285,9 @@ impl Drop for StructValue {
 
 impl PartialEq for StructValue {
     fn eq(&self, other: &Self) -> bool {
-        self.fields.get() == other.fields.get()
+        stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
+            self.fields.get() == other.fields.get()
+        })
     }
 }
 
@@ -416,7 +418,7 @@ impl fmt::Display for Value {
                 }
                 f.write_str("]")
             }
-            Value::Struct(s) => {
+            Value::Struct(s) => stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
                 f.write_str("{")?;
                 for (i, (name, value)) in s.iter().enumerate() {
                     if i > 0 {
@@ -425,7 +427,7 @@ impl fmt::Display for Value {
                     write!(f, "{name}: {value}")?;
                 }
                 f.write_str("}")
-            }
+            }),
             Value::Enum(e) => match &e.variant {
                 Some(name) => write!(f, "{name}"),
                 None => write!(f, "{}", e.value),

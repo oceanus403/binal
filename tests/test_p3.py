@@ -7,6 +7,7 @@ import pytest
 from binal import (
     Array,
     BinaryModel,
+    DecodeError,
     Format,
     Limits,
     TaggedUnion,
@@ -154,6 +155,53 @@ def test_values_nested_thousands_deep_round_trip():
     decoded = fmt.decode("Node", data, limits=limits)
     again = fmt.encode("Node", decoded, limits=limits)
     assert again == data
+
+
+def test_equality_of_deeply_nested_values():
+    fmt = Format("""
+    struct Pair { a: Node, b: Node, same: u8 = a == b ? 1 : 0 }
+    struct Node { more: u8, next: Node if more == 1 }
+    """)
+    node = b"\x01" * 50_000 + b"\x00"
+    limits = Limits(max_nesting_depth=60_000)
+    pair = fmt.decode("Pair", node + node + b"\x01", limits=limits)
+    assert pair["same"] == 1
+
+
+LINKED = Format("struct Node { next: ref(u32le, null 0) Node }")
+
+
+def _linked_list(length: int) -> bytes:
+    nexts = [*range(4, 4 * length, 4), 0]
+    return b"".join(n.to_bytes(4, "little") for n in nexts)
+
+
+def test_expanding_references_counts_as_nesting():
+    LINKED.decode("Node", _linked_list(513))
+    for length in (514, 100_000):
+        with pytest.raises(DecodeError) as info:
+            LINKED.decode("Node", _linked_list(length))
+        assert info.value.reason == "Limit exceeded"
+
+
+def test_shared_objects_do_not_evade_the_nesting_limit():
+    # Each entry is expanded before the next, which points to it.
+    fmt = Format("""
+    struct Root { entries: [ref(u16le) Node; 3] }
+    struct Node { next: ref(u16le, null 0) Node }
+    """)
+    data = b"".join(n.to_bytes(2, "little") for n in (6, 8, 10, 0, 6, 8))
+    assert fmt.decode("Root", data, limits=Limits(max_nesting_depth=3))
+    with pytest.raises(DecodeError):
+        fmt.decode("Root", data, limits=Limits(max_nesting_depth=2))
+
+
+def test_long_chains_of_references_expand_under_a_raised_limit():
+    limits = Limits(max_nesting_depth=10_000)
+    value = LINKED.decode("Node", _linked_list(5000), limits=limits)
+    for _ in range(4999):
+        value = value["next"]
+    assert value == {"next": None}
 
 
 # A recursive list: the element type is a nested forward reference

@@ -1233,13 +1233,17 @@ impl<'p> Decoder<'p> {
         Ok(value)
     }
 
+    /// Replace the references in `value`, returning how many levels of
+    /// them were replaced one inside another. `expanded` holds each
+    /// finished object with its own count.
     fn expand_in_place(
         &mut self,
         value: &mut Value,
         stack: &mut Vec<usize>,
         budget: &mut u64,
-        expanded: &mut HashMap<usize, Value>,
-    ) -> Result<(), Error> {
+        expanded: &mut HashMap<usize, (Value, usize)>,
+    ) -> Result<usize, Error> {
+        let mut levels = 0;
         match value {
             Value::Ref(ObjectId(id)) => {
                 let id = self.resolve(*id)?;
@@ -1262,36 +1266,58 @@ impl<'p> Decoder<'p> {
                 *budget -= 1;
                 // A shared object is expanded once; later references copy
                 // the result.
-                if let Some(done) = expanded.get(&id) {
+                if let Some((done, levels)) = expanded.get(&id) {
+                    self.check_expansion(stack.len() + levels)?;
                     *value = done.clone();
-                    return Ok(());
+                    return Ok(*levels);
                 }
+                self.check_expansion(stack.len() + 1)?;
                 let Slot::Done(object) = &mut self.objects[id] else {
                     unreachable!("resolved")
                 };
                 let mut inner = std::mem::replace(&mut object.value, Value::None);
                 stack.push(id);
-                let result = self.expand_in_place(&mut inner, stack, budget, expanded);
+                let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
+                    self.expand_in_place(&mut inner, stack, budget, expanded)
+                });
                 stack.pop();
-                result?;
-                expanded.insert(id, inner.clone());
-                *value = inner;
+                levels = result? + 1;
+                // The clone shares its fields, so the object around this
+                // one copies it in constant time.
+                *value = inner.clone();
+                expanded.insert(id, (value.clone(), levels));
             }
             Value::Array(items) => {
                 // Only elements that can hold references are visited, so
                 // an array of scalars is neither copied nor walked.
                 if items.iter().any(may_hold_refs) {
                     for item in Arc::make_mut(items).iter_mut() {
-                        self.expand_in_place(item, stack, budget, expanded)?;
+                        levels = levels.max(self.expand_in_place(item, stack, budget, expanded)?);
                     }
                 }
             }
             Value::Struct(s) => {
                 for item in s.values_mut() {
-                    self.expand_in_place(item, stack, budget, expanded)?;
+                    let inner = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
+                        self.expand_in_place(item, stack, budget, expanded)
+                    })?;
+                    levels = levels.max(inner);
                 }
             }
             _ => {}
+        }
+        Ok(levels)
+    }
+
+    /// Objects nested by expanding references count as nesting, as
+    /// structs inside structs do.
+    fn check_expansion(&self, levels: usize) -> Result<(), Error> {
+        if levels as u64 > self.limits.max_nesting_depth as u64 {
+            return Err(err(ErrorKind::Limit {
+                limit: "max_nesting_depth",
+                max: self.limits.max_nesting_depth as u64,
+                actual: levels as u64,
+            }));
         }
         Ok(())
     }

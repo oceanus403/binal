@@ -15,6 +15,7 @@ use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 
 use crate::compile::{CExpr, Tree};
+use crate::decode::{STACK_GROWTH, STACK_RED_ZONE};
 use crate::error::ErrorKind;
 use crate::schema::{BinaryOp, Builtin, UnaryOp};
 use crate::value::Value;
@@ -538,9 +539,11 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         }
         (Value::Struct(x), Value::Struct(y)) => {
             x.len() == y.len()
-                && x.iter()
-                    .zip(y.iter())
-                    .all(|((n1, v1), (n2, v2))| n1 == n2 && values_equal(v1, v2))
+                && stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || {
+                    x.iter()
+                        .zip(y.iter())
+                        .all(|((n1, v1), (n2, v2))| n1 == n2 && values_equal(v1, v2))
+                })
         }
         _ => match (a.as_int(), b.as_int()) {
             (Some(x), Some(y)) => x == y,

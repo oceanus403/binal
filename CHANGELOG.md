@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Decoding a long chain of references no longer overflows the stack,
+  which a small input could use to end the process. Objects nested by
+  expanding references now count toward `max_nesting_depth`; open a
+  document to read longer chains.
+- Comparing deeply nested values no longer overflows the
+  stack.
 - Encoding nested structs takes time proportional to their depth; it
   grew with the square of the depth. Only the first clone of a `StructValue`
   copies its fields; later ones share them.
