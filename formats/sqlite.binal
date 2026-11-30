@@ -8,6 +8,11 @@
 // Covered: table and index b-trees, including payloads larger than a
 // page, whose tail continues in a chain of overflow pages: the record
 // is gathered from the bytes in the page and the chain.
+//
+// A skeleton. Not covered: the freelist, pointer-map and lock-byte
+// pages, the write-ahead log, UTF-16 text, and SQL. The page count and
+// free space are not updated, so an edited database may not be valid to
+// SQLite.
 
 struct Database {
     byte_order big,

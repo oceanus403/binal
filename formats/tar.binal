@@ -4,6 +4,9 @@
 // 512-byte blocks. Numbers are ASCII octal. The archive ends with zero
 // blocks: the first is read as a member with an empty name, the rest
 // must be zeros. The header checksum is not verified.
+//
+// A skeleton. Not covered: pax and GNU extensions, base-256 numbers,
+// and sparse files. The size and checksum are not recomputed.
 
 struct Tar {
     members: [Member; until it.name == b""],

@@ -4,6 +4,9 @@
 // to the trailer: extensions and images. Their data comes in sub-blocks
 // of up to 255 bytes, ended by an empty one. Image data stays
 // LZW-compressed.
+//
+// A skeleton. Not covered: colors, pixels, and the fields inside
+// extensions.
 
 struct Gif {
     byte_order little,

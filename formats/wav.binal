@@ -2,6 +2,9 @@
 //
 // A RIFF container of chunks, each padded to an even size. The format
 // chunk is read; the samples and any other chunk stay bytes.
+//
+// A skeleton. Not covered: samples as numbers, the extensible format's
+// fields, and RF64 and other 64-bit variants.
 
 struct Wav {
     byte_order little,

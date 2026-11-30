@@ -38,13 +38,36 @@ offset counts from the start of the input.
 
 The repository's
 [`formats/`](https://github.com/oceanus403/binal/tree/main/formats)
-directory holds schemas for real file formats: ELF, ZIP, PCAPNG, TIFF,
-MP4, SQLite, PNG, GIF, WAV, tar, and gzip. Each decodes and re-encodes
-its sample files byte for byte, and they show how the language handles
-offsets, checksums, compression, and nested containers.
+directory holds skeleton schemas of real formats. They show the language
+at work and test it; they are not parsers for those formats. Most are
+under 100 lines, describe the headers and pointers, and leave the harder
+tables as bytes. They are tested on small fixtures, so expect files from
+elsewhere to use features they lack. They are in the repository, not in
+the installed package.
+
+| Schema | Describes | Left as bytes | Rejected or ignored |
+|---|---|---|---|
+| `elf` | File, program, and section headers; section names | All section contents: symbols, relocations, dynamic entries, notes | Extended section numbering |
+| `zip` | End record, central directory, local files | Compressed data, extra fields | ZIP64, encryption, data descriptors, methods other than stored and deflate |
+| `pcapng` | Section header, interface and enhanced packet blocks | Other blocks, option values, packets | Further sections |
+| `tiff` | Directories and their entries | Entry values | Image data, sub-directories, BigTIFF |
+| `mp4` | The box tree, `mvhd`, `mdhd`, `hdlr`, `stsz`, `elst` | Every other box, including the other sample tables and fragments | |
+| `sqlite` | Header, table and index b-trees, records, overflow chains | | Freelist, pointer maps, WAL, UTF-16 |
+| `png` | Chunks with their CRCs, `IHDR`, `tEXt` | Every other chunk, including image data | |
+| `gif` | Screen, image, and extension framing | Color tables, image data, extension contents | |
+| `wav` | Chunks, `fmt` | Samples, the extensible fields, other chunks | RF64, RIFX |
+| `tar` | ustar headers | Contents, pax records | GNU extensions, the header checksum |
+| `gzip` | One member, its CRC and size | Compressed data | Further members, the header CRC |
+
+Many of them store sizes, counts, and checksums as plain fields, so an
+edit can leave a file that other programs reject. Bytes a schema does
+not describe survive only when you edit a [document](#documents) or
+encode over the original.
 
 ```python
 from pathlib import Path
+
+from binal import Format
 
 png = Format.load("formats/png.binal")
 image = png.decode("Png", Path("image.png").read_bytes())

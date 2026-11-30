@@ -7,6 +7,9 @@
 // specification requires. Image data lives at positions given by entry
 // values (strip offsets), which the schema does not interpret: encode
 // over the original file to keep it.
+//
+// A skeleton. Not covered: the meaning of tags, values as numbers, and
+// image data.
 
 struct Tiff {
     order: bytes size 2 where order == b"II" || order == b"MM",

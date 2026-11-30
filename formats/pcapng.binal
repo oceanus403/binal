@@ -5,6 +5,10 @@
 // after the block length, so it is read ahead (at offset 8) before the
 // length is read in the right order. One section per file: a second
 // Section Header Block is reported rather than misread.
+//
+// A skeleton. Not covered: blocks other than interface description and
+// enhanced packet, and the meaning of options, which stay bytes; files
+// with more than one section.
 
 struct Pcapng {
     section: Section,

@@ -4,6 +4,10 @@
 // size, or 0 for "to the end of the file". Container boxes hold more
 // boxes; a few leaf boxes are decoded, and every other box keeps its
 // contents as bytes, so a file re-encodes exactly.
+//
+// A skeleton. Not covered: most boxes, including fragments and the
+// sample tables other than `stsz`, and media data, which stay bytes.
+// Box sizes and chunk offsets are not recomputed.
 
 struct Mp4 {
     byte_order big,

@@ -4,6 +4,10 @@
 // the last occurrence of its signature. It gives the central directory,
 // whose entries refer to each local file record. Every file's contents
 // are checked against their CRC-32, inflating deflated (method 8) data.
+//
+// A skeleton. Not covered: data descriptors, methods other than stored
+// and deflate, split archives, and the fields inside `extra`. Sizes,
+// offsets, and CRCs are not recomputed.
 
 struct Zip {
     byte_order little,

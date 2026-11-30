@@ -4,6 +4,10 @@
 // of everything after them; program headers, section headers, section
 // contents, and section names are read at the positions the header and
 // section headers give.
+//
+// A skeleton. Not covered: symbols, relocations, dynamic and note
+// entries, and any other section's contents, which stay bytes. Sizes,
+// counts, and offsets are not recomputed.
 
 enum Class: u8 { elf32 = 1, elf64 = 2 }
 enum Data: u8 { little = 1, big = 2 }

@@ -3,6 +3,9 @@
 // A header with optional extra field, name, comment, and header CRC,
 // then DEFLATE data and a trailer: the CRC-32 and size of the
 // uncompressed data, both checked by inflating it.
+//
+// A skeleton. Not covered: more than one member. The header CRC is not
+// checked, and the CRC and size are checked, not recomputed.
 
 struct Gzip {
     byte_order little,

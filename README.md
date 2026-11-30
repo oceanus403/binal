@@ -43,7 +43,7 @@ decoding, validation, and layout from the same declaration.
 | [I/O](docs/content/docs/io.mdx) | File, buffer, stream, and asynchronous I/O, incremental parsing and partial decoding, sequences of records in one call |
 | [Validation](docs/content/docs/validation.mdx) | Field constraints, cross-field validation, and structured errors with field paths and byte offsets |
 | [Introspection](docs/content/docs/advanced/schema.mdx) | Static schema and runtime layout with field offsets and sizes |
-| [Formats and documents](docs/content/docs/advanced/documents.mdx) | `.binal` schemas run from Python, lossless editing that keeps unknown bytes, and [schemas for real formats](formats/) (ELF, ZIP, PCAPNG, TIFF, MP4, SQLite, PNG, GIF, WAV, tar, gzip) |
+| [Formats and documents](docs/content/docs/advanced/documents.mdx) | `.binal` schemas run from Python, lossless editing that keeps unknown bytes, and [skeleton schemas](docs/content/docs/advanced/documents.mdx#format-schemas) of common file formats |
 | [Portable schemas](docs/content/docs/advanced/portable-schemas.mdx) | A model's format exported as JSON for other languages and tools |
 | [Low-level I/O](docs/content/docs/api/io.mdx) | `BinaryReader` and `BinaryWriter` for ad-hoc formats and custom codecs |
 
@@ -182,11 +182,10 @@ document[second] = Node(7, None)
 document.encode()  # b"\x01\x02\x07\x00"
 ```
 
-### Edit real files
+### Edit a file
 
-A `.binal` schema describes a format as text. `formats/` has ELF, ZIP,
-PCAPNG, TIFF, MP4, SQLite, PNG, GIF, WAV, tar, and gzip. Here a PNG's
-title changes, and its length and CRC follow.
+A `.binal` schema describes a format as text. Here a PNG's title
+changes, and its length and CRC follow.
 
 ```python
 from pathlib import Path
@@ -201,6 +200,11 @@ for chunk in image["chunks"]:
         del chunk["length"], chunk["crc"]
 edited = png.encode("Png", image)
 ```
+
+The schemas in `formats/` are skeletons, not parsers for their formats:
+most describe headers and pointers, checked on small fixtures, and leave
+the harder tables as bytes. See
+[what each one leaves out](docs/content/docs/advanced/documents.mdx#format-schemas).
 
 ### Read it any way it arrives
 

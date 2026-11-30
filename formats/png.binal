@@ -3,6 +3,9 @@
 // A signature, then chunks up to IEND. Every chunk's CRC-32 covers its
 // type and data. The header and text chunks are read; other chunks,
 // including the compressed image data, are kept as bytes.
+//
+// A skeleton. Not covered: pixels, and chunks other than IHDR and tEXt,
+// which stay bytes.
 
 struct Png {
     byte_order big,
