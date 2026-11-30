@@ -1,0 +1,71 @@
+{
+  "name": "binal",
+  "scopeName": "source.binal",
+  "patterns": [
+    { "name": "comment.line.double-slash.binal", "match": "//.*$" },
+    {
+      "name": "string.quoted.double.binal",
+      "begin": "\\bb\"|\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.binal",
+          "match": "\\\\(?:[nrt0\\\\\"]|x[0-9A-Fa-f]{2})"
+        },
+        { "name": "invalid.illegal.escape.binal", "match": "\\\\." }
+      ]
+    },
+    {
+      "match": "\\b(struct|enum|type)\\s+([A-Za-z_]\\w*)",
+      "captures": {
+        "1": { "name": "keyword.declaration.binal" },
+        "2": { "name": "entity.name.type.binal" }
+      }
+    },
+    {
+      "match": "\\b(let)\\s+([A-Za-z_]\\w*)",
+      "captures": {
+        "1": { "name": "keyword.declaration.binal" },
+        "2": { "name": "variable.other.binal" }
+      }
+    },
+    {
+      "match": "(?<=^|[{(,])(\\s*)([A-Za-z_]\\w*)(?=\\s*:)",
+      "captures": { "2": { "name": "variable.other.member.binal" } }
+    },
+    {
+      "match": "(?<=\\.)[A-Za-z_]\\w*",
+      "name": "variable.other.member.binal"
+    },
+    {
+      "name": "constant.numeric.binal",
+      "match": "\\b(?:0x[0-9A-Fa-f_]+|0b[01_]+|0o[0-7_]+|[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?)?)\\b"
+    },
+    {
+      "name": "support.type.binal",
+      "match": "\\b(?:(?:[ui][1-9][0-9]*|f16|bf16|f32|f64)(?:le|be)?|bool|flag|bytes|str|int|any|space|uleb128|sleb128|vlq|zigzag(?:32|64)?|sqlite_varint|bits|sbits)\\b"
+    },
+    {
+      "name": "constant.language.binal",
+      "match": "\\b(?:true|false|little|big|msb|lsb|deflate|zlib|reverse)\\b"
+    },
+    { "name": "variable.language.binal", "match": "\\bit\\b" },
+    {
+      "name": "keyword.control.binal",
+      "match": "\\b(?:if|match|either|until|where|rest)\\b"
+    },
+    {
+      "name": "keyword.other.binal",
+      "match": "\\b(?:align|at|base|bit_order|body|byte_order|chained|follow|gather|host|in|intern|null|open|padded|prefix|ref|seek|size|terminated|unit|with)\\b"
+    },
+    {
+      "name": "support.function.binal",
+      "match": "\\b[a-z_][a-z0-9_]*(?=\\()"
+    },
+    { "name": "entity.name.type.binal", "match": "\\b[A-Z]\\w*\\b" },
+    {
+      "name": "keyword.operator.binal",
+      "match": "<<|>>|<=|>=|==|!=|&&|\\|\\||=>|[=+\\-*/%&|^~!<>?]"
+    }
+  ]
+}

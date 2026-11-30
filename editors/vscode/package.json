@@ -1,0 +1,49 @@
+{
+  "name": "binal",
+  "displayName": "binal",
+  "description": "Syntax highlighting and diagnostics for .binal schemas",
+  "version": "0.1.0",
+  "publisher": "nolantw",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/oceanus403/binal" },
+  "private": true,
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Programming Languages", "Linters"],
+  "main": "./extension.js",
+  "scripts": { "test": "node --test" },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Diagnostics run the binal command, so they need a trusted workspace.",
+      "restrictedConfigurations": ["binal.path"]
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "binal",
+        "aliases": ["binal"],
+        "extensions": [".binal"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "binal",
+        "scopeName": "source.binal",
+        "path": "./syntaxes/binal.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "binal",
+      "properties": {
+        "binal.path": {
+          "type": "string",
+          "default": "binal",
+          "scope": "machine-overridable",
+          "description": "The binal command that checks schemas."
+        }
+      }
+    }
+  }
+}

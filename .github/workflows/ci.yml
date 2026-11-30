@@ -14,6 +14,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: node --test
+        working-directory: editors/vscode
 
   # The oldest Rust the workspace declares (`rust-version`) must build it.
   msrv:

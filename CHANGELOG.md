@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of an input was read, and the bytes no field describes.
 - For data that does not decode, they and `binal decode` show the field
   it failed on, as the schema declares it, and the bytes of it.
+- `editors/vscode`: syntax highlighting and diagnostics for `.binal`
+  schemas in Visual Studio Code.
 
 ## [0.6.2] - 2026-11-30
 
