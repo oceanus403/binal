@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A checksum over a reference is computed from the address the reference
+  gets. It was computed before the address was known, so the encoded
+  data failed its own check.
 - A schema that ends in a backslash inside a string literal is an error;
   compiling it never returned. A malformed escape next to a non-ASCII
   character no longer panics when the error is rendered, and `\x` no

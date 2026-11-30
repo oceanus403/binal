@@ -379,6 +379,11 @@ impl Facts for Scope<'_, '_> {
             .patches
             .iter()
             .any(|p| !p.applied && p.start_bit < e && s < p.start_bit + p.bits)
+            || self
+                .level()
+                .pointers
+                .iter()
+                .any(|p| !p.applied && p.start_bit < e && s < p.start_bit + p.storage.bits as u64)
         {
             return Err(EvalError::Unresolved);
         }
