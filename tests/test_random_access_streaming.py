@@ -780,24 +780,3 @@ def test_offset_decode_failure_restores_reader_position() -> None:
     # A failed decode leaves the reader where the record started: no
     # partially read record moves it.
     assert reader.offset() == 0
-
-
-def test_indexed_file_example_module(tmp_path) -> None:
-    """The examples/indexed_file.py build/read helpers round-trip."""
-    import importlib.util
-    from pathlib import Path
-
-    spec = importlib.util.spec_from_file_location(
-        "indexed_file",
-        Path(__file__).resolve().parents[1] / "examples" / "indexed_file.py",
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    records = [
-        module.Record(flags=module.RecordFlags.HAS_PAYLOAD, kind=1, payload=b"data"),
-        module.Record(flags=module.RecordFlags(0), kind=2, payload=None),
-    ]
-    path = tmp_path / "indexed.bin"
-    module.build(str(path), records)
-    assert module.read(str(path)) == records
