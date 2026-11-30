@@ -95,6 +95,8 @@ struct EFrame<'p> {
     start: u64,
     /// The level (address space) the struct is written in.
     level: usize,
+    /// The struct's place in the document being encoded, if one is.
+    place: Option<SpaceKey>,
     /// The cursor's byte position before the member being written.
     cursor: u64,
     /// For each gathered space: its stored bytes, and how many of them
@@ -212,6 +214,10 @@ pub(crate) struct DocumentObjects {
     /// Where positioned fields were read, by value path.
     pub positions: std::collections::HashMap<SpaceKey, (u64, u64)>,
     pub contents: Vec<(Bytes, Bytes)>,
+    /// How far into each space its values and objects were read.
+    pub extents: Vec<u64>,
+    /// Varints stored in a longer form than needed, by value path.
+    pub long_varints: std::collections::HashMap<SpaceKey, Vec<(Value, Bytes)>>,
     /// By object id: the id of the object it is another reference to.
     pub canonical: Vec<usize>,
 }
@@ -276,7 +282,7 @@ pub(crate) struct Encoder<'p> {
     /// bit, end bit).
     pub layout: Option<Vec<(String, u64, u64)>>,
     objects: Vec<EObject>,
-    document: Option<DocumentObjects>,
+    document: Option<Rc<DocumentObjects>>,
     /// Document object id to allocated object.
     document_map: std::collections::HashMap<usize, usize>,
     /// The handle of the `space` field being written, for its node.
@@ -300,7 +306,7 @@ struct Scope<'a, 'p> {
 
 impl<'a, 'p> Scope<'a, 'p> {
     /// The level the frame's struct is written in.
-    fn level(&self) -> &'a Level<'p> {
+    fn level(&self) -> Option<&'a Level<'p>> {
         self.enc.level(self.frame.level)
     }
 }
@@ -359,7 +365,7 @@ impl Facts for Scope<'_, '_> {
                 return Ok(bits.div_ceil(8));
             }
             if let Some(frame) = self.frame_ref
-                && let Some(bytes) = self.enc.measure(&field.node, value, frame)
+                && let Some(bytes) = self.enc.measure(&field.node, slot, value, frame)
             {
                 return Ok(bytes);
             }
@@ -373,14 +379,13 @@ impl Facts for Scope<'_, '_> {
     }
     fn bytesof(&self, slot: usize) -> EvalResult<Bytes> {
         let (s, e) = self.frame.spans[slot].ok_or(EvalError::Unresolved)?;
+        let level = self.level().ok_or(EvalError::Unresolved)?;
         // Bytes still waiting for a patch are not final.
-        if self
-            .level()
+        if level
             .patches
             .iter()
             .any(|p| !p.applied && p.start_bit < e && s < p.start_bit + p.bits)
-            || self
-                .level()
+            || level
                 .pointers
                 .iter()
                 .any(|p| !p.applied && p.start_bit < e && s < p.start_bit + p.storage.bits as u64)
@@ -388,11 +393,11 @@ impl Facts for Scope<'_, '_> {
             return Err(EvalError::Unresolved);
         }
         Ok(Bytes::copy_from_slice(
-            &self.level().w.buf[(s / 8) as usize..e.div_ceil(8) as usize],
+            &level.w.buf[(s / 8) as usize..e.div_ceil(8) as usize],
         ))
     }
     fn input(&self) -> Option<&[u8]> {
-        self.level().finished.then_some(&self.level().w.buf[..])
+        self.level().filter(|l| l.finished).map(|l| &l.w.buf[..])
     }
     fn max_field_length(&self) -> u64 {
         self.enc.limits.max_field_length
@@ -457,13 +462,25 @@ impl<'p> Encoder<'p> {
     /// its own; `None` if that needs something not known yet. Sizes do
     /// not depend on byte order or on reserved values, so neither
     /// matters here.
-    fn measure(&self, node: &'p Node, value: &Value, frame: &FrameRef<'p>) -> Option<u64> {
+    fn measure(
+        &self,
+        node: &'p Node,
+        slot: usize,
+        value: &Value,
+        frame: &FrameRef<'p>,
+    ) -> Option<u64> {
         // A space's contents include objects allocated into it later.
         if self.measuring.get() >= 8 || contains_space(node) {
             return None;
         }
         self.measuring.set(self.measuring.get() + 1);
-        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
+        let mut scratch = self.scratch();
+        if let Some((owner, vpath)) = frame.borrow().place.clone() {
+            scratch.document = self.document.clone();
+            scratch.owner = owner;
+            scratch.vpath = vpath;
+            scratch.vpath.push(Seg::Field(slot as u32));
+        }
         scratch.measuring.set(self.measuring.get());
         scratch.cur.w.bit_order = self.cur.w.bit_order;
         let result = scratch.encode_node(node, value, frame, None, Order(Some(ByteOrder::Big)));
@@ -483,7 +500,7 @@ impl<'p> Encoder<'p> {
         let base = document.contents[0].0.to_vec();
         self.cur.w = Writer::over(base, self.limits.max_input_size);
         self.cur.doc_space = Some(0);
-        self.document = Some(document);
+        self.document = Some(Rc::new(document));
         self
     }
 
@@ -509,14 +526,13 @@ impl<'p> Encoder<'p> {
         self.cur.w.into_bytes()
     }
 
-    fn level(&self, id: usize) -> &Level<'p> {
+    /// The open level `id`; none in a scratch encoder, for a frame of
+    /// the encoder it belongs to.
+    fn level(&self, id: usize) -> Option<&Level<'p>> {
         if self.cur.id == id {
-            return &self.cur;
+            return Some(&self.cur);
         }
-        self.outer
-            .iter()
-            .find(|l| l.id == id)
-            .expect("a frame's level is open while the frame is in use")
+        self.outer.iter().find(|l| l.id == id)
     }
 
     /// Place everything allocated into the current space, fill in every
@@ -609,6 +625,7 @@ impl<'p> Encoder<'p> {
                         space_cells: Vec::new(),
                         start: self.cur.w.byte_pos(),
                         level: self.cur.id,
+                        place: None,
                         cursor: self.cur.w.byte_pos(),
                         gathers: Vec::new(),
                         plan: None,
@@ -686,6 +703,10 @@ impl<'p> Encoder<'p> {
                 .collect(),
             start: self.cur.w.byte_pos(),
             level: self.cur.id,
+            place: self
+                .document
+                .is_some()
+                .then(|| (self.owner, self.vpath.clone())),
             cursor: self.cur.w.byte_pos(),
             gathers: Vec::new(),
             plan: Some(plan),
@@ -698,9 +719,10 @@ impl<'p> Encoder<'p> {
                 if value.is_none() {
                     continue;
                 }
-                let data = self
-                    .gather_bytes(g, &value, &frame, inherited)
-                    .map_err(|e| e.within(&f.name))?;
+                self.vpath.push(Seg::Field(slot as u32));
+                let data = self.gather_bytes(g, &value, &frame, inherited);
+                self.vpath.pop();
+                let data = data.map_err(|e| e.within(&f.name))?;
                 frame.borrow_mut().gathers.push((slot, data, 0));
             }
         }
@@ -1014,7 +1036,17 @@ impl<'p> Encoder<'p> {
             },
             Node::VarInt(kind) => {
                 let bytes = scalar::varint_encode(value, *kind).map_err(wrong)?;
-                self.cur.w.write_bytes(&bytes)
+                let stored = self.document.as_ref().and_then(|d| {
+                    if d.long_varints.is_empty() {
+                        return None;
+                    }
+                    d.long_varints
+                        .get(&(self.owner, self.vpath.clone()))?
+                        .iter()
+                        .find(|(v, _)| values_equal(v, value))
+                        .map(|(_, stored)| stored.clone())
+                });
+                self.cur.w.write_bytes(stored.as_deref().unwrap_or(&bytes))
             }
             Node::Bytes => match value {
                 Value::Bytes(b) => self.write_limited(b),
@@ -1241,14 +1273,40 @@ impl<'p> Encoder<'p> {
         order: Order,
     ) -> Result<Vec<u8>, Error> {
         let args = self.eval_args(&g.args, frame, None)?;
-        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
-        scratch.cur.w.bit_order = self.cur.w.bit_order;
-        scratch.encode_type(g.target, args, value, order)?;
-        scratch.finish_level()?;
-        let bytes = scratch.into_bytes();
-        Ok(match g.codec {
-            None => bytes,
-            Some(codec) => crate::codec::encode(codec, &bytes),
+        let id = self.next_level;
+        self.next_level += 1;
+        let document = self.document.clone();
+        let original = document.as_ref().and_then(|d| {
+            let ds = *d.spaces.get(&(self.owner, self.vpath.clone()))?;
+            let (content, stored) = &d.contents[ds];
+            Some((ds, content, stored, d.extents[ds]))
+        });
+        let mut w = match original {
+            Some((_, content, ..)) => Writer::over(content.to_vec(), self.limits.max_input_size),
+            None => Writer::new(self.limits.max_input_size),
+        };
+        w.bit_order = self.cur.w.bit_order;
+        let mut level = Level::new(id, w, None);
+        level.doc_space = original.map(|(ds, ..)| ds);
+        let outer = std::mem::replace(&mut self.cur, level);
+        self.outer.push(outer);
+        let result = self
+            .encode_type(g.target, args, value, order)
+            .and_then(|()| self.finish_level());
+        let level = std::mem::replace(&mut self.cur, self.outer.pop().expect("pushed above"));
+        result?;
+        let mut w = level.w;
+        // A value that got shorter leaves nothing of its old end behind.
+        if let Some((_, content, _, extent)) = original
+            && extent == content.len() as u64
+        {
+            w.trim();
+        }
+        let bytes = w.into_bytes();
+        Ok(match (g.codec, original) {
+            (None, _) => bytes,
+            (Some(_), Some((_, content, stored, _))) if content[..] == bytes[..] => stored.to_vec(),
+            (Some(codec), _) => crate::codec::encode(codec, &bytes),
         })
     }
 
@@ -1684,6 +1742,58 @@ impl<'p> Encoder<'p> {
         self.cur.w.write_bytes(bytes)
     }
 
+    /// The size `inner` takes here, by encoding it into a space of its
+    /// own and undoing what that allocated.
+    fn measure_inner(
+        &mut self,
+        inner: &'p Node,
+        value: &Value,
+        frame: &FrameRef<'p>,
+        index: Option<u64>,
+        order: Order,
+    ) -> Result<u64, Error> {
+        let mut level = Level::new(
+            self.next_level,
+            Writer::new(self.limits.max_input_size),
+            None,
+        );
+        self.next_level += 1;
+        level.w.bit_order = self.cur.w.bit_order;
+        let cell = self.field_space.clone();
+        let objects = self.objects.len();
+        // Objects waiting for the space are placed in it when it is written.
+        let waiting: Vec<usize> = match &cell {
+            Some(_) => (0..objects)
+                .filter(|&i| self.objects[i].address.is_none())
+                .collect(),
+            None => Vec::new(),
+        };
+        let outer = std::mem::replace(&mut self.cur, level);
+        self.outer.push(outer);
+        let result = self.encode_node(inner, value, frame, index, order);
+        let level = std::mem::replace(&mut self.cur, self.outer.pop().expect("pushed above"));
+        self.objects.truncate(objects);
+        self.document_map.retain(|_, i| *i < objects);
+        for i in waiting {
+            self.objects[i].address = None;
+        }
+        if let Some(c) = &cell {
+            *c.borrow_mut() = SpaceState::NotYet;
+        }
+        self.field_space = cell;
+        result?;
+        Ok(level.w.byte_pos())
+    }
+
+    /// An encoder for a part of what this one encodes. Frames of this
+    /// one's levels have no bytes there.
+    fn scratch(&self) -> Encoder<'p> {
+        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
+        scratch.cur.id = self.next_level;
+        scratch.next_level = self.next_level + 1;
+        scratch
+    }
+
     fn encode_framed(
         &mut self,
         inner: &'p Node,
@@ -1761,17 +1871,13 @@ impl<'p> Encoder<'p> {
                 } else {
                     // A varint prefix's width depends on the length:
                     // measure the data first, then write both.
-                    let mut scratch =
-                        Encoder::new(self.prog, self.limits).with_host(self.host.clone());
-                    scratch.cur.w.bit_order = self.cur.w.bit_order;
-                    scratch.encode_node(inner, value, frame, index, order)?;
-                    scratch.apply_patches()?;
-                    let len = Value::Int(scratch.cur.w.buf.len() as i128);
+                    let size = self.measure_inner(inner, value, frame, index, order)?;
+                    let len = Value::Int(size as i128);
                     self.encode_node(prefix, &len, frame, index, order)?;
                     let start = self.cur.w.byte_pos();
                     self.encode_node(inner, value, frame, index, order)?;
                     self.cur.w.align();
-                    if self.cur.w.byte_pos() - start != scratch.cur.w.buf.len() as u64 {
+                    if self.cur.w.byte_pos() - start != size {
                         return Err(err(ErrorKind::Unsupported(
                             "the data's size depends on its position, which a varint length prefix cannot accommodate".into(),
                         )));
@@ -2010,7 +2116,7 @@ impl<'p> Encoder<'p> {
         order: Order,
         frame: &FrameRef<'p>,
     ) -> Result<(), Error> {
-        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
+        let mut scratch = self.scratch();
         scratch.cur.w.bit_order = bit_order;
         scratch.cur.w.pos = at % 8;
         scratch.encode_node(node, value, frame, None, order)?;
@@ -2026,7 +2132,7 @@ impl<'p> Encoder<'p> {
         bit_order: BitOrder,
         order: Order,
     ) -> Result<(), Error> {
-        let mut scratch = Encoder::new(self.prog, self.limits).with_host(self.host.clone());
+        let mut scratch = self.scratch();
         scratch.cur.w.bit_order = bit_order;
         scratch.cur.w.pos = at % 8;
         scratch.write_int(t, value, order)?;

@@ -72,6 +72,9 @@ pub(crate) struct Decoder<'p> {
     /// Where each positioned field was read: (start, size) in bytes, by
     /// its value path.
     positions: HashMap<SpaceKey, (u64, u64)>,
+    /// Varints stored in a longer form than needed, by value path. Kept
+    /// only for a document, to encode them as they were.
+    pub long_varints: Option<HashMap<SpaceKey, Vec<(Value, Bytes)>>>,
 }
 
 /// What a value path is relative to.
@@ -367,6 +370,7 @@ impl<'p> Decoder<'p> {
             space_keys: vec![(Owner::Root, Vec::new())],
             stored: vec![root_input],
             positions: HashMap::new(),
+            long_varints: None,
         }
     }
 
@@ -377,6 +381,11 @@ impl<'p> Decoder<'p> {
     pub fn with_host(mut self, host: Option<Arc<dyn Host>>) -> Self {
         self.host = host;
         self
+    }
+
+    /// How far into a space its values and objects were read.
+    pub fn space_extent(&self, id: usize) -> u64 {
+        self.extents[id]
     }
 
     pub fn space_count(&self) -> usize {
@@ -779,6 +788,14 @@ impl<'p> Decoder<'p> {
                 {
                     Some((v, len)) => {
                         r.take(len as u64)?;
+                        if len > 1
+                            && let Some(long) = &mut self.long_varints
+                            && scalar::varint_encode(&v, *kind).is_ok_and(|b| b.len() != len)
+                        {
+                            long.entry((self.owner, self.path.clone()))
+                                .or_default()
+                                .push((v.clone(), self.input.slice(start..start + len)));
+                        }
                         v
                     }
                     None => {
@@ -969,17 +986,18 @@ impl<'p> Decoder<'p> {
         }
         let size = data.len() as u64;
         let at = r.byte_pos();
+        let stored = Bytes::from(data);
         let data = match g.codec {
-            None => Bytes::from(data),
+            None => stored.clone(),
             Some(codec) => Bytes::from(
-                crate::codec::decode(codec, &data, self.limits.max_input_size)
+                crate::codec::decode(codec, &stored, self.limits.max_input_size)
                     .map_err(|m| invalid(m).at(at))?,
             ),
         };
         let args = self.eval_args(&g.args, frame, None)?;
         let id = self.spaces.len();
         self.spaces.push(data.clone());
-        self.stored.push(data.clone());
+        self.stored.push(stored);
         self.space_keys.push((self.owner, self.path.clone()));
         self.extents.push(0);
         let outer = (std::mem::replace(&mut self.input, data), self.space);

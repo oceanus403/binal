@@ -337,6 +337,17 @@ impl Writer {
         }
     }
 
+    /// Drop the bytes after the last one written.
+    pub fn trim(&mut self) {
+        let end = self
+            .claimed
+            .iter()
+            .rposition(|c| *c != 0)
+            .map_or(0, |i| i + 1);
+        self.buf.truncate(end);
+        self.claimed.truncate(end);
+    }
+
     /// The written bytes; gaps nothing was written to are zero (or, for
     /// a writer made with [`Writer::over`], the original bytes).
     pub fn into_bytes(self) -> Vec<u8> {

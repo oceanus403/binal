@@ -109,3 +109,8 @@ schema does not describe are kept. Objects and positioned data stay
 where they were read while they still fit; an object that grew, or a
 new one, is appended, and every reference, size, and count that
 depends on it is recomputed.
+
+An object that overlaps another keeps its own value: if an edit makes
+them disagree on a shared byte, one of them is appended and its
+references follow. Editing `"foobar"` in a string table that stores
+`"bar"` as its end leaves `"bar"` as it was. To change both, set both.

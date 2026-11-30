@@ -212,7 +212,7 @@ impl<'p> Entry<'p> {
     /// replaced by their objects; returns it and how many bytes the value
     /// and its objects extend over.
     pub fn decode_prefix(&self, data: impl Into<Bytes>) -> Result<(Value, u64), Error> {
-        let mut doc = self.open(data)?;
+        let mut doc = self.read(data, false)?;
         let root = std::mem::replace(&mut doc.root, Value::None);
         let value = doc.decoder.take_expanded(root)?;
         doc.decoder.resolve_all()?;
@@ -225,7 +225,7 @@ impl<'p> Entry<'p> {
         &self,
         data: impl Into<Bytes>,
     ) -> Result<(Value, u64, Vec<FieldSpan>), Error> {
-        let mut doc = self.open(data)?;
+        let mut doc = self.read(data, false)?;
         let root = std::mem::replace(&mut doc.root, Value::None);
         let value = doc.decoder.take_expanded(root)?;
         doc.decoder.resolve_all()?;
@@ -245,9 +245,15 @@ impl<'p> Entry<'p> {
     /// Read the root value; the objects its references point to are read
     /// when asked for, through the [`Document`].
     pub fn open(&self, data: impl Into<Bytes>) -> Result<Document<'p>, Error> {
+        self.read(data, true)
+    }
+
+    /// Read the root value, to be edited and encoded again or only read.
+    fn read(&self, data: impl Into<Bytes>, editable: bool) -> Result<Document<'p>, Error> {
         self.check_args(Phase::Decode)?;
         let mut decoder = decode::Decoder::new(self.program, data.into(), self.limits)
             .with_host(self.host.clone());
+        decoder.long_varints = editable.then(Default::default);
         let root = decoder.decode_root(self.id, self.args.clone())?;
         Ok(Document { decoder, root })
     }
@@ -317,13 +323,17 @@ impl<'p> Entry<'p> {
                 (content.clone(), stored.clone())
             })
             .collect();
+        let extents = (0..d.space_count()).map(|i| d.space_extent(i)).collect();
         let positions = d.positions().clone();
+        let long_varints = d.long_varints.clone().unwrap_or_default();
         let document_objects = encode::DocumentObjects {
             objects,
             canonical,
             spaces,
             positions,
             contents,
+            extents,
+            long_varints,
         };
         let mut encoder = encode::Encoder::new(self.program, self.limits)
             .with_host(self.host.clone())
