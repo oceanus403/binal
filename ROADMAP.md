@@ -19,19 +19,7 @@ correctness first, then completeness, then performance.
 - **Schema evolution.** Versioned schemas with explicit, checked
   migrations between versions.
 
-## Tooling
-
-- **Schema diagnostics.** Explain a decode failure against the schema:
-  the field, the bytes read, and the rule that failed.
-- **Layout inspection.** Render where every field and object of a file
-  lies, including allocated objects and address spaces.
-- **Editor support** for `.binal` schemas: syntax highlighting and
-  diagnostics.
-
 ## Quality
 
-- **Coverage-guided fuzzing** of every format schema and of the schema
-  parser.
 - **Cross-language conformance suite.** Shared fixtures and expected
   values that every binding must pass.
-- **Performance regression tracking** in continuous integration.

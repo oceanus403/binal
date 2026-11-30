@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `editors/vscode`: syntax highlighting and diagnostics for `.binal`
   schemas in Visual Studio Code.
 
+### Documentation
+
+- The `.binal` schema language has a page, as does inspection. The front
+  page lists what a format can need, and examples use real protocols and
+  file formats.
+- Links between pages work on the published site.
+
 ## [0.6.2] - 2026-11-30
 
 ### Fixed
