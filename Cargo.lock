@@ -90,7 +90,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "binal-cli"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "binal-core",
  "bytes",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "binal-core"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "adler2",
  "bytes",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "binal-python"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "binal-core",
  "bytes",
