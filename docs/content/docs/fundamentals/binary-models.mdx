@@ -6,24 +6,35 @@ description: Define models with BinaryModel
 A binary model is a Python class:
 
 ```python
-from binal import BinaryModel, Float32, UInt32
+from typing import Annotated
+
+from binal import Array, BinaryModel, Float64, UInt16, UInt32
 
 
-class Point(BinaryModel, byte_order="big"):
-    id: UInt32
-    x: Float32
-    y: Float32
-    z: Float32
+class Position(BinaryModel, byte_order="big"):
+    latitude: Float64
+    longitude: Float64
 
 
-point = Point(id=1, x=1.0, y=2.0, z=3.0)
-data = point.encode()
-Point.decode(data)
-Point.fixed_size()  # 16
-point.encoded_size()  # 16
+class Track(BinaryModel, byte_order="big"):
+    vehicle: UInt32
+    start: Position
+    points: Annotated[list[Position], Array(count_prefix=UInt16)]
+
+
+track = Track(
+    vehicle=1042,
+    start=Position(25.0339, 121.5645),
+    points=[Position(25.0340, 121.5650), Position(25.0342, 121.5657)],
+)
+data = track.encode()
+assert Track.decode(data) == track
+Position.fixed_size()  # 16
+Track.fixed_size()  # None: it depends on the number of points
+track.encoded_size()  # 54
 ```
 
-Models are independently usable and naturally composable: a model can contain other models as fields.
+A model is used on its own or as a field of another, as `Position` is here.
 
 Byte order is declared per model with `byte_order="big"` or `byte_order="little"`.
 
@@ -41,7 +52,7 @@ from binal import BinaryModel, Const, LengthOf, Sized, UInt8, UInt16, When
 
 
 class Packet(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"BINA")] = field(init=False)
+    magic: Annotated[bytes, Const(b"PKT1")] = field(init=False)
     length: Annotated[UInt16, LengthOf("payload")] = field(init=False)
     payload: Annotated[bytes, Sized("length")]
 
@@ -52,12 +63,12 @@ Packet(payload=b"hi", unknown=1)  # type error: unknown parameter
 Packet()  # type error: payload is required
 
 
-class Maybe(BinaryModel, byte_order="big"):
-    has_extra: UInt8
-    extra: Annotated[UInt16 | None, When("has_extra", equals=1)] = None
+class Reply(BinaryModel, byte_order="big"):
+    failed: UInt8
+    error: Annotated[UInt16 | None, When("failed", equals=1)] = None
 
 
-Maybe(has_extra=0)  # extra defaults to None, absent on the wire
+Reply(failed=0)  # error defaults to None, absent on the wire
 ```
 
 ## Nested models and order precedence

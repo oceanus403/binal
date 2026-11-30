@@ -1,1 +1,7 @@
-{ "pages": ["index", "installation", "quick-start"], "title": "Getting Started" }
+{
+  "pages": [
+    "installation",
+    "quick-start"
+  ],
+  "title": "Getting Started"
+}

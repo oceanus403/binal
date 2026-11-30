@@ -35,7 +35,7 @@ Record.decode(b"\x01", context={"flags": RecordFlags(0)})
 A missing context field raises `ValidationError` before any byte is read:
 
 ```python
-Record.decode(b"\x01abcd")  # ValidationError: Missing required context field 'flags'
+Record.decode(b"\x01abcd")  # ValidationError: Missing context value for 'flags'
 ```
 
 A context field takes a constructor argument, occupies zero bytes on the wire, and is not derived. It is an ordinary instance attribute, so validators read it as `self.flags` and `When` predicates read it from the scope like any other field.

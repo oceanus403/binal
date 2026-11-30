@@ -26,21 +26,26 @@ packet.encode()  # b'\x00\x05Hello'
 
 ## Computed sizes, counts, and offsets
 
-A size, count, offset, bit width, or alignment may be a literal, a field name, or a plain Python callable over the evaluation scope — the values decoded (or constructed) so far, in declaration order, plus context. `Sized`, `Array(count=...)`, `Offset`, `Align`, `Exact` / `Padded` length, and `Bits` width all accept `int | str | Callable[[EvalScope], int]`, and `When` predicates are unified onto the same scope. There is no separate expression language.
+A size, count, offset, bit width, or alignment may be a literal, a field name, or a plain Python callable over the evaluation scope — the values decoded (or constructed) so far, in declaration order, plus context. `Sized`, `Array(count=...)`, `Offset`, `Align`, `Padded` length, and `Bits` width all accept `int | str | Callable[[EvalScope], int]`, and `When` predicates are unified onto the same scope. There is no separate expression language.
 
 ```python
 from typing import Annotated
 
-from binal import Array, BinaryModel, Sized, UInt8, UInt16
+from binal import BinaryModel, Sized, UInt8, UInt16
 
 
-class Frame(BinaryModel, byte_order="big"):
-    length: UInt16
-    body: Annotated[bytes, Sized(lambda v: v["length"] - 4)]
-    tail: Annotated[list[UInt8], Array(count=lambda v: v["length"] % 3)]
+class Bitmap(BinaryModel, byte_order="little"):
+    width: UInt16
+    height: UInt16
+    bits_per_pixel: UInt8
+    # Each row is padded to a multiple of four bytes.
+    pixels: Annotated[
+        bytes,
+        Sized(lambda v: (v["width"] * v["bits_per_pixel"] + 31) // 32 * 4 * v["height"]),
+    ]
 
 
-Frame(length=7, body=b"abc", tail=[1]).encode()  # b'\x00\x07abc\x01'
+Bitmap(width=3, height=2, bits_per_pixel=24, pixels=bytes(24)).encoded_size()  # 29
 ```
 
 Evaluation order is declaration order: an expression may only read fields declared before the field that uses it, plus context fields (available from the start). The computed value is validated before anything acts on it: it must be a non-negative `int` (rejecting `bool`, `float`, `str`, `None`) and satisfy the resource limits (`max_collection_size` for counts, `max_field_length` for lengths) before allocation or looping. A computed count that disagrees with the list length on encode raises `ValidationError`. A computed offset is verified against the wire on decode and the target's actual position on encode.
@@ -57,20 +62,19 @@ from typing import Annotated
 from binal import BinaryModel, UInt8, UInt16, When
 
 
-class Maybe(BinaryModel, byte_order="big"):
-    has_extra: UInt8
-    extra: Annotated[UInt16 | None, When("has_extra", equals=1)]
-    total: UInt8
+class Connect(BinaryModel, byte_order="big"):
+    version: UInt8
+    has_keepalive: UInt8
+    keepalive: Annotated[UInt16 | None, When("has_keepalive", equals=1)]
+    # Sessions were added in version 5.
+    session: Annotated[
+        UInt16 | None, When(lambda v: v["version"] >= 5 and v["has_keepalive"] == 1)
+    ] = None
 
 
-class Compound(BinaryModel, byte_order="big"):
-    a: UInt8
-    b: UInt8
-    c: Annotated[UInt16 | None, When(lambda v: v["a"] == 1 and v["b"] == 2)]
-
-
-Maybe(has_extra=1, extra=7, total=3).encode()  # b'\x01\x00\x07\x03'
-Maybe(has_extra=0, extra=None, total=3).encode()  # b'\x00\x03'
+Connect(version=5, has_keepalive=1, keepalive=60, session=7).encode()
+# b'\x05\x01\x00\x3c\x00\x07'
+Connect(version=4, has_keepalive=0, keepalive=None).encode()  # b'\x04\x00'
 ```
 
 ## Constant fields
@@ -84,13 +88,13 @@ from typing import Annotated
 from binal import BinaryModel, Const, Prefixed, UInt8, UInt16
 
 
-class File(BinaryModel, byte_order="big"):
-    magic: Annotated[bytes, Const(b"BINA")] = field(init=False)
+class Snapshot(BinaryModel, byte_order="big"):
+    magic: Annotated[bytes, Const(b"SNAP")] = field(init=False)
     version: Annotated[UInt8, Const(1)] = field(init=False)
     body: Annotated[bytes, Prefixed(UInt16)]
 
 
-File(body=b"data").encode()  # b'BINA\x01\x00\x04data'
+Snapshot(body=b"data").encode()  # b'SNAP\x01\x00\x04data'
 ```
 
 ## Offsets
@@ -104,12 +108,13 @@ from typing import Annotated
 from binal import BinaryModel, Offset, Prefixed, UInt16
 
 
-class Packet(BinaryModel, byte_order="big"):
-    off: Annotated[UInt16, Offset("payload")] = field(init=False)
-    payload: Annotated[bytes, Prefixed(UInt16)]
+class Firmware(BinaryModel, byte_order="big"):
+    code_offset: Annotated[UInt16, Offset("code")] = field(init=False)
+    vendor: Annotated[str, Prefixed(UInt16)]
+    code: Annotated[bytes, Prefixed(UInt16)]
 
 
-Packet(payload=b"AB").encode()  # b'\x00\x02\x00\x02AB'
+Firmware(vendor="ACME", code=b"\x90\x90").code_offset  # 8
 ```
 
 ## Per-field byte order
@@ -122,12 +127,12 @@ from typing import Annotated
 from binal import BinaryModel, ByteOrder, UInt16, UInt32
 
 
-class Mixed(BinaryModel, byte_order="big"):
-    a: UInt16
-    b: Annotated[UInt32, ByteOrder("little")]
+class CaptureRecord(BinaryModel, byte_order="big"):
+    length: UInt16
+    timestamp: Annotated[UInt32, ByteOrder("little")]
 
 
-Mixed(a=1, b=2).encode()  # b'\x00\x01\x02\x00\x00\x00'
+CaptureRecord(length=1, timestamp=2).encode()  # b'\x00\x01\x02\x00\x00\x00'
 ```
 
 ## Discriminated unions
@@ -137,26 +142,32 @@ Mixed(a=1, b=2).encode()  # b'\x00\x01\x02\x00\x00\x00'
 ```python
 from typing import Annotated
 
-from binal import BinaryModel, TaggedUnion, UInt8, UInt16
+from binal import BinaryModel, IPv4, Prefixed, TaggedUnion, UInt8, UInt16
 
 
-class Circle(BinaryModel, byte_order="big"):
-    radius: UInt16
+class ConnectTo(BinaryModel, byte_order="big"):
+    address: IPv4
+    port: UInt16
 
 
-class Square(BinaryModel, byte_order="big"):
-    side: UInt16
+class Send(BinaryModel, byte_order="big"):
+    data: Annotated[bytes, Prefixed(UInt16)]
 
 
-class Shape(BinaryModel, byte_order="big"):
+class Command(BinaryModel, byte_order="big"):
     kind: UInt8
-    shape: Annotated[
-        Circle | Square,
-        TaggedUnion(discriminator="kind", variants={1: Circle, 2: Square}),
+    body: Annotated[
+        ConnectTo | Send,
+        TaggedUnion(discriminator="kind", variants={1: ConnectTo, 2: Send}),
     ]
 
 
-Shape(kind=2, shape=Square(side=5)).encode()  # b'\x02\x00\x05'
+Command(kind=2, body=Send(b"hi")).encode()  # b'\x02\x00\x02hi'
+match Command.decode(bytes.fromhex("01 c0a80001 01bb")).body:
+    case ConnectTo(address=address, port=port):
+        print(address, port)  # 192.168.0.1 443
+    case Send(data=data):
+        print(len(data))
 ```
 
 A union without `TaggedUnion` is untagged: decoding tries the member models in declaration order and keeps the first that decodes, rewinding after each failure, and raises `DecodeError` with the last member's error when none does. Encoding writes the member the value is an instance of. Order the members from the most to the least specific, since a permissive member listed first wins. On a stream whose length is not yet known, running out of input propagates instead of trying the next member.
@@ -191,17 +202,17 @@ A model can refer to itself, directly or through a list, to describe a recursive
 A model may define `__binal_validate__(self)` to check invariants spanning several fields. It runs after construction, after decode, and at the start of `encode()` — before any byte is written — and raises `ValidationError`. A model mutated into an invalid state after construction can no longer be encoded: a failed `encode()` writes nothing.
 
 ```python
-from binal import BinaryModel, UInt8, ValidationError
+from binal import BinaryModel, UInt16, ValidationError
 
 
-class Range(BinaryModel, byte_order="big"):
-    lo: UInt8
-    hi: UInt8
+class PortRange(BinaryModel, byte_order="big"):
+    first: UInt16
+    last: UInt16
 
     def __binal_validate__(self) -> None:
-        if self.lo > self.hi:
-            raise ValidationError("lo must be <= hi", path="Range")
+        if self.first > self.last:
+            raise ValidationError("first must be <= last", path="PortRange")
 
 
-Range(lo=5, hi=2)  # ValidationError
+PortRange(first=8080, last=80)  # ValidationError
 ```

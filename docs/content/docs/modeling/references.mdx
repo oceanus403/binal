@@ -46,6 +46,9 @@ field's other markers then describe the value, and its sizes may name
 earlier fields:
 
 ```python
+from binal import Prefixed, Sized, UInt16, UInt32
+
+
 class Entry(BinaryModel, byte_order="little"):
     count: UInt32
     data: Annotated[bytes, Ref(UInt32), Sized("count")]
@@ -117,6 +120,11 @@ chunk)` starts at the `Ref` field `chain`, takes each object's
 `None`.
 
 ```python
+from __future__ import annotations
+
+from binal import Follow, When
+
+
 class Link(BinaryModel, byte_order="big"):
     next: Annotated[Link | None, Ref(UInt8, null=0)]
     content: Annotated[bytes, Prefixed(UInt8)]

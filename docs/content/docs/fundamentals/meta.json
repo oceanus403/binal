@@ -1,1 +1,6 @@
-{ "pages": ["index", "binary-models"], "title": "Fundamentals" }
+{
+  "pages": [
+    "binary-models"
+  ],
+  "title": "Fundamentals"
+}

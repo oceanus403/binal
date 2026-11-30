@@ -4,7 +4,8 @@ description: Run .binal schemas from Python, and edit files losslessly
 ---
 
 A `Format` is a compiled schema, written in `.binal` text or portable
-JSON. It works with plain values: structs are `dict`s, enum values their
+JSON; [Schema Language](/docs/advanced/schema-language) describes the
+text. It works with plain values: structs are `dict`s, enum values their
 variant names, arrays `list`s.
 
 ```python
@@ -26,12 +27,12 @@ format of a model.
 Records stored back to back decode and encode in one call:
 
 ```python
-fmt = Format("struct S { a: u8, b: u16le }")
-data = fmt.encode_many("S", [{"a": 1, "b": 2}, {"a": 3, "b": 4}])
-fmt.decode_many("S", data)   # [{"a": 1, "b": 2}, {"a": 3, "b": 4}]
+log = Format("struct Sample { sensor: u8, value: u16le }")
+data = log.encode_many("Sample", [{"sensor": 1, "value": 2}, {"sensor": 3, "value": 4}])
+log.decode_many("Sample", data)   # [{"sensor": 1, "value": 2}, {"sensor": 3, "value": 4}]
 ```
 
-A failure's path starts with the record's index (`[1].b`), and its
+A failure's path starts with the record's index (`[1].value`), and its
 offset counts from the start of the input.
 
 ## Format schemas

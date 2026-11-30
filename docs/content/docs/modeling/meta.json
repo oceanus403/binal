@@ -1,1 +1,10 @@
-{"pages":["index","collections","bit-fields","dynamic-fields","references","context"],"title":"Modeling"}
+{
+  "pages": [
+    "collections",
+    "bit-fields",
+    "dynamic-fields",
+    "references",
+    "context"
+  ],
+  "title": "Modeling"
+}

@@ -43,7 +43,8 @@ decoding, validation, and layout from the same declaration.
 | [I/O](docs/content/docs/io.mdx) | File, buffer, stream, and asynchronous I/O, incremental parsing and partial decoding, sequences of records in one call |
 | [Validation](docs/content/docs/validation.mdx) | Field constraints, cross-field validation, and structured errors with field paths and byte offsets |
 | [Introspection](docs/content/docs/advanced/schema.mdx) | Static schema and runtime layout with field offsets and sizes |
-| [Formats and documents](docs/content/docs/advanced/documents.mdx) | `.binal` schemas run from Python, lossless editing that keeps unknown bytes, and [skeleton schemas](docs/content/docs/advanced/documents.mdx#format-schemas) of common file formats |
+| [Formats and documents](docs/content/docs/advanced/documents.mdx) | [`.binal` schemas](docs/content/docs/advanced/schema-language.mdx) run from Python, lossless editing that keeps unknown bytes, and [skeleton schemas](docs/content/docs/advanced/documents.mdx#format-schemas) of common file formats |
+| [Inspection](docs/content/docs/advanced/inspection.mdx) | Where every field and object of a file is, and why one does not decode, from Python or the `binal` command |
 | [Portable schemas](docs/content/docs/advanced/portable-schemas.mdx) | A model's format exported as JSON for other languages and tools |
 | [Low-level I/O](docs/content/docs/api/io.mdx) | `BinaryReader` and `BinaryWriter` for ad-hoc formats and custom codecs |
 

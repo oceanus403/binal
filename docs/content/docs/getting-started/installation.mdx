@@ -1,16 +1,38 @@
 ---
 title: Installation
-description: Install Binal
+description: Install binal
 ---
 
-Requires Python 3.13+.
+binal needs Python 3.13 or newer. Add it to a uv project:
 
 ```bash
 uv add binal
 ```
 
+To install it in an active Python environment:
+
 ```bash
 pip install binal
 ```
 
-Binal depends on two packages with prebuilt wheels for Linux, macOS, and Windows: [fastcrc](https://pypi.org/project/fastcrc/) for CRC checksums and [tibs](https://pypi.org/project/tibs/) for the bfloat16 and 8-bit float formats.
+It depends on two packages with prebuilt wheels for Linux, macOS, and Windows: [fastcrc](https://pypi.org/project/fastcrc/) for CRC checksums and [tibs](https://pypi.org/project/tibs/) for the bfloat16 and 8-bit float formats.
+
+## From source
+
+Building needs Rust 1.88 or newer:
+
+```bash
+git clone https://github.com/oceanus403/binal
+cd binal
+uv sync --locked
+```
+
+## The command-line tool
+
+The `binal` command checks, formats, and inspects `.binal` schemas and the files they describe. It is a separate program, built with Rust:
+
+```bash
+cargo install --git https://github.com/oceanus403/binal binal-cli
+```
+
+[Inspection](/docs/advanced/inspection#the-command-line) lists its commands.

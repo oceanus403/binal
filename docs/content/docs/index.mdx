@@ -1,44 +1,72 @@
 ---
-title: Binal
+title: binal
 description: Declarative binary modeling for Python.
 ---
 
-## Install
-
-binal supports Python 3.13 and newer. Add it to a uv project:
-
-```sh
-uv add binal
-```
-
-To install it in an active Python environment:
-
-```sh
-pip install binal
-```
-
-### Build from source
-
-Run these commands from the repository root with uv and Python 3.13 or newer.
-
-```sh
-uv sync --locked
-```
-
-## Encode a packet
+Describe a binary format once, as a Python class or as a `.binal` schema.
+Encoding, decoding, validation, checksums, layout, and error messages all
+come from that one description.
 
 ```python
+from dataclasses import field
 from typing import Annotated
 
-from binal import BinaryModel, Prefixed, UInt8, UInt16
+from binal import CRC32, BinaryModel, Checksum, LengthOf, Sized, UInt8, UInt16, UInt32
 
 
-class Packet(BinaryModel, byte_order="big"):
+class Frame(BinaryModel, byte_order="big"):
     version: UInt8
-    payload: Annotated[bytes, Prefixed(UInt16)]
+    length: Annotated[UInt16, LengthOf("payload")] = field(init=False)
+    payload: Annotated[bytes, Sized("length")]
+    crc: Annotated[UInt32, Checksum(CRC32, fields=("version", "length", "payload"))] = (
+        field(init=False)
+    )
 
 
-packet = Packet(version=1, payload=b"Hello")
-data = packet.encode()  # b"\x01\x00\x05Hello"
-print(Packet.decode(data))
+data = Frame(version=1, payload=b"Hello").encode()  # length and CRC are computed
+frame = Frame.decode(data)  # and verified
+frame.payload  # b'Hello'
 ```
+
+Start with the [quick start](/docs/getting-started/quick-start), or go
+straight to what your format needs.
+
+## Describe a format
+
+| Your format has | Use |
+|---|---|
+| Integers of any width, varints | [`UInt8` to `UInt128`, `Integer(12)`, `ULEB128`, `ZigZag`, `VLQ`](/docs/binary-types/integers) |
+| Floats, fixed point, decimals, BCD | [`Float16` to `Float128`, `BFloat16`, `FixedPoint`, `Decimal64DPD`, `BCD`](/docs/binary-types/numbers) |
+| Text and bytes | [`Sized`, `Padded`, `Prefixed`, `NullTerminated`, `Terminated`, `Greedy`](/docs/binary-types/strings) |
+| UUIDs, addresses, dates and times | [`UUID`, `GUID`, `IPv4`, `MAC`, `Timestamp`, `Duration`](/docs/binary-types/semantic) |
+| Flags and packed bits | [`BitModel`, `Bits`, enums and flags, fixed storage widths](/docs/modeling/bit-fields) |
+| Lists and tuples | [Fixed, counted, prefixed, terminated, greedy, and byte-bounded](/docs/modeling/collections) |
+| Lengths, counts, and sizes that depend on other fields | [`LengthOf`, `CountOf`, `Sized("length")`, or a Python callable](/docs/modeling/dynamic-fields) |
+| Optional parts and message types | [`When`, `TaggedUnion`, untagged unions](/docs/modeling/dynamic-fields#conditional-fields) |
+| Magic numbers, versions, padding, alignment | [`Const`](/docs/modeling/dynamic-fields#constant-fields), [`Padding`, `Align`](/docs/api/fields) |
+| Checksums | [CRC-8 to CRC-64, Adler-32, or any function](/docs/api/checksums) |
+| Pointers, shared objects, cycles | [`Ref`](/docs/modeling/references), [`Offset`](/docs/modeling/dynamic-fields#offsets) |
+| Compressed or scattered data | [`Space("zlib")`, `Space(gather=...)`](/docs/modeling/references#address-spaces) |
+| Values that are not in the data | [`Context`](/docs/modeling/context), [`Args`](/docs/api/fields#args) |
+| Something else | [A codec of your own](/docs/advanced/custom-codecs) |
+
+## Use it
+
+| To | Use |
+|---|---|
+| Decode bytes, files, streams, or `asyncio` streams | [I/O](/docs/io) |
+| Parse data that arrives in pieces | [`incremental_parser`](/docs/io#incremental-parsing) |
+| Read one record of a large file | [`BinaryReader.read_at`](/docs/io#random-access) |
+| Process many records in one call | [`decode_many`, `encode_many`](/docs/api/io#decode_many-and-encode_many) |
+| Reject invalid data with a useful message | [Validation](/docs/validation) |
+| Bound memory and depth for untrusted input | [`Limits`](/docs/api/limits) |
+| Edit a file and keep every byte you did not touch | [Documents](/docs/advanced/documents#documents) |
+| See where each field is, or why data does not decode | [Inspection](/docs/advanced/inspection) |
+| Know sizes and offsets without any data | [`schema()` and `layout()`](/docs/advanced/schema) |
+| Write a format as text, without Python classes | [The schema language](/docs/advanced/schema-language) |
+| Use a model's format from other languages | [Portable schemas](/docs/advanced/portable-schemas) |
+
+The repository's
+[`examples/`](https://github.com/oceanus403/binal/tree/main/examples) are
+complete programs: Modbus RTU, TCP segments, a telemetry receiver, a map
+tile archive, and editing a PNG's metadata.

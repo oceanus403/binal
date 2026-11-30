@@ -9,15 +9,28 @@ from typing import Annotated
 from binal import Array, BinaryModel, Float32, UInt16
 
 
-class SensorData(BinaryModel, byte_order="big"):
-    samples: Annotated[list[Float32], Array(count_prefix=UInt16)]
+class Vertex(BinaryModel, byte_order="little"):
+    position: Annotated[list[Float32], Array(count=3)]
+    normal: Annotated[list[Float32], Array(count=3)]
 
 
-class Matrix(BinaryModel, byte_order="big"):
-    values: Annotated[list[Float32], Array(count=16)]
+class Mesh(BinaryModel, byte_order="little"):
+    vertices: Annotated[list[Vertex], Array(count_prefix=UInt16)]
+    indices: Annotated[list[UInt16], Array(count_prefix=UInt16)]
+
+
+triangle = Mesh(
+    vertices=[
+        Vertex([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        Vertex([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        Vertex([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+    ],
+    indices=[0, 1, 2],
+)
+assert Mesh.decode(triangle.encode()) == triangle
 ```
 
-`Array(count=16)` is a fixed-length collection, `Array(count_prefix=UInt16)` prefixes the element count, and `Array(count="n")` reads the count from an earlier field named `n` (paired with `CountOf` on that field).
+`Array(count=3)` is a fixed-length collection, `Array(count_prefix=UInt16)` prefixes the element count, and `Array(count="n")` reads the count from an earlier field named `n` (paired with `CountOf` on that field).
 
 ## Computed counts
 
@@ -29,13 +42,13 @@ from typing import Annotated
 from binal import Array, BinaryModel, UInt8, UInt16
 
 
-class Masked(BinaryModel, byte_order="big"):
-    bits: Annotated[list[UInt8], Array(count=3)]
-    items: Annotated[list[UInt16], Array(count=lambda v: sum(v["bits"]))]
+class ChannelSamples(BinaryModel, byte_order="big"):
+    channels: UInt8  # one bit per channel that is enabled
+    samples: Annotated[list[UInt16], Array(count=lambda v: v["channels"].bit_count())]
 
 
-Masked(bits=[1, 0, 1], items=[10, 20]).encode()
-# b'\x01\x00\x01\x00\x0a\x00\x14'
+ChannelSamples(channels=0b101, samples=[10, 20]).encode()
+# b'\x05\x00\x0a\x00\x14'
 ```
 
 The same callable spelling works for sizes (`Sized`), offsets (`Offset`), alignments (`Align`), lengths (`Sized` / `Padded`), and bit widths (`Bits`). A callable may declare what it reads via a `depends_on` attribute, so the compiler can check the reference at class definition; without it, reading a missing key raises a structured error naming the field, never a bare `KeyError`.
@@ -50,11 +63,11 @@ from typing import Annotated
 from binal import BinaryModel, Terminated, UInt16
 
 
-class Words(BinaryModel, byte_order="big"):
-    words: Annotated[list[UInt16], Terminated(0xFFFF)]
+class GlyphRanges(BinaryModel, byte_order="big"):
+    starts: Annotated[list[UInt16], Terminated(0xFFFF)]
 
 
-Words(words=[1, 2]).encode()  # b'\x00\x01\x00\x02\xff\xff'
+GlyphRanges(starts=[0x20, 0x4E00]).encode()  # b'\x00\x20\x4e\x00\xff\xff'
 ```
 
 ## Greedy collections
@@ -67,12 +80,13 @@ from typing import Annotated
 from binal import BinaryModel, Greedy, UInt8
 
 
-class Tail(BinaryModel, byte_order="big"):
-    head: UInt8
-    rest: Annotated[list[UInt8], Greedy()]
+class Palette(BinaryModel):
+    version: UInt8
+    colors: Annotated[list[tuple[UInt8, UInt8, UInt8]], Greedy()]
 
 
-Tail.decode(b"\x09\x01\x02\x03").rest  # [1, 2, 3]
+Palette.decode(bytes.fromhex("01 ff0000 00ff00")).colors
+# [(255, 0, 0), (0, 255, 0)]
 ```
 
 ## Length-bounded collections
@@ -83,15 +97,23 @@ Tail.decode(b"\x09\x01\x02\x03").rest  # [1, 2, 3]
 from dataclasses import field
 from typing import Annotated
 
-from binal import BinaryModel, LengthOf, Sized, UInt8, UInt16
+from binal import BinaryModel, LengthOf, Prefixed, Sized, UInt8, UInt16
 
 
-class Block(BinaryModel, byte_order="big"):
-    size: Annotated[UInt8, LengthOf("words")] = field(init=False)
-    words: Annotated[list[UInt16], Sized("size")]
+class Extension(BinaryModel, byte_order="big"):
+    type: UInt16
+    data: Annotated[bytes, Prefixed(UInt16)]
 
 
-Block(words=[1, 2]).encode()  # b'\x04\x00\x01\x00\x02'
+class Extensions(BinaryModel, byte_order="big"):
+    """The extensions of a TLS hello: their size in bytes, not their count."""
+
+    size: Annotated[UInt16, LengthOf("items")] = field(init=False)
+    items: Annotated[list[Extension], Sized("size")]
+
+
+Extensions([Extension(0x002B, b"\x03\x04")]).encode()
+# b'\x00\x06\x00\x2b\x00\x02\x03\x04'
 ```
 
 ## Tuples
@@ -102,9 +124,9 @@ Block(words=[1, 2]).encode()  # b'\x04\x00\x01\x00\x02'
 from binal import BinaryModel, Float32, UInt16
 
 
-class Point(BinaryModel, byte_order="little"):
-    position: tuple[UInt16, UInt16, Float32]
+class TouchEvent(BinaryModel, byte_order="little"):
+    contact: tuple[UInt16, UInt16, Float32]  # x, y, pressure
 
 
-Point(position=(3, 4, 0.5)).encode()
+TouchEvent(contact=(320, 200, 0.5)).encode()
 ```

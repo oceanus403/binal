@@ -1,6 +1,11 @@
 ---
 title: Fundamentals
-description: Define models with BinaryModel.
+description: How a model class describes bytes.
 ---
 
-The core idea: a model class is the single source of truth for a binary format.
+A model is a class whose annotations are the format: fields are written
+in declaration order, and each annotation says how its value becomes
+bytes.
+
+[Binary Models](/docs/fundamentals/binary-models) covers the constructor,
+derived fields, defaults, byte order, and nesting.

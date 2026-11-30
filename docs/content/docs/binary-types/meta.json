@@ -1,1 +1,9 @@
-{ "pages": ["index", "integers", "numbers", "strings", "semantic"], "title": "Binary Types" }
+{
+  "pages": [
+    "integers",
+    "numbers",
+    "strings",
+    "semantic"
+  ],
+  "title": "Binary Types"
+}

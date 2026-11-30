@@ -1,1 +1,11 @@
-{"pages":["index","custom-codecs","schema","portable-schemas","documents"],"title":"Advanced"}
+{
+  "pages": [
+    "custom-codecs",
+    "schema",
+    "schema-language",
+    "documents",
+    "inspection",
+    "portable-schemas"
+  ],
+  "title": "Advanced"
+}

@@ -9,14 +9,13 @@ from typing import Annotated
 from binal import BitModel, Bits
 
 
-class Flags(BitModel, bit_order="msb"):
+class PacketFlags(BitModel, bit_order="msb"):
     version: Annotated[int, Bits(3)]
     encrypted: Annotated[bool, Bits(1)]
     priority: Annotated[int, Bits(4)]
 
 
-flags = Flags(version=3, encrypted=True, priority=7)
-flags.encode()  # b'\x77'
+PacketFlags(version=3, encrypted=True, priority=7).encode()  # b'\x77'
 ```
 
 Bit order is `msb` (most-significant-bit first) or `lsb`. `int` bit fields are unsigned by default; pass `signed=True` for a two's-complement field, which sign-extends on decode. Bit arrays pack elements across byte boundaries.
@@ -26,27 +25,35 @@ Bit order is `msb` (most-significant-bit first) or `lsb`. `int` bit fields are u
 A bit model is parameterised by its storage width with `storage=`: the fields pack into one integer of that width, serialized with the storage byte order. The sum of the fields' bit widths must equal the storage width, or class definition fails with `SchemaError`. Trailing padding bits are never implicit: name them explicitly, for example a `Const(0)` bit field, which writes zero on encode and verifies zero on decode.
 
 ```python
+from dataclasses import field
 from enum import IntEnum
 from typing import Annotated
 
-from binal import BitModel, Bits, Const, UInt16
+from binal import BitModel, Bits, Bool1, Const, UInt16
 
 
-class TraceOp(IntEnum):
-    SET = 0
-    ELIMINATE = 1
-    GUESS = 2
-    BACKTRACK = 3
+class Opcode(IntEnum):
+    QUERY = 0
+    STATUS = 2
+    NOTIFY = 4
+    UPDATE = 5
 
 
-class TraceStep(BitModel, storage=UInt16, byte_order="little"):
-    op: Annotated[TraceOp, Bits(2)]
-    cell: Annotated[int, Bits(7)]
-    digit: Annotated[int, Bits(4)]
-    tech: Annotated[int, Bits(3)]
+class DnsFlags(BitModel, storage=UInt16, byte_order="big", bit_order="msb"):
+    response: Bool1
+    opcode: Annotated[Opcode, Bits(4)]
+    authoritative: Bool1
+    truncated: Bool1
+    recursion_desired: Bool1
+    recursion_available: Bool1
+    reserved: Annotated[int, Bits(3), Const(0)] = field(init=False)
+    rcode: Annotated[int, Bits(4)]
 
 
-TraceStep(op=TraceOp.GUESS, cell=80, digit=9, tech=7).encode()  # b'\x4f\xa8'
+flags = DnsFlags.decode(b"\x81\x80")  # the flags of a typical DNS response
+flags.response, flags.opcode, flags.recursion_available
+# (True, <Opcode.QUERY: 0>, True)
+flags.encode()  # b'\x81\x80'
 ```
 
 A `BitModel` without `storage` keeps the open-ended packing: its fields pack contiguously and the encoding is padded to a whole number of bytes.
@@ -62,17 +69,21 @@ from typing import Annotated
 from binal import BitModel, Bits
 
 
-class Permissions(IntFlag):
-    READ = 1
+class Access(IntFlag):
+    EXECUTE = 1
     WRITE = 2
+    READ = 4
 
 
-class Entry(BitModel, bit_order="msb"):
-    perms: Annotated[Permissions, Bits(2)]
-    reserved: Annotated[int, Bits(6)]
+class UnixMode(BitModel, bit_order="msb"):
+    kind: Annotated[int, Bits(4)]
+    special: Annotated[int, Bits(3)]
+    owner: Annotated[Access, Bits(3)]
+    group: Annotated[Access, Bits(3)]
+    other: Annotated[Access, Bits(3)]
 
 
-Entry(perms=Permissions.READ | Permissions.WRITE, reserved=0).encode()  # b'\xc0'
+UnixMode.decode(bytes.fromhex("81a4")).owner  # <Access.WRITE|READ: 6>: 0o100644
 ```
 
 ## Nested order precedence
@@ -94,18 +105,22 @@ from typing import Annotated
 from binal import Array, BitModel, Bits, Bool1
 
 
-class Perm(Flag):
-    R = 4
-    W = 2
-    X = 1
+class Alarm(Flag):
+    OVERVOLTAGE = 4
+    OVERCURRENT = 2
+    OVERHEAT = 1
 
 
-class Header(BitModel):
-    flag: Bool1
-    mask: Annotated[Perm, Bits(3)]
-    level: Annotated[int, Bits(4, signed=True)]
-    seq: Annotated[list[Bool1], Array(8)]
+class MotorStatus(BitModel):
+    running: Bool1
+    alarms: Annotated[Alarm, Bits(3)]
+    trim: Annotated[int, Bits(4, signed=True)]
+    inputs: Annotated[list[Bool1], Array(8)]
 
 
-Header(flag=True, mask=Perm.R | Perm.X, level=-3, seq=[True, False] * 4).encode()
-# b'\xdd\xaa'
+MotorStatus(
+    running=True,
+    alarms=Alarm.OVERVOLTAGE | Alarm.OVERHEAT,
+    trim=-3,
+    inputs=[True, False] * 4,
+).encode()  # b'\xdd\xaa'
