@@ -79,7 +79,7 @@ from .fields import (
     Terminated,
     When,
 )
-from .format import Document, Format, Reference
+from .format import Document, Format, InspectedField, Inspection, Reference
 from .io import BinaryReader, BinaryWriter
 from .layout import FieldLayout, ModelLayout
 from .limits import Limits
@@ -218,6 +218,8 @@ __all__ = [
     "IPv6",
     "IPv6Codec",
     "IncrementalParser",
+    "InspectedField",
+    "Inspection",
     "Int8",
     "Int16",
     "Int24",

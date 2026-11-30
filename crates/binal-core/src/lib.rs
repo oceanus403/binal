@@ -31,6 +31,7 @@ mod decode;
 mod encode;
 mod error;
 mod eval;
+mod inspect;
 mod io;
 mod json;
 pub mod parse;
@@ -45,6 +46,7 @@ pub use compile::{Program, compile};
 pub use decode::Object;
 pub use error::{Error, ErrorKind, Limits, Phase, SchemaError};
 pub use eval::{Host, HostScope};
+pub use inspect::{FailedField, InspectedField, Inspection};
 pub use parse::parse;
 pub use schema::{HostKind, HostPart, SCHEMA_VERSION, Schema};
 pub use value::{EnumValue, HostValue, ObjectId, StructValue, Value};
@@ -256,6 +258,29 @@ impl<'p> Entry<'p> {
         decoder.long_varints = editable.then(Default::default);
         let root = decoder.decode_root(self.id, self.args.clone())?;
         Ok(Document { decoder, root })
+    }
+
+    /// Decode as much of the input as possible, recording where every
+    /// field and object was read and, if decoding fails, which field it
+    /// failed on.
+    pub fn inspect(&self, data: impl Into<Bytes>) -> Inspection {
+        let data = data.into();
+        let mut decoder = decode::Decoder::new(self.program, data.clone(), self.limits)
+            .with_host(self.host.clone());
+        decoder.trace = Some(Box::default());
+        let error = self
+            .check_args(Phase::Decode)
+            .and_then(|()| decoder.decode_root(self.id, self.args.clone()))
+            .and_then(|_| decoder.resolve_all())
+            .err();
+        let trace = decoder.trace.take().expect("set above");
+        let spaces = (0..decoder.space_count())
+            .map(|i| decoder.space_bytes(i).0.clone())
+            .collect();
+        Inspection::new(self.program, *trace, spaces, error, |id| {
+            let o = decoder.object(id)?;
+            Some(format!("<{} at {}>", o.type_name, o.address))
+        })
     }
 
     /// Encode a value. A reference's value is its object, which is

@@ -43,6 +43,15 @@ enum Command {
         #[arg(long)]
         document: bool,
     },
+    /// Print where every field and object of a file lies, and the bytes
+    /// no field describes.
+    Inspect {
+        schema: PathBuf,
+        r#type: String,
+        input: PathBuf,
+        #[arg(long = "arg")]
+        args: Vec<String>,
+    },
     /// Encode a JSON value (as printed by `decode`) to a file.
     Encode {
         schema: PathBuf,
@@ -121,6 +130,24 @@ fn entry<'p>(program: &'p Program, name: &str, args: &[String]) -> Result<Entry<
     entry.with_args(values).map_err(|e| e.to_string())
 }
 
+/// The error `e` of decoding `data`, explained against the schema.
+fn explain(entry: &Entry<'_>, data: bytes::Bytes, input: &Path, e: &binal_core::Error) -> String {
+    let text = entry.inspect(data).explain();
+    let text = text.unwrap_or_else(|| format!("error: {e}\n"));
+    format!("{}: {}", input.display(), text.trim_end())
+}
+
+fn map_file(path: &Path) -> Result<bytes::Bytes> {
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    // SAFETY: the map is read-only; a file modified while it is
+    // being decoded may decode inconsistently but cannot corrupt memory
+    // beyond what any concurrent reader sees.
+    let map = unsafe { memmap2::Mmap::map(&file) }
+        .map_err(|e| format!("cannot map {}: {e}", path.display()))?;
+    Ok(bytes::Bytes::from_owner(map))
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check { schema } => {
@@ -160,20 +187,11 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let program = load(&schema)?;
             let entry = entry(&program, &r#type, &args)?;
-            let file = std::fs::File::open(&input)
-                .map_err(|e| format!("cannot open {}: {e}", input.display()))?;
-            // SAFETY: the map is read-only; a file modified while it is
-            // being decoded may decode inconsistently but cannot corrupt memory
-            // beyond what any concurrent reader sees.
-            let map = unsafe { memmap2::Mmap::map(&file) }
-                .map_err(|e| format!("cannot map {}: {e}", input.display()))?;
-            let data = bytes::Bytes::from_owner(map);
+            let data = map_file(&input)?;
+            let failed = |e| explain(&entry, data.clone(), &input, &e);
             if document {
-                let mut doc = entry
-                    .open(data)
-                    .map_err(|e| format!("{}: {e}", input.display()))?;
-                doc.resolve_all()
-                    .map_err(|e| format!("{}: {e}", input.display()))?;
+                let mut doc = entry.open(data.clone()).map_err(failed)?;
+                doc.resolve_all().map_err(failed)?;
                 let objects: serde_json::Map<String, serde_json::Value> = doc
                     .objects()
                     .map(|(id, o)| {
@@ -194,15 +212,28 @@ fn run(cli: Cli) -> Result<()> {
                 ));
             }
             let value = if prefix {
-                entry.decode_prefix(data).map(|(v, _)| v)
+                entry.decode_prefix(data.clone()).map(|(v, _)| v)
             } else {
-                entry.decode(data)
+                entry.decode(data.clone())
             }
-            .map_err(|e| format!("{}: {e}", input.display()))?;
+            .map_err(failed)?;
             emit(&format!(
                 "{}\n",
                 serde_json::to_string_pretty(&value.to_json()).map_err(|e| e.to_string())?
             ))?;
+        }
+        Command::Inspect {
+            schema,
+            r#type,
+            input,
+            args,
+        } => {
+            let program = load(&schema)?;
+            let found = entry(&program, &r#type, &args)?.inspect(map_file(&input)?);
+            emit(&found.layout())?;
+            if let Some(text) = found.explain() {
+                return Err(format!("{}: {}", input.display(), text.trim_end()));
+            }
         }
         Command::Encode {
             schema,

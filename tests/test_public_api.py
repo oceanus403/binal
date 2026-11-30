@@ -101,6 +101,8 @@ EXPECTED_ALL = [
     "IPv6",
     "IPv6Codec",
     "IncrementalParser",
+    "InspectedField",
+    "Inspection",
     "Int8",
     "Int16",
     "Int24",

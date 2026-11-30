@@ -110,6 +110,13 @@ fn field(out: &mut String, f: &Field) {
     }
 }
 
+/// A field as it is declared, without the comma after it.
+pub(crate) fn field_decl(f: &Field) -> String {
+    let mut out = String::new();
+    field(&mut out, f);
+    out
+}
+
 /// A type as `.binal` text.
 pub fn ty(t: &Type) -> String {
     match t {

@@ -19,6 +19,7 @@ only the model it was lowered from supplies them.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,7 +30,50 @@ from .errors import BinalError, DecodeError, EncodeError, SchemaError
 if TYPE_CHECKING:
     from .limits import Limits
 
-__all__ = ["Document", "Format", "Reference"]
+__all__ = ["Document", "Format", "InspectedField", "Inspection", "Reference"]
+
+
+@dataclass(frozen=True, slots=True)
+class InspectedField:
+    """Where one field was read.
+
+    ``path`` is the field's path as in an error; a field of an object
+    behind a reference starts with the object (``<Ifd at 8>.count``).
+    ``space`` is the address space it is in, 0 for the input. ``value``
+    is ``None`` for a struct, an array, and a reference, whose ``target``
+    names the object it refers to.
+    """
+
+    path: str
+    type: str
+    space: int
+    start_bit: int
+    end_bit: int
+    value: Any
+    target: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Inspection:
+    """What an input holds, as far as it decodes.
+
+    ``fields`` are in the order of their positions, a field before the
+    fields inside it. ``gaps`` are the bytes no field describes, as
+    ``(space, start, end)``. ``layout`` is all of it as a table. If
+    decoding stopped, ``error`` says why and ``explanation`` shows the
+    field it stopped on, as declared, and the bytes of it.
+    """
+
+    fields: tuple[InspectedField, ...]
+    gaps: tuple[tuple[int, int, int], ...]
+    layout: str
+    error: BinalError | None
+    explanation: str | None
+
+    def __str__(self) -> str:
+        if self.explanation is None:
+            return self.layout
+        return f"{self.layout}\n{self.explanation}"
 
 
 class Format:
@@ -157,6 +201,27 @@ class Format:
     ) -> Document:
         """Open ``data`` as a :class:`Document` of ``type_name``."""
         return self._native.open(type_name, data, *args, limits=limits)
+
+    def inspect(
+        self,
+        type_name: str,
+        data: bytes | bytearray | memoryview,
+        *args: object,
+        limits: Limits | None = None,
+    ) -> Inspection:
+        """Where every field and object of ``data`` was read and, if it
+        does not decode, what it failed on. Data that does not decode is
+        reported in the result, not raised."""
+        fields, gaps, layout, error, explanation = self._native.inspect(
+            type_name, data, *args, limits=limits
+        )
+        return Inspection(
+            tuple(InspectedField(*f) for f in fields),
+            tuple(gaps),
+            layout,
+            error,
+            explanation,
+        )
 
     def fixed_size(self, type_name: str) -> int | None:
         """The size in bytes of every ``type_name``, if they all have one."""

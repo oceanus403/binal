@@ -29,6 +29,7 @@ use crate::error::{Error, ErrorKind, Limits, Phase};
 use crate::eval::{
     EvalError, EvalResult, Facts, Host, HostScope, eval, to_u64, truth, values_equal,
 };
+use crate::inspect::{Trace, Traced};
 use crate::io::Reader;
 use crate::scalar;
 use crate::schema::{BitOrder, ByteOrder, Codec, VarIntKind};
@@ -75,6 +76,8 @@ pub(crate) struct Decoder<'p> {
     /// Varints stored in a longer form than needed, by value path. Kept
     /// only for a document, to encode them as they were.
     pub long_varints: Option<HashMap<SpaceKey, Vec<(Value, Bytes)>>>,
+    /// Where every field was read, when the input is inspected.
+    pub trace: Option<Box<Trace>>,
 }
 
 /// What a value path is relative to.
@@ -371,6 +374,7 @@ impl<'p> Decoder<'p> {
             stored: vec![root_input],
             positions: HashMap::new(),
             long_varints: None,
+            trace: None,
         }
     }
 
@@ -554,14 +558,19 @@ impl<'p> Decoder<'p> {
                 }
                 MemberPlan::Field(slot) => {
                     let field = &plan.fields[*slot];
-                    self.decode_field(field, *slot, &mut frame, r, order)
-                        .map_err(|e| e.within(&field.name))?;
+                    let traced = self.trace_field(id, *slot, field, r);
+                    let result = self.decode_field(field, *slot, &mut frame, r, order);
+                    if self.trace.is_some() {
+                        self.traced_field(traced, *slot, &frame, result.as_ref().err(), r);
+                    }
+                    result.map_err(|e| e.within(&field.name))?;
                     // Fail as soon as a constant or check is wrong, not at
                     // the end of the struct.
                     if (field.value.is_some() || !field.checks.is_empty())
-                        && !self
-                            .try_verify(field, *slot, &frame)
-                            .map_err(|e| e.within(&field.name))?
+                        && !self.try_verify(field, *slot, &frame).map_err(|e| {
+                            self.trace_failure(id, *slot, field, &frame);
+                            e.within(&field.name)
+                        })?
                     {
                         pending.push(*slot);
                     }
@@ -573,8 +582,10 @@ impl<'p> Decoder<'p> {
         frame.reached = plan.fields.len();
         for slot in pending {
             let field = &plan.fields[slot];
-            self.verify_field(field, slot, &frame)
-                .map_err(|e| e.within(&field.name))?;
+            self.verify_field(field, slot, &frame).map_err(|e| {
+                self.trace_failure(id, slot, field, &frame);
+                e.within(&field.name)
+            })?;
         }
         if self.depth == 1 && self.owner == Owner::Root && self.space == 0 {
             self.root_spans = plan
@@ -592,6 +603,107 @@ impl<'p> Decoder<'p> {
             }
         }
         Ok(Value::from(out))
+    }
+
+    /// Record that a field is about to be read; returns its place in
+    /// the record.
+    fn trace_field(
+        &mut self,
+        ty: TypeId,
+        slot: usize,
+        field: &FieldPlan,
+        r: &Reader,
+    ) -> Option<usize> {
+        let limit = self.limits.max_collection_size;
+        let space = self.space;
+        let trace = self.trace.as_mut()?;
+        trace.trail.push(field.name.clone());
+        if trace.fields.len() as u64 >= limit {
+            trace.truncated = true;
+            return None;
+        }
+        trace.fields.push(Traced {
+            path: trace.path(),
+            ty,
+            slot,
+            space,
+            start_bit: r.pos,
+            end_bit: r.pos,
+            value: None,
+        });
+        Some(trace.fields.len() - 1)
+    }
+
+    /// Complete the record of a field that was read, is absent, or failed.
+    fn traced_field(
+        &mut self,
+        at: Option<usize>,
+        slot: usize,
+        frame: &Frame,
+        error: Option<&Error>,
+        r: &Reader,
+    ) {
+        let Some(trace) = &mut self.trace else {
+            return;
+        };
+        trace.trail.pop();
+        let Some(at) = at else { return };
+        if let Some(e) = error {
+            let mut field = trace.fields.remove(at);
+            // The innermost field that failed is the one to report.
+            if trace.failed.is_none() && trace.broken.get_mut().is_none() {
+                let start = e.offset.map_or(field.start_bit, |o| o.saturating_mul(8));
+                let length = match e.kind {
+                    ErrorKind::UnexpectedEnd { available, .. } => available.saturating_mul(8),
+                    _ => 0,
+                };
+                field.start_bit = start;
+                let end = start.saturating_add(length.max(8)).max(r.pos);
+                trace.failed = Some((field, end));
+            }
+            return;
+        }
+        match frame.spans[slot] {
+            Some((start, end)) => {
+                let field = &mut trace.fields[at];
+                (field.start_bit, field.end_bit) = (start, end);
+                let value = &frame.values[slot];
+                if !matches!(value, Value::Struct(_) | Value::Array(_)) {
+                    field.value = Some(value.clone());
+                }
+            }
+            None => {
+                trace.fields.remove(at);
+            }
+        }
+    }
+
+    /// Record that a field's value broke one of its rules.
+    fn trace_failure(&self, ty: TypeId, slot: usize, field: &FieldPlan, frame: &Frame) {
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        let mut failed = trace.broken.borrow_mut();
+        if failed.is_none() {
+            let (start_bit, end_bit) = frame.spans[slot].unwrap_or_default();
+            let mut path = trace.path();
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(&field.name);
+            *failed = Some((
+                Traced {
+                    path,
+                    ty,
+                    slot,
+                    space: frame.space,
+                    start_bit,
+                    end_bit,
+                    value: None,
+                },
+                end_bit,
+            ));
+        }
     }
 
     fn decode_field(
@@ -1025,6 +1137,7 @@ impl<'p> Decoder<'p> {
         let mut last = None;
         for arm in arms {
             let saved = (*r, self.objects.len(), self.spaces.len());
+            let traced = self.trace.as_ref().map(|t| (t.fields.len(), t.trail.len()));
             match self.decode_node(arm, r, frame, index, order) {
                 Ok(v) => return Ok(v),
                 Err(e) => {
@@ -1034,6 +1147,12 @@ impl<'p> Decoder<'p> {
                     self.stored.truncate(saved.2);
                     self.space_keys.truncate(saved.2);
                     self.extents.truncate(saved.2);
+                    if let (Some(t), Some((fields, trail))) = (&mut self.trace, traced) {
+                        t.fields.truncate(fields);
+                        t.trail.truncate(trail);
+                        t.failed = None;
+                        t.broken.take();
+                    }
                     last = Some(e);
                 }
             }
@@ -1179,6 +1298,10 @@ impl<'p> Decoder<'p> {
             std::mem::replace(&mut self.owner, Owner::Object(id)),
             std::mem::take(&mut self.path),
         );
+        let outer_trail = self.trace.as_mut().map(|t| {
+            let name = format!("<{type_name} at {}>", p.address);
+            std::mem::replace(&mut t.trail, vec![name.into()])
+        });
         self.space = space;
         self.depth = 0;
         let mut reader = Reader::at(p.address, len, p.bit_order);
@@ -1187,6 +1310,9 @@ impl<'p> Decoder<'p> {
         self.space = outer.1;
         self.depth = outer.2;
         (self.owner, self.path) = outer_path;
+        if let (Some(t), Some(trail)) = (&mut self.trace, outer_trail) {
+            t.trail = trail;
+        }
         let value = result.map_err(|e| e.within(&format!("<{type_name} at {}>", p.address)))?;
         let end = reader.byte_pos();
         self.extents[space] = self.extents[space].max(end);
@@ -1513,6 +1639,26 @@ impl<'p> Decoder<'p> {
         Ok(Some(items))
     }
 
+    fn decode_element(
+        &mut self,
+        element: &Node,
+        r: &mut Reader,
+        frame: &Frame,
+        i: u64,
+        order: Order,
+    ) -> Result<Value, Error> {
+        self.path.push(Seg::Index(i));
+        if let Some(t) = &mut self.trace {
+            t.trail.push(format!("[{i}]").into());
+        }
+        let v = self.decode_node(element, r, frame, Some(i), order);
+        if let Some(t) = &mut self.trace {
+            t.trail.pop();
+        }
+        self.path.pop();
+        v
+    }
+
     fn decode_array(
         &mut self,
         element: &Node,
@@ -1550,11 +1696,9 @@ impl<'p> Decoder<'p> {
             // Never allocate for more elements than the input can hold.
             items.reserve(n.min(r.remaining() + 1) as usize);
             for i in 0..n {
-                self.path.push(Seg::Index(i));
                 let v = self
-                    .decode_node(element, r, frame, Some(i), order)
+                    .decode_element(element, r, frame, i, order)
                     .map_err(|e| e.within(&format!("[{i}]")));
-                self.path.pop();
                 let v = v?;
                 items.push(v);
             }
@@ -1576,11 +1720,9 @@ impl<'p> Decoder<'p> {
             }
             check_count(i + 1)?;
             let before = r.pos;
-            self.path.push(Seg::Index(i));
             let v = self
-                .decode_node(element, r, frame, Some(i), order)
+                .decode_element(element, r, frame, i, order)
                 .map_err(|e| e.within(&format!("[{i}]")));
-            self.path.pop();
             let v = v?;
             if r.pos == before && !matches!(count, CCount::Until(_)) {
                 return Err(

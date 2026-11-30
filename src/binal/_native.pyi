@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Mapping
 from typing import Any, final
 
+from .errors import BinalError
 from .limits import Limits
 
 @final
@@ -60,6 +61,19 @@ class Format:
         limits: Limits | None = None,
         offset: int = 0,
     ) -> tuple[Any, int, dict[str, tuple[int, int]]]: ...
+    def inspect(
+        self,
+        type_name: str,
+        data: bytes | bytearray | memoryview,
+        *args: object,
+        limits: Limits | None = None,
+    ) -> tuple[
+        list[tuple[str, str, int, int, int, Any, str | None]],
+        list[tuple[int, int, int]],
+        str,
+        BinalError | None,
+        str | None,
+    ]: ...
     def encode(
         self, type_name: str, value: object, *args: object, limits: Limits | None = None
     ) -> bytes: ...

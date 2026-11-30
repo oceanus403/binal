@@ -146,6 +146,15 @@ fn reason(kind: &ErrorKind) -> &'static str {
     }
 }
 
+/// The parts of an inspection: fields, gaps, layout, error, explanation.
+type Inspected<'py> = (
+    Vec<Bound<'py, PyTuple>>,
+    Vec<(usize, u64, u64)>,
+    String,
+    Option<PyErr>,
+    Option<String>,
+);
+
 fn data_error(py: Python<'_>, e: &Error) -> PyErr {
     let result = (|| -> PyResult<Bound<'_, PyAny>> {
         let module = errors_module(py)?;
@@ -975,6 +984,56 @@ impl Format {
             dict.set_item(s.path, (s.start_bit, s.end_bit))?;
         }
         Ok((to_python(py, &value, &self.bindings)?, consumed, dict))
+    }
+
+    /// Where every field of `data` was read: the fields, as (path, type,
+    /// space, start_bit, end_bit, value, target), the bytes no field
+    /// describes, as (space, start, end), the layout as text, and, if
+    /// `data` does not decode, the error and its explanation.
+    #[pyo3(signature = (type_name, data, *args, limits = None))]
+    fn inspect<'py>(
+        &self,
+        py: Python<'py>,
+        type_name: &str,
+        data: &Bound<'py, PyAny>,
+        args: &Bound<'py, PyTuple>,
+        limits: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Inspected<'py>> {
+        let entry = self.entry(py, type_name, args, limits)?;
+        let data = input(data, 0)?;
+        let (found, layout) = py.detach(|| {
+            let found = entry.inspect(data);
+            let layout = found.layout();
+            (found, layout)
+        });
+        let fields = found
+            .fields
+            .iter()
+            .map(|f| {
+                let value = f
+                    .value
+                    .as_ref()
+                    .map(|v| to_python(py, v, &self.bindings))
+                    .transpose()?;
+                (
+                    &f.path,
+                    &f.ty,
+                    f.space,
+                    f.start_bit,
+                    f.end_bit,
+                    value,
+                    &f.target,
+                )
+                    .into_pyobject(py)
+            })
+            .collect::<PyResult<_>>()?;
+        Ok((
+            fields,
+            found.gaps(),
+            layout,
+            found.error.as_ref().map(|e| self.fail(py, e)),
+            found.explain(),
+        ))
     }
 
     /// Encode `value` as `type_name`.

@@ -34,6 +34,9 @@ fuzz_target!(|input: &[u8]| {
         if let Ok((value, _)) = entry.decode_prefix(data.to_vec()) {
             let _ = entry.encode(&value);
         }
+        let found = entry.inspect(data.to_vec());
+        found.layout();
+        found.explain();
         if let Ok(mut document) = entry.open(data.to_vec()) {
             let _ = document.resolve_all();
             // An unedited document encodes to the bytes it was read from.

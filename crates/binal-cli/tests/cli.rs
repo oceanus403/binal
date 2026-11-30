@@ -90,3 +90,30 @@ fn decode_prints_values_and_encode_restores_the_bytes() {
     assert!(ok, "{err}");
     assert_eq!(std::fs::read(out).unwrap(), std::fs::read(input).unwrap());
 }
+
+#[test]
+fn inspect_prints_the_layout_and_explains_a_failure() {
+    let schema = formats().join("png.binal");
+    let image = std::fs::read(formats().join("fixtures/image.png")).unwrap();
+    let inspect = |name: &str, data: &[u8], command: &str| {
+        let input = temp_schema(name, "");
+        std::fs::write(&input, data).unwrap();
+        let args = [schema.to_str().unwrap(), "Png", input.to_str().unwrap()];
+        binal(&[command, args[0], args[1], args[2]])
+    };
+    let (ok, out, err) = inspect("good.png", &image, "inspect");
+    assert!(ok, "{err}");
+    assert!(out.contains("chunks[0].data.width"), "{out}");
+
+    let mut broken = image.clone();
+    broken[60] ^= 0xff;
+    for command in ["inspect", "decode"] {
+        let (ok, _, err) = inspect("broken.png", &broken, command);
+        assert!(!ok);
+        assert!(err.contains("--> chunks[1].crc"), "{err}");
+        assert!(
+            err.contains("crc: u32 = crc32(bytesof(type, data))"),
+            "{err}"
+        );
+    }
+}
