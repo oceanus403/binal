@@ -125,7 +125,9 @@ class Message(BinaryModel, byte_order="big"):
     magic: Annotated[bytes, Const(b"MSG")] = field(init=False)
     flags: Flags
     kind: Annotated[Kind, UInt8]
-    body: Annotated[Text | Move, TaggedUnion("kind", {Kind.TEXT: Text, Kind.MOVE: Move})]
+    body: Annotated[
+        Text | Move, TaggedUnion("kind", {Kind.TEXT: Text, Kind.MOVE: Move})
+    ]
     crc: Annotated[UInt32, Checksum(CRC32, fields=("flags", "kind", "body"))] = field(
         init=False
     )
