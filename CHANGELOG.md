@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Encoding nested structs takes time proportional to their depth; it
+  grew with the square of the depth. Only the first clone of a `StructValue`
+  copies its fields; later ones share them.
+
 ## [0.6.0] - 2026-11-29
 
 ### Added

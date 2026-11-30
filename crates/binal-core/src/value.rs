@@ -213,7 +213,38 @@ impl From<StructValue> for Value {
 }
 
 /// A struct's fields by name, in declaration order.
-pub(crate) type Fields = Vec<(Arc<str>, Value)>;
+type Fields = Vec<(Arc<str>, Value)>;
+
+/// Where a struct's fields are. A struct is built with its own, and its
+/// first clone copies them into shared ones that later clones share, so
+/// cloning at every level of a nested value copies each struct once.
+#[derive(Debug)]
+enum Store {
+    Own(Fields),
+    Shared(Arc<Fields>),
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Store::Own(Vec::new())
+    }
+}
+
+impl Store {
+    fn get(&self) -> &Fields {
+        match self {
+            Store::Own(fields) => fields,
+            Store::Shared(fields) => fields,
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut Fields {
+        match self {
+            Store::Own(fields) => fields,
+            Store::Shared(fields) => Arc::make_mut(fields),
+        }
+    }
+}
 
 /// The fields of a struct, in declaration order, and the name of its type.
 ///
@@ -224,7 +255,7 @@ pub(crate) type Fields = Vec<(Arc<str>, Value)>;
 /// position, it does not take part in equality.
 #[derive(Debug, Default)]
 pub struct StructValue {
-    fields: Fields,
+    fields: Store,
     ty: Option<Arc<str>>,
 }
 
@@ -232,10 +263,16 @@ pub struct StructValue {
 // decides: they grow the stack, as the decoder and encoder do.
 impl Clone for StructValue {
     fn clone(&self) -> Self {
-        stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || StructValue {
-            fields: self.fields.clone(),
+        let fields = match &self.fields {
+            Store::Own(fields) => {
+                stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || Arc::new(fields.clone()))
+            }
+            Store::Shared(fields) => fields.clone(),
+        };
+        StructValue {
+            fields: Store::Shared(fields),
             ty: self.ty.clone(),
-        })
+        }
     }
 }
 
@@ -248,7 +285,7 @@ impl Drop for StructValue {
 
 impl PartialEq for StructValue {
     fn eq(&self, other: &Self) -> bool {
-        self.fields == other.fields
+        self.fields.get() == other.fields.get()
     }
 }
 
@@ -259,7 +296,7 @@ impl StructValue {
 
     pub(crate) fn with_capacity(n: usize) -> Self {
         StructValue {
-            fields: Vec::with_capacity(n),
+            fields: Store::Own(Vec::with_capacity(n)),
             ty: None,
         }
     }
@@ -267,7 +304,7 @@ impl StructValue {
     /// A struct value of the named type.
     pub fn of_type(name: &str) -> Self {
         StructValue {
-            fields: Vec::new(),
+            fields: Store::default(),
             ty: Some(name.into()),
         }
     }
@@ -290,37 +327,39 @@ impl StructValue {
     /// Set a field, replacing any value it had.
     pub fn insert(&mut self, name: &str, value: impl Into<Value>) {
         let value = value.into();
-        match self.fields.iter_mut().find(|(n, _)| &**n == name) {
+        let fields = self.fields.get_mut();
+        match fields.iter_mut().find(|(n, _)| &**n == name) {
             Some(slot) => slot.1 = value,
-            None => self.fields.push((name.into(), value)),
+            None => fields.push((name.into(), value)),
         }
     }
 
     pub(crate) fn push(&mut self, name: Arc<str>, value: Value) {
-        self.fields.push((name, value));
+        self.fields.get_mut().push((name, value));
     }
 
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.fields
+            .get()
             .iter()
             .find(|(n, _)| &**n == name)
             .map(|(_, v)| v)
     }
 
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
-        self.fields.iter_mut().map(|(_, v)| v)
+        self.fields.get_mut().iter_mut().map(|(_, v)| v)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
-        self.fields.iter().map(|(n, v)| (&**n, v))
+        self.fields.get().iter().map(|(n, v)| (&**n, v))
     }
 
     pub fn len(&self) -> usize {
-        self.fields.len()
+        self.fields.get().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
+        self.fields.get().is_empty()
     }
 }
 
@@ -403,5 +442,16 @@ mod tests {
     #[test]
     fn a_value_is_48_bytes() {
         assert_eq!(std::mem::size_of::<super::Value>(), 48);
+    }
+
+    #[test]
+    fn changing_a_clone_of_a_struct_leaves_the_original() {
+        let original = super::StructValue::new().with("a", 1);
+        let shared = original.clone();
+        let mut copy = shared.clone();
+        copy.insert("a", 2);
+        assert_eq!(original.get("a"), Some(&super::Value::Int(1)));
+        assert_eq!(shared.get("a"), Some(&super::Value::Int(1)));
+        assert_eq!(copy.get("a"), Some(&super::Value::Int(2)));
     }
 }

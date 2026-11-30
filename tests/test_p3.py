@@ -7,6 +7,8 @@ import pytest
 from binal import (
     Array,
     BinaryModel,
+    Format,
+    Limits,
     TaggedUnion,
     UInt8,
     UInt16,
@@ -134,6 +136,24 @@ def test_recursive_union_depth_limit():
         deep.encode()
     shallow = nest(5)
     assert Node.decode(shallow.encode()) == shallow
+
+
+def test_values_nested_thousands_deep_round_trip():
+    fmt = Format("""
+    struct Node { kind: u8, payload: match kind { 1 => Leaf, 2 => Branch } }
+    struct Leaf { value: u8 }
+    struct Branch { left: Node, right: Node }
+    """)
+    leaf = {"kind": 1, "payload": {"value": 0}}
+    value = leaf
+    for _ in range(5000):
+        value = {"kind": 2, "payload": {"left": value, "right": leaf}}
+    limits = Limits(max_nesting_depth=20_000)
+    data = fmt.encode("Node", value, limits=limits)
+    assert data == b"\x02" * 5000 + b"\x01\x00" * 5001
+    decoded = fmt.decode("Node", data, limits=limits)
+    again = fmt.encode("Node", decoded, limits=limits)
+    assert again == data
 
 
 # A recursive list: the element type is a nested forward reference
