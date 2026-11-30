@@ -73,33 +73,156 @@ uv sync --locked
 
 ## Usage
 
+### Describe a format once
+
+Lengths, checksums, bit fields, constants, and unions are declared, not
+coded. Derived fields take no argument: encoding computes them and
+decoding verifies them.
+
 ```python
-from io import BytesIO
+from dataclasses import field
+from enum import IntEnum
 from typing import Annotated
 
-from binal import BinaryModel, Prefixed, UInt8, UInt16
+from binal import (
+    CRC32,
+    BinaryModel,
+    BitModel,
+    Bits,
+    Checksum,
+    Const,
+    LengthOf,
+    Prefixed,
+    Range,
+    Sized,
+    TaggedUnion,
+    UInt8,
+    UInt16,
+    UInt32,
+)
 
 
-class Packet(BinaryModel, byte_order="big"):
-    version: UInt8
-    payload: Annotated[bytes, Prefixed(UInt16)]
+class Kind(IntEnum):
+    TEXT = 1
+    MOVE = 2
 
 
-packet = Packet(version=1, payload=b"Hello")
-data = packet.encode()  # b"\x01\x00\x05Hello"
-assert Packet.decode(data) == packet
+class Flags(BitModel):
+    urgent: Annotated[bool, Bits(1)]
+    priority: Annotated[int, Bits(7)]
 
-# Several records in one stream, read one at a time.
-records = list(Packet.iter_read(BytesIO(data + data)))
 
-# Records stored back to back, in one call.
-assert Packet.decode_many(Packet.encode_many([packet, packet])) == [packet, packet]
+class Text(BinaryModel, byte_order="big"):
+    body: Annotated[str, Prefixed(UInt16)]
 
-# One record at an offset, with the bytes it consumed.
-record, consumed = Packet.decode_partial(data + b"trailing")
 
-# Where each field landed in the encoding.
-print(packet.layout().total_bytes)  # 8
+class Move(BinaryModel, byte_order="big"):
+    x: Annotated[UInt16, Range(0, 639)]
+    y: Annotated[UInt16, Range(0, 479)]
+
+
+class Message(BinaryModel, byte_order="big"):
+    magic: Annotated[bytes, Const(b"MSG")] = field(init=False)
+    flags: Flags
+    kind: Annotated[Kind, UInt8]
+    body: Annotated[Text | Move, TaggedUnion("kind", {Kind.TEXT: Text, Kind.MOVE: Move})]
+    crc: Annotated[UInt32, Checksum(CRC32, fields=("flags", "kind", "body"))] = field(
+        init=False
+    )
+
+
+message = Message(Flags(urgent=True, priority=5), Kind.TEXT, Text("Hello"))
+data = message.encode()
+data.hex(" ")  # '4d 53 47 85 01 00 05 48 65 6c 6c 6f 67 5f be 1c'
+assert Message.decode(data) == message
+```
+
+### See exactly what went wrong
+
+Errors name the field, the byte, and the rule.
+
+```python
+from binal import DecodeError, ValidationError
+
+try:
+    Message.decode(data[:9])
+except DecodeError as error:
+    print(error.path, error.offset, error.is_incomplete)
+    # Message.body.body 7 True
+
+try:
+    Move(640, 0)
+except ValidationError as error:
+    print(error.path, error.expected, error.received)
+    # Move.x value between 0 and 639 640
+```
+
+### Follow pointers, even in cycles
+
+A `Ref` field stores an address; its value is the object there.
+Encoding places the objects and fills in the addresses.
+
+```python
+from binal import Ref
+
+
+class Node(BinaryModel):
+    value: UInt8
+    next: Annotated["Node | None", Ref(UInt8, null=0)]
+
+
+Node(1, Node(2, None)).encode()  # b"\x01\x02\x02\x00"
+
+# A document keeps references, so a cycle can be read and edited.
+document = Node.open(b"\x01\x02\x02\x00")
+second = document.root.next
+document[second] = Node(7, None)
+document.encode()  # b"\x01\x02\x07\x00"
+```
+
+### Edit real files
+
+A `.binal` schema describes a format as text. `formats/` has ELF, ZIP,
+PCAPNG, TIFF, MP4, SQLite, PNG, GIF, WAV, tar, and gzip. Here a PNG's
+title changes, and its length and CRC follow.
+
+```python
+from pathlib import Path
+
+from binal import Format
+
+png = Format.load("formats/png.binal")
+image = png.decode("Png", Path("formats/fixtures/image.png").read_bytes())
+for chunk in image["chunks"]:
+    if chunk["type"] == b"tEXt" and chunk["data"]["keyword"] == "Title":
+        chunk["data"]["text"] = "Edited with binal"
+        del chunk["length"], chunk["crc"]
+edited = png.encode("Png", image)
+```
+
+### Read it any way it arrives
+
+```python
+from io import BytesIO
+
+stream = BytesIO(data * 3)
+assert list(Message.iter_read(stream)) == [message] * 3  # one at a time
+assert Message.decode_many(data * 3) == [message] * 3  # in one call
+record, consumed = Message.decode_partial(data + b"more")  # a prefix
+```
+
+### Take the format to other languages
+
+```python
+from binal import export_schema
+
+export_schema(Move).to_source()
+# struct Move {
+#     byte_order big,
+#     bit_order msb,
+#     x: u16 where x >= 0 && x <= 639,
+#     y: u16 where y >= 0 && y <= 479,
+# }
 ```
 
 ## Project status
